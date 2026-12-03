@@ -460,7 +460,7 @@ test.describe("scene previews and synthesis settings", () => {
     await expect(weight.locator(".kit-csel")).toHaveText(
       "双方字重全部保留 推荐",
     );
-    await expect(baseline.locator(".kit-csel")).toHaveText("直接组合（不调整） 默认");
+    await expect(baseline.locator(".kit-csel")).toHaveText("直接组合，不调整 默认");
     await expect(width.locator(".kit-csel")).toHaveText("2 倍英文宽 推荐");
     await expect(
       weight.locator(".kit-csel .kit-badge"),
@@ -474,7 +474,7 @@ test.describe("scene previews and synthesis settings", () => {
     await page.keyboard.press("Escape");
     await pointerClick(page, baseline.locator(".kit-csel"));
     expect(await baseline.locator(".kit-cso").allTextContents()).toEqual([
-      "直接组合（不调整） 默认",
+      "直接组合，不调整 默认",
       "自动对齐",
       "中文字和英文底边一样高",
       "中文字缩小一点更匀称",

@@ -164,9 +164,9 @@ test.describe("kit demo page", () => {
   test("AppSelect keyboard: arrows open, move, and commit", async ({ page }) => {
     const select = page.locator('[data-role="select-baseline"] .kit-csel');
     // Round 26 made plain merge the default, so the baseline list runs
-    // [直接组合（不调整）·默认, 自动对齐, 底边一样高, 缩小一点]; the
+    // [直接组合，不调整·默认, 自动对齐, 底边一样高, 缩小一点]; the
     // keyboard walk pins the CURRENT default-first order.
-    await expect(select).toHaveText("直接组合（不调整） 默认");
+    await expect(select).toHaveText("直接组合，不调整 默认");
     await select.focus();
     await page.keyboard.press("ArrowDown");
     const popup = page.locator('[data-role="select-baseline"] .kit-csel-pk');
@@ -176,7 +176,7 @@ test.describe("kit demo page", () => {
     // button text (whitespace-normalized), not a lone span.
     await expect(select).toHaveText("自动对齐");
     await page.keyboard.press("ArrowUp");
-    await expect(select).toHaveText("直接组合（不调整） 默认");
+    await expect(select).toHaveText("直接组合，不调整 默认");
   });
 
   test("opening one AppSelect closes the other", async ({ page }) => {

@@ -175,7 +175,7 @@ test.describe("placeholder coverage", () => {
       const pop = page.locator(".kit-pop.open");
       await expect(pop).toBeVisible();
       await expect(pop).toContainText(
-        "部分字体会在缺失的码位画出占位符（方框、叉号等）；这些码位按缺失计。",
+        "部分字体会在缺失的码位画出方框、叉号等占位符；这些码位按缺失计。",
       );
       await page.keyboard.press("Escape");
       await expect(pop).toBeHidden();
