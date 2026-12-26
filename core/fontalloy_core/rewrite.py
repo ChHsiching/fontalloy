@@ -90,16 +90,11 @@ def weight_subfamily(weight: int, italic: bool) -> str:
     """The WWS style name of a ``(weight, italic)`` slot identity.
 
     The four RIBBI combinations keep their canonical names; every other
-    weight takes its registry name (a non-registry value the nearest
-    one, a tie preferring the lighter) with ``Italic`` appended for the
-    slanted style — the JetBrainsMono/Noto convention the identity
-    rewrite already stands behind.
+    weight takes its registry name or the actual numeric slot. Rounding
+    250 and 275 to standard names would collide with 200 and 300 in the
+    same collection. The borrowing decision only concerns the outlines.
     """
-    name = WEIGHT_NAMES.get(weight)
-    if name is None:
-        name = WEIGHT_NAMES[
-            min(WEIGHT_NAMES, key=lambda w: (abs(w - weight), w))
-        ]
+    name = WEIGHT_NAMES.get(weight, f"Weight {weight}")
     if name == "Regular":
         return "Italic" if italic else "Regular"
     if name == "Bold":

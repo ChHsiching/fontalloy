@@ -37,6 +37,7 @@ deterministic whenever the tables are.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from io import BytesIO
 from pathlib import Path
 
 from fontTools.ttLib import TTCollection, TTFont
@@ -53,6 +54,28 @@ DEFAULT_OUTPUT_FORMAT = "ttf"
 #: ``head.created`` is unset (0) — the pin must be a constant, never a
 #: clock reading, for builds to reproduce byte-identically.
 FALLBACK_TIMESTAMP = 1767225600
+
+
+def compact_collection_face(font: TTFont, timestamp: int) -> TTFont:
+    """Consume one completed TTC member and keep only its encoded tables.
+
+    TTCollection will still handle shared tables and offsets. Keeping
+    completed members as expanded glyphs until the final face is ready
+    otherwise multiplies peak memory by the number of weights.
+    """
+    _pin_timestamps(font, timestamp)
+    # FontTools keys TTC sharing by compiled table bytes. A temporary
+    # standalone SFNT stamps a *different* head checksum, which would
+    # prevent identical head tables from being shared in the collection.
+    adjustment = font["head"].checkSumAdjustment
+    buffer = BytesIO()
+    font.save(buffer, reorderTables=False)
+    font.close()
+    font.tables.clear()
+    buffer.seek(0)
+    compact = TTFont(buffer, lazy=True, recalcBBoxes=False, recalcTimestamp=False)
+    compact["head"].checkSumAdjustment = adjustment
+    return compact
 
 
 def save_output(

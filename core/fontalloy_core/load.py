@@ -249,7 +249,9 @@ def _load_face_at(
     """Load one face of ``path`` at ``face_index`` (shared load path)."""
     _select_face(path, face_index, role)
     try:
-        font = TTFont(path, fontNumber=face_index)
+        # Multi-face sources share one file. Do not buffer a whole
+        # collection in memory separately for each index.
+        font = TTFont(path, fontNumber=face_index, lazy=True)
     except Exception as exc:
         raise BuildError(f"{role} file is not a valid font: {path} ({exc})") from None
     try:

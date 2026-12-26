@@ -510,6 +510,26 @@ class TestUnionBoundaries:
         assert {slot["weight"] for slot in report["weights"]} == {400, 600}
 
 
+def test_intermediate_weights_have_distinct_installable_names(tmp_path):
+    # JetBrains Mono uses 200 / 300, Maple Mono NF CN uses 250 / 275.
+    # Naming each borrow after the nearest hundred hides installed faces.
+    base = synth_ttc(tmp_path / "latin.ttc", faces=[
+        dict(family="Latin", weight=w, subfamily=style, codepoints=BASE_CODEPOINTS)
+        for w, style in [(200, "ExtraLight"), (300, "Light"), (400, "Regular")]
+    ])
+    donor = synth_ttc(tmp_path / "chinese.ttc", faces=[
+        dict(family="Han", weight=w, subfamily=style, codepoints=(0x4E2D,))
+        for w, style in [(250, "Thin"), (275, "ExtraLight")]
+    ])
+    recipe = _recipe(tmp_path, f"base: {base.name}\ndonors: [{donor.name}]\noutput: {{format: ttc}}")
+    result = build(recipe, tmp_path / "weights.ttc")
+    with TTCollection(result.font_path) as collection:
+        assert [f["OS/2"].usWeightClass for f in collection.fonts] == [200, 250, 275, 300, 400]
+        for name_id in (3, 4, 6):
+            names = [f["name"].getDebugName(name_id) for f in collection.fonts]
+            assert len(set(names)) == len(names), names
+
+
 class TestSubsetByteIdentity:
     """A donor within the base's weights changes nothing (#27's pin)."""
 

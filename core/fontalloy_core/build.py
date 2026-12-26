@@ -94,6 +94,7 @@ from fontalloy_core.normalize import (
 )
 from fontalloy_core.output import (
     OUTPUT_FORMATS,
+    compact_collection_face,
     output_timestamp,
     save_output,
 )
@@ -513,6 +514,7 @@ def _build_staged(
             },
         )
         base_snapshots = [_face_snapshot(slot.base.font) for slot in slots]
+        completed: list[TTFont] = []
         slot_normalization: list[tuple[DonorNormalizationRecord, ...]] = []
         for slot, resolution in zip(slots, resolutions):
             donor_fonts = {
@@ -541,6 +543,12 @@ def _build_staged(
                 slot.base.font, OutputNaming(recipe.output.family)
             )
             apply_os2_corrections(slot.base.font)
+            if fmt == "ttc" and len(slots) > 1:
+                compact = compact_collection_face(slot.base.font, timestamp)
+                fonts.callback(compact.close)
+                completed.append(compact)
+            else:
+                completed.append(slot.base.font)
 
         # Stage: write the output at the single reproducible boundary —
         # pinned head timestamps, no recalculation, TTC dedup on. The
@@ -551,12 +559,10 @@ def _build_staged(
             "saving",
             {
                 "format": fmt,
-                "bytes_est": _estimated_output_bytes(recipe, fmt, len(slots)),
+                "bytes_est": _estimated_output_bytes(recipe, completed),
             },
         )
-        save_output(
-            [slot.base.font for slot in slots], staged, fmt, timestamp=timestamp
-        )
+        save_output(completed, staged, fmt, timestamp=timestamp)
     finally:
         fonts.close()
 
@@ -568,13 +574,13 @@ def _build_staged(
     _stage(
         "reporting", {"checks": 2 * len(slots) + len(recipe.rules)}
     )
-    readback = _read_back(staged, fmt, len(slots))
-    try:
-        output_cmaps = [set(font.getBestCmap()) for font in readback]
-        output_snapshots = [_face_snapshot(font) for font in readback]
-    finally:
-        for font in readback:
-            font.close()
+    output_cmaps = []
+    output_snapshots = []
+    for index in range(len(slots)):
+        _check_cancelled()
+        with TTFont(staged, fontNumber=index if fmt == "ttc" else -1, lazy=True) as font:
+            output_cmaps.append(set(font.getBestCmap()))
+            output_snapshots.append(_face_snapshot(font))
     per_slot_provenance = [
         _provenance(resolution, output_cmap)
         for resolution, output_cmap in zip(resolutions, output_cmaps)
@@ -724,17 +730,11 @@ def _source_facts(recipe: Recipe) -> dict[str, Any]:
     return {"files": len(files), "bytes": total}
 
 
-def _estimated_output_bytes(
-    recipe: Recipe, fmt: str, slots: int
-) -> int:
-    """The saving stage's rough size estimate from the source bytes.
-
-    One grafted copy per slot for a collection, the plain source total
-    otherwise — a scale reference while the write runs, never a promise
-    (the exact size lands on the done document).
-    """
-    total = _source_facts(recipe)["bytes"]
-    return total * (slots if fmt == "ttc" else 1)
+def _estimated_output_bytes(recipe: Recipe, completed: list[TTFont]) -> int:
+    """Use the actual encoded tables for collections, before TTC sharing."""
+    if len(completed) == 1:
+        return _source_facts(recipe)["bytes"]
+    return sum(table.length for font in completed for table in font.reader.tables.values())
 
 
 def _resolve_catalog(
@@ -878,15 +878,6 @@ def _pool_placeholders(pool: DonorPool) -> int:
     return len(union)
 
 
-def _read_back(output: Path, fmt: str, face_count: int) -> list[TTFont]:
-    """The built font's own faces, opened for the honest readback.
-
-    A woff2 output decodes on load like any other flavor; the report
-    always measures what is on disk.
-    """
-    if fmt == "ttc":
-        return [TTFont(output, fontNumber=index) for index in range(face_count)]
-    return [TTFont(output)]
 
 
 class _FaceSnapshot(NamedTuple):

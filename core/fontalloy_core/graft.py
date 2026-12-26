@@ -188,8 +188,11 @@ def _collect_with_components(
         return
     names[name] = _unique_name(_prefixed(key, name), reserved)
     if "glyf" in donor:
-        for component in getattr(donor["glyf"][name], "components", ()):
-            _collect_with_components(donor, key, component.glyphName, names, reserved)
+        table = donor["glyf"]
+        # getComponentNames can read the compact component list without
+        # expanding tens of thousands of source outlines.
+        for component in table.glyphs[name].getComponentNames(table):
+            _collect_with_components(donor, key, component, names, reserved)
 
 
 def _copy_glyph(
@@ -204,7 +207,9 @@ def _copy_glyph(
     """Scale a private outline and preserve the donor for other slots."""
     donor_advance, donor_lsb = donor["hmtx"][name]
     if "glyf" in donor:
-        glyph = copy.deepcopy(donor["glyf"][name])
+        table = donor["glyf"]
+        glyph = copy.deepcopy(table.glyphs[name])
+        glyph.expand(table)
         for component in getattr(glyph, "components", ()):
             component.glyphName = names[component.glyphName]
             if advance is not None:
@@ -237,9 +242,8 @@ def _scale_glyf_glyph(glyph, scale: float) -> None:
                 component.x = otRound(component.x * scale)
                 component.y = otRound(component.y * scale)
     elif getattr(glyph, "coordinates", None) is not None:
-        coordinates = glyph.coordinates
-        for index, (x, y) in enumerate(coordinates):
-            coordinates[index] = otRound(x * scale), otRound(y * scale)
+        glyph.coordinates.scale((scale, scale))
+        glyph.coordinates.toInt()
     for attr in ("xMin", "yMin", "xMax", "yMax"):
         value = getattr(glyph, attr, None)
         if value is not None:
