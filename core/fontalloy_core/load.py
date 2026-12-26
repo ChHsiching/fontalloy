@@ -250,32 +250,39 @@ def _load_face_at(
     _select_face(path, face_index, role)
     try:
         font = TTFont(path, fontNumber=face_index)
-        best_cmap = font.getBestCmap()
-    except Exception as exc:  # fontTools raises TTLibError and friends
+    except Exception as exc:
         raise BuildError(f"{role} file is not a valid font: {path} ({exc})") from None
-    if not best_cmap:
-        raise BuildError(f"{role} has no Unicode coverage (no usable cmap): {path}")
+    try:
+        best_cmap = font.getBestCmap()
+        if not best_cmap:
+            raise BuildError(f"{role} has no Unicode coverage (no usable cmap): {path}")
 
-    if "fvar" in font:
-        _instantiate(font, instance, role, path)
+        if "fvar" in font:
+            _instantiate(font, instance, role, path)
 
-    # A woff2 input is decoded: clearing the flavor makes every later
-    # save (and the pass-through output) a plain TTF.
-    font.flavor = None
-    italic, style_consistent = _style_identity(font)
-    return LoadedFace(
-        font=font,
-        info=FaceInfo(
-            path=path,
-            face_index=face_index,
-            family=_name(font, 16, 1),
-            subfamily=_name(font, 17, 2),
-            weight=_weight(font),
-            italic=italic,
-            variable=False,  # instantiated above: the face is static now
-            style_consistent=style_consistent,
-        ),
-    )
+        # A woff2 input is decoded: clearing the flavor makes every later
+        # save (and the pass-through output) a plain TTF.
+        font.flavor = None
+        italic, style_consistent = _style_identity(font)
+        return LoadedFace(
+            font=font,
+            info=FaceInfo(
+                path=path,
+                face_index=face_index,
+                family=_name(font, 16, 1),
+                subfamily=_name(font, 17, 2),
+                weight=_weight(font),
+                italic=italic,
+                variable=False,  # instantiated above: the face is static now
+                style_consistent=style_consistent,
+            ),
+        )
+    except BuildError:
+        font.close()
+        raise
+    except Exception as exc:
+        font.close()
+        raise BuildError(f"{role} file is not a valid font: {path} ({exc})") from None
 
 
 def scan_families(paths: Iterable[Path | str]) -> tuple[Family, ...]:

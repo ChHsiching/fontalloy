@@ -21,6 +21,61 @@ from conftest import BASE_CODEPOINTS, DONOR_CODEPOINTS
 from fontalloy_core import BuildError, RecipeError, build
 
 
+class TestSafeOutput:
+    @pytest.mark.parametrize("target", ["base.ttf", "donor.ttf", "recipe.yaml"])
+    def test_never_replace_an_input(self, recipe_file, target):
+        source = recipe_file.parent / target
+        before = source.read_bytes()
+        with pytest.raises(BuildError, match="input"):
+            build(recipe_file, source)
+        assert source.read_bytes() == before
+
+    def test_default_output_does_not_overwrite_a_same_named_font(self, base_font, recipe_file):
+        recipe = base_font.with_suffix(".yaml")
+        recipe.write_bytes(recipe_file.read_bytes())
+        before = base_font.read_bytes()
+        with pytest.raises(BuildError, match="input"):
+            build(recipe)
+        assert base_font.read_bytes() == before
+
+    def test_hard_link_to_a_donor_counts_as_the_same_input(self, recipe_file, donor_font):
+        alias = donor_font.with_name("alias.ttf")
+        alias.hardlink_to(donor_font)
+        with pytest.raises(BuildError, match="input"):
+            build(recipe_file, alias)
+        assert alias.samefile(donor_font)
+
+    def test_report_must_not_clobber_a_font_or_an_input(self, recipe_file, donor_font, tmp_path):
+        out = tmp_path / "safe.ttf"
+        for target in [out, donor_font, tmp_path / "same.html"]:
+            with pytest.raises(BuildError, match="input|overlap"):
+                build(recipe_file, out, report_path=target)
+            assert not out.exists()
+
+    def test_cancel_after_serialization_preserves_the_previous_artifacts(self, recipe_file, tmp_path):
+        from fontalloy_core.errors import BuildCancelled
+
+        targets = [tmp_path / name for name in ("a.ttf", "a.report.json", "a.report.html")]
+        for path in targets:
+            path.write_bytes(b"previous")
+        stages = []
+        with pytest.raises(BuildCancelled):
+            build(
+                recipe_file, targets[0],
+                progress=lambda stage, facts: stages.append(stage),
+                cancelled=lambda: "reporting" in stages,
+            )
+        assert all(path.read_bytes() == b"previous" for path in targets)
+        assert not list(tmp_path.glob("*.part"))
+
+    def test_invalid_report_destination_preserves_previous_font(self, recipe_file, tmp_path):
+        out = tmp_path / "untouched.ttf"
+        out.write_bytes(b"previous")
+        with pytest.raises(BuildError, match="report"):
+            build(recipe_file, out, report_path=tmp_path / "absent" / "report.json")
+        assert out.read_bytes() == b"previous"
+
+
 class TestRecipeValidation:
     """A recipe is parsed strictly and every failure names the field."""
 

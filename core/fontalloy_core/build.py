@@ -52,6 +52,7 @@ from __future__ import annotations
 import os
 import time
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -59,6 +60,7 @@ from typing import Any, NamedTuple
 from fontTools.ttLib import TTFont
 
 from fontalloy_core.assets import resolve_recipe_fonts
+from fontalloy_core.atomic import atomic_target
 from fontalloy_core.errors import BuildCancelled, BuildError
 
 #: Ticket #41: a deterministic per-stage delay (milliseconds) for the
@@ -201,6 +203,7 @@ def build(
     return build_recipe(
         recipe,
         output_path,
+        _recipe_path=Path(recipe_path),
         report_path=report_path,
         output_format=output_format,
         manifest=manifest,
@@ -219,6 +222,7 @@ def build_recipe(
     recipe: Recipe,
     output_path: Path | str | None = None,
     *,
+    _recipe_path: Path | None = None,
     report_path: Path | str | None = None,
     output_format: str | None = None,
     manifest: Path | str | None = None,
@@ -238,6 +242,88 @@ def build_recipe(
     catalog; see :func:`build`).
     """
 
+    if recipe.base.is_catalog_ref or any(
+        ref.is_catalog_ref for ref in recipe.donors
+    ):
+        recipe = _resolve_catalog(recipe, manifest, fonts_dir)
+
+    fmt = output_format if output_format is not None else recipe.output.format
+    if fmt not in OUTPUT_FORMATS:
+        raise BuildError(
+            f"unknown output format {fmt!r} "
+            f"(the build accepts: {', '.join(OUTPUT_FORMATS)})"
+        )
+    output = (
+        Path(output_path)
+        if output_path is not None
+        else Path(f"fontalloy.{fmt}")
+    )
+
+    report = Path(report_path) if report_path is not None else output.with_suffix(".report.json")
+    html = report.with_suffix(".html")
+    inputs = set(_source_files(recipe))
+    for ref in (recipe.base, *recipe.donors):
+        inputs.update(ref.paths)
+        if ref.path is not None:
+            inputs.add(ref.path)
+    if _recipe_path is not None:
+        inputs.add(_recipe_path)
+    if manifest is not None or DEFAULT_MANIFEST.is_file():
+        inputs.add(Path(manifest) if manifest is not None else DEFAULT_MANIFEST)
+    _check_destinations((output, report, html), inputs)
+
+    # Stage all three siblings. Failure or cancellation, including during
+    # readback and report generation, must leave previous results intact.
+    try:
+        with ExitStack() as files:
+            staged_font = files.enter_context(atomic_target(output))
+            staged_report = files.enter_context(atomic_target(report))
+            staged_html = files.enter_context(atomic_target(html))
+            with ExitStack() as fonts:
+                verification = _build_staged(
+                    recipe, fmt, output, staged_font, fonts, progress, cancelled
+                )
+            verification.write(staged_report)
+            staged_html.write_text(render_html(verification), encoding="utf-8")
+            if cancelled is not None and cancelled():
+                raise BuildCancelled()
+    except OSError as exc:
+        raise BuildError(f"cannot write the output font or verification report: {exc}") from None
+
+    return BuildOutput(
+        font_path=output,
+        report_path=report,
+        report=verification,
+        format=fmt,
+        report_html_path=html,
+    )
+
+
+def _check_destinations(outputs: tuple[Path, ...], inputs: set[Path]) -> None:
+    """Reject aliases, including symlinks, hard links and implicit report names."""
+    def overlaps(left: Path, right: Path) -> bool:
+        if left.resolve() == right.resolve():
+            return True
+        return left.exists() and right.exists() and left.samefile(right)
+
+    for index, path in enumerate(outputs):
+        if any(overlaps(path, source) for source in inputs):
+            raise BuildError(f"output would overwrite an input file: {path}")
+        if any(overlaps(path, other) for other in outputs[:index]):
+            raise BuildError(f"output and report destinations overlap: {path}")
+        if path.is_dir():
+            raise BuildError(f"output or report destination is a directory: {path}")
+
+
+def _build_staged(
+    recipe: Recipe,
+    fmt: str,
+    output: Path,
+    staged: Path,
+    fonts: ExitStack,
+    progress: Callable[[str, dict[str, Any] | None], None] | None,
+    cancelled: Callable[[], bool] | None,
+) -> VerificationReport:
     # Round 13 (owner item 5): the stage callback carries the facts the
     # pipeline already knows alongside the stage name — the live
     # quantitative readout the build panel shows beside the elapsed
@@ -270,30 +356,11 @@ def build_recipe(
         if progress is not None and stage_now is not None:
             progress(stage_now, facts)
 
-    if recipe.base.is_catalog_ref or any(
-        ref.is_catalog_ref for ref in recipe.donors
-    ):
-        recipe = _resolve_catalog(recipe, manifest, fonts_dir)
-
-    fmt = output_format if output_format is not None else recipe.output.format
-    if fmt not in OUTPUT_FORMATS:
-        raise BuildError(
-            f"unknown output format {fmt!r} "
-            f"(the build accepts: {', '.join(OUTPUT_FORMATS)})"
-        )
-    output = (
-        Path(output_path)
-        if output_path is not None
-        else Path(f"fontalloy.{fmt}")
-    )
-
-    # The base faces the matrix draws from: a pinned face contributes
-    # one, an unpinned file all of them. The one-face rule for the
-    # single-file formats moves to the slot-count check below, so a
-    # weights selection of one slot can stand in for a face pin.
     _stage("loading", _source_facts(recipe))
     _verify_pinned_sources(recipe)
     bases = load_faces(recipe.base, role="base font")
+    for base in bases:
+        fonts.callback(base.font.close)
     # A base pattern that over-matches (two name-table families in one
     # directory — a cut prefix that also prefixes another family's
     # files) would silently mix families into one output: every face is
@@ -311,10 +378,10 @@ def build_recipe(
     # report, never silent.
     bases, skipped_base_faces = resolve_base_faces(bases)
     pools: dict[str, DonorPool] = {}
-    loaded_donors: list[LoadedFace] = []
     for index, ref in enumerate(recipe.donors):
         faces = load_faces(ref, role=f"donor font {index}")
-        loaded_donors.extend(faces)
+        for face in faces:
+            fonts.callback(face.font.close)
         pools[f"donor-{index}"] = _donor_pool(f"donor-{index}", faces, ref, index)
 
     _stage("planning")
@@ -335,6 +402,9 @@ def build_recipe(
     slots = tuple(
         sorted(slots, key=lambda slot: (slot.base.info.weight, slot.base.info.italic))
     )
+    for slot in slots:
+        if slot.borrowed_base is not None:
+            fonts.callback(slot.base.font.close)
     if fmt != "ttc" and len(slots) > 1:
         if recipe.weights:
             raise BuildError(
@@ -485,13 +555,10 @@ def build_recipe(
             },
         )
         save_output(
-            [slot.base.font for slot in slots], output, fmt, timestamp=timestamp
+            [slot.base.font for slot in slots], staged, fmt, timestamp=timestamp
         )
     finally:
-        for base in bases:
-            base.font.close()
-        for donor in loaded_donors:
-            donor.font.close()
+        fonts.close()
 
     # Read the built font back: the report's in_output flags record what
     # the output cmap actually covers, not what the pipeline intended —
@@ -501,7 +568,7 @@ def build_recipe(
     _stage(
         "reporting", {"checks": 2 * len(slots) + len(recipe.rules)}
     )
-    readback = _read_back(output, fmt, len(slots))
+    readback = _read_back(staged, fmt, len(slots))
     try:
         output_cmaps = [set(font.getBestCmap()) for font in readback]
         output_snapshots = [_face_snapshot(font) for font in readback]
@@ -535,7 +602,7 @@ def build_recipe(
         sources=sources,
         provenance=per_slot_provenance[0],
         output_path=output,
-        output_sha256=file_sha256(output),
+        output_sha256=file_sha256(staged),
         rules=tuple(
             RuleRecord(
                 id=rule_id(index),
@@ -622,34 +689,7 @@ def build_recipe(
         ),
     )
 
-    if report_path is None:
-        report_path = output.with_name(f"{output.stem}.report.json")
-    report_path = Path(report_path)
-    try:
-        report.write(report_path)
-    except OSError as exc:
-        raise BuildError(
-            f"cannot write the verification report: {report_path} ({exc})"
-        ) from None
-
-    # The human-readable form, rendered beside the machine form (issue
-    # #12): the same deterministic content as the JSON.
-    report_html_path = report_path.with_suffix(".html")
-    try:
-        report_html_path.write_text(render_html(report), encoding="utf-8")
-    except OSError as exc:
-        raise BuildError(
-            f"cannot write the rendered verification report: "
-            f"{report_html_path} ({exc})"
-        ) from None
-
-    return BuildOutput(
-        font_path=output,
-        report_path=report_path,
-        report=report,
-        format=fmt,
-        report_html_path=report_html_path,
-    )
+    return report
 
 
 def _source_files(recipe: Recipe) -> list[Path]:
