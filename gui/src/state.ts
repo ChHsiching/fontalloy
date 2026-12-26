@@ -138,30 +138,28 @@ export interface LoadedFont {
    * recipes reference it verbatim against the serve).
    */
   path?: string;
+  /** Exact scan result. One UI record per family, one URL face per member. */
+  members?: ReadonlyArray<{
+    path?: string;
+    face: number;
+    weight: number;
+    italic: boolean;
+  }>;
   /** The catalog identity (manifest family + variant), for catalog picks. */
   catalog?: FontCatalogIdentity;
   /**
    * The face's honest (placeholder-filtered) coverage as sorted,
    * disjoint run-length intervals from the serve's scan (ticket #36)
    * — the counters and the missing view compute over these; the
-   * representative record carries them, data-only siblings do not.
+   * representative face provides the default preview.
    */
   intervals: CpIntervals;
   /**
    * The suspected-placeholder codepoints, same run shape: the grid
    * keeps rendering the font's own glyph under the missing style for
-   * these (round 20). Absent for the data-only sibling records.
+   * these (round 20).
    */
   placeholderIntervals?: CpIntervals;
-  /**
-   * The face's own slot as the scan reported it (ticket #36): the
-   * recipe's weight-matrix tier reads the pick's faces from these
-   * records when the serve's /fonts index cannot see the pick's files
-   * (an uploaded pick's bytes live in the serve's scratch, which no
-   * --font-dir enumerates).
-   */
-  weight?: number;
-  italic?: boolean;
 }
 
 /* ---------- catalog (ticket #30: the serve-owned catalog) ---------- */

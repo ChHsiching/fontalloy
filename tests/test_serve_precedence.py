@@ -390,6 +390,11 @@ class TestFailures:
         assert response.status == 400
         assert "nope" in response.json()["error"]
 
+    def test_missing_picks_returns_a_validation_error(self, prec_service):
+        response = prec_service.post("/precedence-resolve", {})
+        assert response.status == 400
+        assert "picks" in response.json()["error"]
+
     def test_picks_must_be_a_mapping(self, prec_service, prec_fonts):
         body = layered_body(prec_fonts)
         body["picks"] = [body["picks"]["base"]]

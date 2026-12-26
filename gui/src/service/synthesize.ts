@@ -18,20 +18,14 @@
 import { store, type LoadedFont } from "../state";
 import { defaultDraft, type FontSlot } from "../recipe/model";
 import { recipeJson } from "../recipe/json";
-import {
-  applySettingsToDraft,
-  fileFaceSlots,
-  patternFaceSlots,
-  type FaceSlot,
-} from "../recipe/settings";
+import { applySettingsToDraft } from "../recipe/settings";
 import { applyRulesToDraft } from "../precedence/serialize";
-import { localFaceSet, pickRefs } from "../precedence/picks";
 import { probeArtifact, saveArtifact, saveArtifactAs } from "../platform/artifacts";
 import { isTauri, readConfig, serveProbeAddress } from "../platform/config";
-import { ensureSystemFonts, systemFamilies } from "./systemfonts";
+import { ensureSystemFonts } from "./systemfonts";
 import { flashFontNameInput } from "../kit/topBar";
 import { appMessages } from "../ui/charmap";
-import { ServeClient, type CatalogDocument, type FaceDocument, type FontsDocument, type ReportDocument } from "./client";
+import { ServeClient, type CatalogDocument, type FontsDocument, type ReportDocument } from "./client";
 import {
   addBuild,
   patchBuild,
@@ -225,28 +219,6 @@ export function familyCutPattern(fileName: string): string {
 }
 
 /**
- * The SAME-DIR family pattern of a LOCAL base pick (round 13, owner
- * item 7): the cut-prefix glob over the representative's own basename,
- * extension-LESS — `AlloyFamily-Regular.ttf` yields `AlloyFamily-*`,
- * so the service's directory scan pulls in every sibling face of the
- * family whatever container it ships in (ttf, otf, ttc, woff2; the
- * core filters the matches to font files). The dash keeps the glob to
- * ONE cut exactly like the catalog pattern: `AlloyFamily-*` never
- * matches `AlloyFamilyMono-Regular.ttf`. A file whose last segment is
- * not a subfamily word cannot be narrowed mechanically and keeps its
- * exact name (the reference then stays single-file).
- */
-export function localFamilyPattern(fileName: string): string {
-  const dot = fileName.lastIndexOf(".");
-  const stem = dot > 0 ? fileName.slice(0, dot) : fileName;
-  const split = /^(.*)([-_])([^-_]+)$/.exec(stem);
-  if (split !== null && SUBFAMILY_WORD.test(split[3]!)) {
-    return `${split[1]!}${split[2]!}*`;
-  }
-  return fileName;
-}
-
-/**
  * The on-disk path of a loaded font, for the recipe: the platform's own
  * path when it has one (catalog storage, the Tauri file dialog), else a
  * match by file name against the service's /fonts listing (the browser
@@ -409,211 +381,46 @@ export function selectedPicks(): {
   };
 }
 
-/**
- * The recipe draft for the given font slots. `faces` is the
- * service's /fonts index when one is connected (weight-slot selection);
- * empty degrades the weight selection to the default — normalization
- * needs no face data.
- *
- * Round 12 (owner item 8): a catalog base pick builds the family's
- * whole weight matrix — the cut pattern resolves to every face of the
- * variant, and a multi-face output can only be packaged as a
- * collection. Round 13 (owner item 7): a LOCAL base pick with
- * same-dir siblings carries the same shape of pattern and follows the
- * SAME auto tier — no forked format logic, the pattern is the input.
- * Single-file references (local or catalog) keep the plain ttf.
- *
- * Round 14: a pattern slot's weight selection enumerates the index by
- * the pattern (patternFaceSlots) instead of degrading to the default —
- * the 字重合并方式 modes stay live for family picks.
- */
+/** Capture the click-time settings and pair before any asynchronous lookup. */
 export function buildWorkspaceDraft(
   slots: { en: FontSlot; cjk: FontSlot },
-  faces: readonly FaceDocument[] = [],
-  recordFaces: { base: FaceSlot[]; donor: FaceSlot[] } = {
-    base: [],
-    donor: [],
-  },
+  picks = selectedPicks(),
+  workspace = store.get(),
 ): ReturnType<typeof defaultDraft> {
-  const { rules, settings, outputFamily } = store.get();
+  const { rules, settings, outputFamily } = workspace;
   const draft = defaultDraft();
   draft.base = slots.en;
   draft.donors = [slots.cjk];
-  // The top bar's font-name field is the recipe's output family.
   draft.output.family = outputFamily || "ChHsich";
-  // A slot's face data from the service's /fonts index: a pattern
-  // reference enumerates by its pattern (round 14 — the same faces the
-  // service's own resolution pulls in), a single-file reference by its
-  // exact path.
-  const slotFaces = (slot: FontSlot): FaceSlot[] =>
-    slot.pattern !== undefined
-      ? patternFaceSlots(faces, slot.pattern, slot.path !== "" ? slot.path : null)
-      : fileFaceSlots(faces, slot.path);
-  // The AUTO tier: a multi-face family pick packages the weight
-  // matrix as a collection; anything else is a plain ttf. The face
-  // COUNT comes from the index when it can see the pattern's faces
-  // (round 14): a pick whose family resolves to ONE file builds that
-  // file as a plain ttf, exactly like a single-file reference; an
-  // index that cannot see the faces keeps the round-12 assumption —
-  // a patterned family pick packages as ttc. An explicit 输出格式
-  // setting wins — applySettingsToDraft runs AFTER this and
-  // overwrites the format when the user chose one ("auto" leaves it,
-  // so this resolution is the value that ships).
-  // Ticket #36: the index cannot see an UPLOADED pick's files (its
-  // bytes live in the serve's scratch, which no --font-dir enumerates)
-  // — the pick's own scanned records carry its face slots, exactly
-  // what the weight-matrix tier needs. The index stays the source for
-  // every pick it CAN see (the --font-dir families, catalog cuts).
-  const indexed = (slot: FontSlot): FaceSlot[] => slotFaces(slot);
-  // A PATTERNED slot keeps the index's verdict even when it enumerates
-  // nothing (a catalog cut the index cannot see still packages as ttc,
-  // the round-12 assumption) — the record fallback is for PATTERN-LESS
-  // picks whose exact file the index cannot see (the upload scratch).
-  const fallback = (slot: FontSlot, records: FaceSlot[]): FaceSlot[] => {
-    const seen = indexed(slot);
-    if (seen.length > 0) return seen;
-    return slot.pattern === undefined ? records : seen;
-  };
-  const baseFaces = fallback(slots.en, recordFaces.base);
-  const donorFaces = fallback(slots.cjk, recordFaces.donor);
-  if (draft.output.format === "auto") {
-    draft.output.format =
-      slots.en.pattern !== undefined && baseFaces.length !== 1 ? "ttc" : "ttf";
-  }
-  // The SAME rule state the preview grid resolves (issue #18): the
-  // build and the preview can never drift apart.
   applyRulesToDraft(draft, rules);
-  // The synthesis settings (issue #19): baseline / CJK width land in
-  // the normalization block, the weight merge mode in the weights
-  // selection, over the same face data the format tier counted.
-  applySettingsToDraft(draft, settings, baseFaces, donorFaces);
+  applySettingsToDraft(draft, settings, picks.en?.members ?? [], picks.cjk?.members ?? []);
   return draft;
 }
 
-/**
- * The pattern a pick's PATH-form slot carries (round 14): a LOCAL pick
- * keeps the round-13 same-dir cut glob (extension-less, only when the
- * load path actually discovered sibling faces — single-file semantics
- * otherwise) in BOTH roles (round 23, owner item 6: a local DONOR whose
- * family has sibling faces pools them into nearest-weight matching
- * exactly like a base — a bare single-file donor pins ONE donor face
- * onto every slot, which is how a 16-slot build shipped the family's
- * Medium everywhere while the pick was the family default); a CATALOG
- * pick carries the FAMILY CUT pattern of its representative face
- * whatever the resolution form — the pick is the family, and a
- * reference that drops the pattern narrows the build to the
- * representative alone (round 14's owner report: one weight slot where
- * the family ships sixteen). Undefined when the representative's name
- * cannot be narrowed (no `*` in the pattern).
- */
-function pickPathPattern(font: LoadedFont): string | undefined {
-  if (font.origin === "local") {
-    // Only a pick whose load discovered same-dir siblings.
-    if (localFaceSet(store.get().fonts, font).length <= 1) {
-      return undefined;
-    }
-    const pattern = localFamilyPattern(font.fileName);
-    return pattern.includes("*") ? pattern : undefined;
-  }
+/** Preserve the scan's actual members. File names do not identify families:
+ * uploads get unique prefixes and a TTC may contain unrelated families. */
+export function pathSlot(font: LoadedFont, path: string): FontSlot {
+  const slot: FontSlot = { catalog: null, path, face: null };
   if (font.origin === "catalog") {
     const pattern = familyCutPattern(font.fileName);
-    return pattern.includes("*") ? pattern : undefined;
+    if (pattern.includes("*")) slot.pattern = pattern;
+  } else if (font.members?.length && (font.members.length > 1 ||
+    font.members[0]!.face !== 0 || /\.ttc$/i.test(path))) {
+    slot.faces = font.members.map((member) => ({
+      path: member.path ?? path,
+      face: member.face,
+    }));
   }
-  if (font.origin === "system") {
-    // Round 24: the family cut glob, but only when it provably selects
-    // THIS family's faces — system directories mix families behind
-    // shared prefixes (Arial vs Arial Rounded), and a pattern that
-    // pooled another family's faces would build the wrong matrix (the
-    // core's multi-family guard would catch it loudly; not pooling is
-    // kinder). Every face the glob matches in the scanned index must
-    // belong to this family.
-    const pattern = familyCutPattern(font.fileName);
-    if (!pattern.includes("*")) return undefined;
-    const re = globRegExp(pattern);
-    const mine = new Set(
-      systemFamilies()
-        .find((family) => family.family === font.cssFamily)
-        ?.faces.map((face) => face.file) ?? [],
-    );
-    if (mine.size === 0) return undefined;
-    const dirOf = (p: string): string => p.slice(0, Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\")));
-    const dir = font.path !== undefined ? dirOf(font.path) : null;
-    const foreign = systemFamilies().some((family) =>
-      family.faces.some(
-        (face) =>
-          family.family !== font.cssFamily &&
-          re.test(face.file) &&
-          (dir === null || dirOf(face.path) === dir),
-      ),
-    );
-    return foreign ? undefined : pattern;
-  }
-  return undefined;
+  return slot;
 }
 
-/** A bare-filename glob as a case-sensitive RegExp (`*`/`?` only). */
-function globRegExp(pattern: string): RegExp {
-  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(
-    `^${escaped.replace(/\*/g, ".*").replace(/\?/g, ".")}$`,
-  );
-}
-
-/**
- * The recipe slot for one picked font (round 6; round 12 for the base
- * pattern; round 13 for the LOCAL base pattern; round 14 for the
- * pattern on EVERY catalog pick's path form). Order matters:
- *
- * 1. The PATH form whenever the service's own /fonts listing can see
- *    the file — the serve vouches for that path, and a bare path is
- *    always buildable. (A serve started from a repository checkout
- *    answers /catalog with the repo manifest whose artifacts are NOT
- *    fetched; preferring the catalog form there would submit a
- *    reference that dies with "not fetched" while a working path
- *    exists.) The slot carries the pick's family pattern
- *    (`pickPathPattern`): a LOCAL pick — base OR donor (round 23,
- *    owner item 6) — whose load discovered same-directory sibling
- *    faces (round 13, owner item 7) carries the extension-less
- *    SAME-DIR glob over the representative's basename; a CATALOG pick
- *    (round 14) carries the FAMILY CUT pattern of its representative
- *    face in BOTH roles — the pick is the family, and without the
- *    pattern the path form would narrow the build to the
- *    representative alone (the round-14 owner report: a 16-face
- *    JetBrainsMono pick building ONE weight slot; the round-23 report:
- *    a donor narrowed to one face pins that face onto EVERY slot). A
- *    one-file family (no siblings, or a name the rule cannot narrow)
- *    keeps the bare path: single-face semantics.
- * 2. The CATALOG-FAMILY reference — `{family, variant}` naming what
- *    the manifest pins — for catalog picks the listing CANNOT see (a
- *    serve whose /fonts scan does not reach the catalog layout's
- *    nested faces). The BASE carries the FAMILY CUT pattern (round
- *    12): a glob over the representative face's own file name that
- *    resolves to every face of the picked variant's cut, so the base's
- *    faces — and only those — become the output weight matrix (a Nerd
- *    Fonts zip mixes other cuts into the same artifact; the manifest
- *    entry's variant already narrowed the variant, the cut keeps the
- *    pick to ONE family). The DONOR references the whole variant
- *    pattern-free, as before: its faces pool into nearest-weight
- *    matching, and its stored file naming need not match the service's
- *    artifact faces.
- *
- * Null when neither form resolves (the caller's inline failure).
- *
- * Exported since ticket #35: the precedence-resolve request resolves
- * its picks through the SAME slot logic a build submission uses — one
- * path, never a fork.
- */
+/** Shared by the precedence request and build submission. */
 export async function resolvePickSlot(
   font: LoadedFont,
   role: "base" | "donor",
 ): Promise<FontSlot | null> {
   const path = await resolveFontPathWithRefresh(font);
-  if (path !== null) {
-    const slot: FontSlot = { catalog: null, path, face: null };
-    const pattern = pickPathPattern(font);
-    if (pattern !== undefined) slot.pattern = pattern;
-    return slot;
-  }
+  if (path !== null) return pathSlot(font, path);
   if (font.origin === "catalog" && font.catalog) {
     const doc = await ensureCatalogIndex();
     const family = doc?.families.find((f) => f.family === font.catalog!.family);
@@ -739,7 +546,8 @@ export async function synthesize(): Promise<void> {
   // first, so the panel (its animation included) only showed after
   // whatever they cost. A failure settles this row like any build
   // error; the same-name gate drops it and hands off to the card.
-  const pendingRow = newBuildRow(store.get().outputFamily || "ChHsich");
+  const workspace = store.get();
+  const pendingRow = newBuildRow(workspace.outputFamily || "ChHsich");
   addBuild(pendingRow);
 
   // Resolve both picks to recipe slots BEFORE anything builds — catalog
@@ -763,26 +571,7 @@ export async function synthesize(): Promise<void> {
     return;
   }
 
-  // The SAME draft the no-service CLI panel builds (issue #22's
-  // absorption): the two font slots, the rail's rule state, the
-  // settings — one recipe model, one wire-JSON serializer, for the
-  // service submission and the panel's download alike.
-  const faces = synthStore.get().service.fontsIndex?.families.flatMap(
-    (family) => family.faces,
-  ) ?? [];
-  const picks = pickRefs();
-  const recordSlot = (font: LoadedFont | null): FaceSlot[] =>
-    font === null
-      ? []
-      : localFaceSet(store.get().fonts, font).map((record) => ({
-          weight: record.weight ?? 400,
-          italic: record.italic ?? false,
-        }));
-  const draft = buildWorkspaceDraft(
-    { en: enSlot, cjk: cjkSlot },
-    faces,
-    { base: recordSlot(picks.base), donor: recordSlot(picks.donor) },
-  );
+  const draft = buildWorkspaceDraft({ en: enSlot, cjk: cjkSlot }, { en, cjk }, workspace);
   patchBuild(pendingRow.id, { family: draft.output.family });
 
   // The GATE: does a file already sit at the target this name resolves

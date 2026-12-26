@@ -215,12 +215,8 @@ test("system fonts list by coverage, pick as URL faces, evict on unload, and bui
     await expect(synthesize).toHaveAttribute("aria-disabled", "false");
     await pointerClick(page, synthesize);
     const body = await bodyPromise;
-    expect(String((body.base as Record<string, unknown>).path)).toContain(
-      "AlloyEN-Regular.ttf",
-    );
-    expect(
-      String((body.donors as Record<string, unknown>[])[0]!.path),
-    ).toContain("AlloyBoth-Regular.ttf");
+    expect(body.base).toEqual(expect.stringMatching(/[\\/]AlloyEN-Regular\.ttf$/));
+    expect(body.donors).toEqual([expect.stringMatching(/[\\/]AlloyBoth-Regular\.ttf$/)]);
 
     const panel = page.locator('[data-testid="build-panel"]');
     await expect(panel).toBeVisible();

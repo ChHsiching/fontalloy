@@ -680,8 +680,6 @@ test.describe("scene previews and synthesis settings", () => {
         width_factor: 1.8,
       });
 
-      // Weight mode "base only": an explicit slot per base-file face
-      // (the fixtures are single 400 faces, shared by both files).
       await pickSetting(page, "weightMode", "仅保留英文字体提供的字重");
       await pointerClick(page, synthesize);
       await expect(page.locator(".build-row").nth(2)).toBeVisible({
@@ -692,17 +690,15 @@ test.describe("scene previews and synthesis settings", () => {
         mode: "optical",
         width_factor: 1.8,
       });
-      expect(submissions[2]!.weights).toEqual([{ weight: 400 }]);
+      expect(submissions[2]!.weight_mode).toBe("base");
 
-      // Weight mode "donor only": the shared weights only — with these
-      // fixtures the same single 400 slot.
       await pickSetting(page, "weightMode", "仅保留中文字体提供的字重");
       await pointerClick(page, synthesize);
       await expect(page.locator(".build-row").nth(3)).toBeVisible({
         timeout: 30_000,
       });
       expect(submissions.length).toBe(4);
-      expect(submissions[3]!.weights).toEqual([{ weight: 400 }]);
+      expect(submissions[3]!.weight_mode).toBe("donor");
 
       // And the builds themselves settle done with the non-default
       // settings (the pipeline accepted the mapped recipe).

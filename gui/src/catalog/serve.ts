@@ -532,6 +532,9 @@ export function ensureCatalogRegistered(
     fileName: cut.representative ?? winners[0]!.file,
     origin: "catalog",
     catalog: identity,
+    members: winners.map(({ weight, italic, face_index }) => ({
+      weight, italic, face: face_index,
+    })),
     intervals: coverageFace.coverage.intervals as unknown as CpIntervals,
     placeholderIntervals: coverageFace.coverage
       .placeholder_intervals as unknown as CpIntervals,

@@ -22,7 +22,7 @@
 
 import { store, type LoadedFont } from "../state";
 import { synthStore, SIDECAR_TIMEOUT_ERROR } from "../service/state";
-import { buildWorkspaceDraft, connectService } from "../service/synthesize";
+import { buildWorkspaceDraft, connectService, pathSlot } from "../service/synthesize";
 import { recipeFileName, recipeJson } from "../recipe/json";
 import type { FontSlot } from "../recipe/model";
 import { brandMark } from "../kit/topBar";
@@ -61,11 +61,7 @@ function workspaceCliDraft(): ReturnType<typeof buildWorkspaceDraft> | null {
   const en = fonts.find((f) => f.cssFamily === selected.en);
   const cjk = fonts.find((f) => f.cssFamily === selected.cjk);
   if (!en || !cjk) return null;
-  const slot = (font: LoadedFont): FontSlot => ({
-    catalog: null,
-    path: recipePathHint(font) ?? "",
-    face: null,
-  });
+  const slot = (font: LoadedFont): FontSlot => pathSlot(font, recipePathHint(font) ?? "");
   return buildWorkspaceDraft({ en: slot(en), cjk: slot(cjk) });
 }
 

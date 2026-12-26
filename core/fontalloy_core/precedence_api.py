@@ -184,7 +184,7 @@ def _parse_request(
             f"unknown precedence field {unknown[0]!r} "
             f"(the request accepts: {', '.join(REQUEST_FIELDS)})"
         )
-    picks = body["picks"]
+    picks = body.get("picks")
     if not isinstance(picks, dict):
         raise RecipeError(
             "precedence field 'picks' must be a mapping with 'base' (a font "
@@ -279,8 +279,13 @@ def _pick_coverage(ref, role: str) -> set[int]:
     """One pick's honest coverage: the placeholder-aware union over the
     faces its reference selects (the same loading a build performs)."""
     union: set[int] = set()
-    for face in load_faces(ref, role=role):
-        union |= set(face_coverage(face.font).codepoints)
+    faces = load_faces(ref, role=role)
+    try:
+        for face in faces:
+            union.update(face_coverage(face.font).codepoints)
+    finally:
+        for face in faces:
+            face.font.close()
     return union
 
 

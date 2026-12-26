@@ -106,6 +106,7 @@ def plan_matrix(
     requests: Sequence[WeightRequest],
     *,
     union: bool = True,
+    donor_only: bool = False,
 ) -> tuple[MatrixSlot, ...]:
     """Plan the requested weight/style matrix over the loaded faces.
 
@@ -116,6 +117,7 @@ def plan_matrix(
     the module docstring) — unless ``union`` is false, which a pinned
     base reference asks for: a face pin narrows the matrix to that one
     face (ADR-0006), an explicit selection like a ``weights`` entry.
+    With ``donor_only``, only weights supplied by a donor are requested.
     Otherwise each request must match a base face's
     ``(usWeightClass, italic)`` exactly — a weight the base has no face
     for is a clear :class:`~fontalloy_core.errors.BuildError`, never a
@@ -126,6 +128,20 @@ def plan_matrix(
     listed.
     """
     if not requests:
+        if donor_only:
+            # Select donor weights, retaining the base's styles where
+            # available. A donor-only weight borrows a real container
+            # just as in the default union, including style fallback.
+            wanted = {face.info.weight for pool in pools.values() for face in pool.faces}
+            slots = [
+                slot for slot in _union_matrix(bases, pools)
+                if slot.base.info.weight in wanted
+            ]
+            missing = wanted - {slot.base.info.weight for slot in slots}
+            for weight in sorted(missing):
+                italic = all(face.info.italic for face in bases)
+                slots.append(_borrowed_slot(bases, pools, weight, italic))
+            return tuple(slots)
         if union:
             return _union_matrix(bases, pools)
         return tuple(

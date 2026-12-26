@@ -95,7 +95,9 @@ export function recipeJson(draft: RecipeDraft): Record<string, unknown> {
   // Weight matrix: sent only when a slot is declared. An incomplete
   // slot (null weight) serializes as null — the serve's strict parser
   // names it at submit time; there is no client-side gate (ticket #29).
-  if (draft.weights.length > 0) {
+  if (draft.weightMode) {
+    out.weight_mode = draft.weightMode;
+  } else if (draft.weights.length > 0) {
     out.weights = draft.weights.map((slot) => {
       const entry: Record<string, unknown> = { weight: slot.weight };
       if (slot.style === "italic") entry.style = "italic";

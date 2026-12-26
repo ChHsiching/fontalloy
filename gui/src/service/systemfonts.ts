@@ -131,9 +131,8 @@ function faceFileName(
  * Load and register one picked system family (ticket #34): one URL
  * FontFace per (weight, style) slot — the document's representative
  * -first order decides among equals — under the family's own
- * name-table name, plus ONE registry record for the representative
- * and data-only records for the other faces (the sibling discipline:
- * names only, no rows of their own). Returns the family's css key —
+ * name-table name. One registry record holds the representative and
+ * the selected faces for synthesis. Returns the family's css key —
  * the existing record when an earlier source (catalog, local)
  * already registered the same name-table family under it.
  */
@@ -181,24 +180,10 @@ export function registerSystemFamily(
     path: rep.path,
     intervals: rep.intervals as unknown as CpIntervals,
   };
-  const siblings: LoadedFont[] = kept
-    .filter((face) => face !== rep)
-    .map((face) => ({
-      cssFamily: family.family,
-      family: family.family,
-      names: {
-        family: face.family,
-        display:
-          face.subfamily && face.subfamily !== "Regular"
-            ? `${face.family} ${face.subfamily}`
-            : face.family,
-      },
-      fileName: faceFileName(face, facesPerPath),
-      origin: "system" as const,
-      path: face.path,
-      intervals: [],
-    }));
-  store.set({ fonts: [...store.get().fonts, record, ...siblings] });
+  record.members = kept.map(({ path, face, weight, italic }) => ({
+    path, face, weight, italic,
+  }));
+  store.set({ fonts: [...store.get().fonts, record] });
   return family.family;
 }
 

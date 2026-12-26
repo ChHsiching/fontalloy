@@ -19,7 +19,7 @@
 // ignores CSS font-synthesis — it draws the font's own glyphs, so a
 // sheared upright slot shows up as measured slant).
 import { test, expect } from "@playwright/test";
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { pointerClick, waitForFontsReady } from "./helpers";
@@ -40,7 +40,21 @@ test("style parity: an oblique side-cut base merges one face per slot", async ({
   const [regular] = await generateStyleCutFamily(cut);
   const donor = await generateKaiDonor(dir);
   const service = await spawnServeOverFonts(dir);
-  const serviceUrl = await service.url;
+  try {
+    await checkStyleParity(page, dir, regular!, donor, await service.url);
+  } finally {
+    await service.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+async function checkStyleParity(
+  page: import("@playwright/test").Page,
+  dir: string,
+  regular: string,
+  donor: string,
+  serviceUrl: string,
+) {
 
   // The build: the family-cut pattern pools the three styles exactly
   // like the picker's recipe does.
@@ -108,8 +122,12 @@ test("style parity: an oblique side-cut base merges one face per slot", async ({
   await pointerClick(page, page.locator('[data-role="picker-cjk"] .kit-hd'));
   await expect(page.locator('[data-picker-popup="cjk"]')).toBeVisible();
   await page.locator("input[data-role='font-file']").setInputFiles(artifact);
-  await waitForFontsReady(page);
-  await page.waitForTimeout(2500);
+  await expect(page.locator('[data-picker-popup="cjk"]')).toBeHidden({ timeout: 30_000 });
+  await expect(page.locator('[data-role="picker-cjk"] .kit-hd')).toContainText("styleparity");
+  await page.evaluate(async () => {
+    await document.fonts.load('italic 400 100px "styleparity"', "H");
+    await document.fonts.ready;
+  });
 
   const probe = await page.evaluate(() => {
     const family = [...document.fonts]
@@ -171,12 +189,11 @@ test("style parity: an oblique side-cut base merges one face per slot", async ({
   // One FontFace per (weight, style) descriptor — no slot duplicates.
   expect(probe.faces).toEqual(["400/normal", "400/italic"]);
   // Upright Latin ink (the picker's self-rendered NAME rides this).
-  expect(Math.abs(probe.latinUpright ?? 0)).toBeLessThan(3);
+  expect(probe.latinUpright).not.toBeNull();
+  expect(Math.abs(probe.latinUpright!)).toBeLessThan(3);
   // Italic requests reach a genuinely slanted face.
   expect(probe.latinItalic ?? 0).toBeLessThan(-8);
   // The donor's kai lean passes through verbatim (about +6px at 100px).
   expect(probe.cjkUpright ?? 0).toBeGreaterThan(2);
   expect(probe.cjkUpright ?? 0).toBeLessThan(11);
-
-  await service.dispose();
-});
+}

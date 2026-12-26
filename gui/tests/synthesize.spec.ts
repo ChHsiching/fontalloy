@@ -1,5 +1,5 @@
 import { test, expect, type Locator, type Page } from "@playwright/test";
-import { writeFile, copyFile, mkdtemp, mkdir, rm } from "node:fs/promises";
+import { writeFile, copyFile, mkdtemp, mkdir, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve, basename } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -933,19 +933,8 @@ test.describe("sidecar synthesize", () => {
     }
   });
 
-  // Round 13, owner item 7 — the local-family parity: a LOCAL-FILE
-  // pick is the family, not one face. A file loaded from a multi-face
-  // directory (the round-12 family fixture: Regular/Bold/Italic of one
-  // name-table family) discovers its same-directory siblings through
-  // the service's /fonts index (the browser stand-in for the Tauri
-  // directory scan), registers them as data-only records behind the
-  // representative, and submits a PATH+PATTERN base reference — the
-  // schema form the catalog flow's cut pattern already uses — so the
-  // service resolves every sibling face, the auto format tier picks
-  // ttc, the report's 字重档位 lists every slot, and the artifact is
-  // the family collection. The single-file donor keeps the plain path
-  // string (single-slot semantics), and the identity surfaces keep
-  // reading the representative's own name.
+  // A desktop path admits the scanned siblings of its family. The build
+  // must receive exactly the files and face indices registered for preview.
   test("round 13: a local file from a multi-face directory builds the family's whole matrix as ttc", async ({
     page,
   }) => {
@@ -1043,9 +1032,6 @@ test.describe("sidecar synthesize", () => {
       await page.keyboard.press("Escape");
       await expect(popup).toBeHidden();
 
-      // The submission: the base reference KEEPS its path and gains
-      // the same-dir cut pattern (extension-less: every sibling
-      // container); the single-file donor stays the plain path string.
       const bodyPromise = page
         .waitForRequest(
           (request) =>
@@ -1057,10 +1043,11 @@ test.describe("sidecar synthesize", () => {
       await expect(synthesize).toHaveAttribute("aria-disabled", "false");
       await pointerClick(page, synthesize);
       const body = await bodyPromise;
-      expect(body.base).toEqual({
-        path: expect.stringMatching(/AlloyFamily-Regular\.ttf$/),
-        pattern: "AlloyFamily-*",
-      });
+      const selected = (body.base as { faces: { path: string; face: number }[] }).faces;
+      const expected = await Promise.all(familyFaces.map((path) => realpath(path)));
+      const actual = await Promise.all(selected.map((f) => realpath(f.path)));
+      expect(actual.sort()).toEqual(expected.sort());
+      expect(selected.every((f) => f.face === 0)).toBe(true);
       expect(body.donors).toEqual([
         expect.stringMatching(/donor\.ttf$/),
       ]);
@@ -2012,9 +1999,7 @@ test.describe("sidecar synthesize", () => {
         { timeout: 120_000 },
       );
 
-      // The weight-mode wiring the pattern keeps alive (round 14): the
-      // 字重合并方式 donor mode intersects the pattern's faces — the
-      // base's {400, 700} against the donor's {400} keeps one slot.
+      // Donor mode follows the donor's sole weight, 400.
       const weightRow = page.locator(
         ".settings-rows [data-setting='weightMode']",
       );
@@ -2031,7 +2016,8 @@ test.describe("sidecar synthesize", () => {
       await pointerClick(page, synthesize);
       const modeBody = await modeBodyPromise;
       expect(modeBody.base).toEqual(body.base);
-      expect(modeBody.weights).toEqual([{ weight: 400 }]);
+      expect(modeBody.weight_mode).toBe("donor");
+      expect(modeBody.output).toMatchObject({ format: "ttf" });
       await expect(
         panel.locator("[data-build-stage]").last(),
       ).toHaveText("完成", { timeout: 120_000 });

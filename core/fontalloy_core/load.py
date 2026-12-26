@@ -196,14 +196,23 @@ def load_faces(ref: FontRef, *, role: str) -> list[LoadedFace]:
     how one reference carries a whole weight matrix.
     """
     faces: list[LoadedFace] = []
-    for path in _ref_paths(ref, role):
-        if not path.is_file():
-            raise BuildError(f"{role} file not found: {path}")
-        face_count = _face_count(path)
-        indices = range(face_count) if ref.face is None else [ref.face]
-        faces.extend(
-            _load_face_at(path, index, ref.instance, role) for index in indices
-        )
+    try:
+        for path in _ref_paths(ref, role):
+            if not path.is_file():
+                raise BuildError(f"{role} file not found: {path}")
+            if ref.faces:
+                indices = [index for source, index in ref.faces if source == path]
+            elif ref.face is not None:
+                indices = [ref.face]
+            else:
+                indices = range(_face_count(path))
+            faces.extend(
+                _load_face_at(path, index, ref.instance, role) for index in indices
+            )
+    except Exception:
+        for face in faces:
+            face.font.close()
+        raise
     return faces
 
 
@@ -417,7 +426,13 @@ def _face_count(path: Path) -> int:
         if tag != _TTC_TAG:
             return 1
         stream.seek(8)  # past the tag and the version field
-        return struct.unpack(">I", stream.read(4))[0]
+        raw = stream.read(4)
+        if len(raw) != 4:
+            raise BuildError(f"file is not a valid font: {path} (short collection header)")
+        count = struct.unpack(">I", raw)[0]
+        if count == 0 or 12 + count * 4 > path.stat().st_size:
+            raise BuildError(f"file is not a valid font: {path} (invalid collection size)")
+        return count
 
 
 def _name(font: TTFont, preferred_id: int, fallback_id: int) -> str:

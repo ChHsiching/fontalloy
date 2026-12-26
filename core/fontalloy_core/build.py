@@ -322,7 +322,9 @@ def build_recipe(
     # — an explicit selection the union must not expand; an unpinned
     # base with no weights selection gets the weight union (issue #27).
     slots = plan_matrix(
-        bases, pools, recipe.weights, union=recipe.base.face is None
+        bases, pools, recipe.weights,
+        union=recipe.base.face is None and recipe.weight_mode != "base",
+        donor_only=recipe.weight_mode == "donor",
     )
     # Round 26 (owner report): the output collection's FACE ORDER is
     # weight-ascending, upright before italic — the glob's alphabetical
@@ -659,9 +661,10 @@ def _source_files(recipe: Recipe) -> list[Path]:
     """
     files: dict[str, Path] = {}
     for ref in [recipe.base, *recipe.donors]:
-        path = ref.artifact if ref.artifact is not None else ref.path
-        if path is not None:
-            files.setdefault(str(path), Path(path))
+        paths = (ref.artifact,) if ref.artifact else ref.paths or (ref.path,)
+        for path in paths:
+            if path is not None:
+                files.setdefault(str(path), Path(path))
     return list(files.values())
 
 

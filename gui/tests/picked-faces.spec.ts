@@ -1,0 +1,136 @@
+import { expect, test, type Page } from "@playwright/test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { resolve } from "node:path";
+import { assertNoJsErrors, collectJsErrors, pointerClick, waitForFontsReady } from "./helpers";
+import {
+  generateBigTtc,
+  generateFamily,
+  generateTtc,
+  generateWeightedFace,
+  startServeFixture,
+  type ServeFixture,
+} from "./serve";
+
+// A real browser upload does not live under --font-dir. Read the saved
+// artifact back through the public local-font scan, independently of the
+// report and of any paths the client chose when submitting the recipe.
+test.describe("preview and output use the same picked faces", () => {
+  let service: ServeFixture;
+  let root: string;
+  let saved: string[];
+  let errors: string[];
+
+  test.beforeEach(async ({ page }) => {
+    service = await startServeFixture(120);
+    root = await mkdtemp(resolve(tmpdir(), "fontalloy-picked-"));
+    saved = [];
+    errors = [];
+    collectJsErrors(page, errors);
+    await page.exposeFunction("writeTestFont", async (name: string, data: string) => {
+      const path = resolve(root, name);
+      await writeFile(path, Buffer.from(data, "base64"));
+      saved.push(path);
+      return { saved: true, path };
+    });
+    await page.addInitScript((serveUrl) => {
+      Object.assign(window, {
+        __FONTALLOY_CONFIG__: {
+          serveUrl,
+          saveArtifact: (name: string, bytes: Uint8Array) =>
+            (window as unknown as { writeTestFont: (name: string, data: string) => Promise<unknown> })
+              .writeTestFont(name, btoa(Array.from(bytes, (b) => String.fromCharCode(b)).join(""))),
+        },
+      });
+    }, service.url);
+    await page.goto("/");
+    await waitForFontsReady(page);
+  });
+
+  test.afterEach(async () => {
+    await service.dispose();
+    await rm(root, { recursive: true, force: true });
+    assertNoJsErrors(errors);
+  });
+
+  async function upload(page: Page, role: string, files: string | string[]) {
+    await pointerClick(page, page.locator(`[data-role="picker-${role}"] .kit-hd`));
+    const popup = page.locator(`[data-picker-popup="${role}"]`);
+    await expect(popup).toBeVisible();
+    await page.locator("input[data-role='font-file']").setInputFiles(files);
+    await expect(popup).toBeHidden({ timeout: 15_000 });
+    await waitForFontsReady(page);
+  }
+
+  async function build(page: Page, extension: string) {
+    const button = page.locator(".topbar [data-role='synthesize']");
+    await expect(button).toHaveAttribute("aria-disabled", "false");
+    await pointerClick(page, button);
+    await expect.poll(async () =>
+      saved[0] ?? await page.locator('[data-testid="build-panel"]').textContent(),
+      { timeout: 12_000 }
+    ).toBe(resolve(root, `ChHsich.${extension}`));
+    const result = await page.request.post(service.url + "/local-fonts", {
+      data: { paths: saved },
+    });
+    expect(result.ok()).toBe(true);
+    const doc = await result.json();
+    expect(doc.skipped).toEqual([]);
+    expect(doc.families).toHaveLength(1);
+    return doc.families[0].cuts[0].faces as Array<{
+      weight: number;
+      italic: boolean;
+      coverage: { latin: boolean; cjk: boolean };
+    }>;
+  }
+
+  test("a donor-only weight triggers collection output in auto mode", async ({ page }) => {
+    const bold = await generateWeightedFace(root, "Only Bold", "OnlyBold", 700, "Bold");
+    await upload(page, "en", service.baseFont);
+    await upload(page, "cjk", bold);
+    const faces = await build(page, "ttc");
+    expect(faces.map((f) => f.weight).sort()).toEqual([400, 700]);
+  });
+
+  test("donor mode retains a weight that only exists on the Chinese side", async ({ page }) => {
+    const bold = await generateWeightedFace(root, "Only Bold", "OnlyBold", 700, "Bold");
+    await upload(page, "en", service.baseFont);
+    await upload(page, "cjk", bold);
+    const row = page.locator(".settings-rows [data-setting='weightMode']");
+    await pointerClick(page, row.locator(".kit-csel"));
+    await pointerClick(page, row.locator(".kit-cso[data-value='donor']"));
+    const faces = await build(page, "ttf");
+    expect(faces.map((face) => face.weight)).toEqual([700]);
+  });
+
+  test("multi-file upload keeps every selected style without pulling in siblings", async ({ page }) => {
+    const [regular, bold] = await generateFamily(root);
+    await upload(page, "en", [bold!, regular!]);
+    await upload(page, "cjk", service.donorFont);
+    const faces = await build(page, "ttc");
+    expect(faces.map((f) => f.weight).sort()).toEqual([400, 700]);
+    expect(faces.every((f) => !f.italic && f.coverage.cjk)).toBe(true);
+  });
+
+  test("a selected family in a mixed TTC contributes exactly its own glyphs", async ({ page }) => {
+    await upload(page, "en", await generateTtc(root));
+    const card = page.locator('[data-role="picker-en"] .kit-hd');
+    if (!(await card.textContent())?.includes("Alloy TTC One")) {
+      await pointerClick(page, card);
+      await pointerClick(page, page.locator('[data-picker-popup="en"] .kit-fp', { hasText: "Alloy TTC One" }));
+    }
+    await pointerClick(page, page.locator('[data-role="picker-cjk"] .kit-hd'));
+    await pointerClick(page, page.locator('[data-picker-popup="cjk"] .kit-fp', { hasText: "Alloy TTC CJK" }));
+    const faces = await build(page, "ttf");
+    expect(faces).toHaveLength(1);
+    expect(faces[0]!.coverage).toMatchObject({ latin: true, cjk: true });
+  });
+
+  test("a single-family TTC keeps all its weights and styles", async ({ page }) => {
+    await upload(page, "en", await generateBigTtc(root));
+    await upload(page, "cjk", service.donorFont);
+    const faces = await build(page, "ttc");
+    expect(faces).toHaveLength(16);
+    expect(faces.filter((f) => f.italic)).toHaveLength(8);
+  });
+});

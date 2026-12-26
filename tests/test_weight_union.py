@@ -32,7 +32,8 @@ import pytest
 from fontTools.ttLib import TTCollection, TTFont
 
 from conftest import BASE_CODEPOINTS, synth_font, synth_ttc
-from fontalloy_core import BuildError, build
+from fontalloy_core import BuildError, RecipeError, build
+from fontalloy_core.recipe import parse_recipe
 
 #: The pre-union bytes of the subset-case build (see the pin test): the
 #: fixture fonts are deterministic (pinned head timestamps), so the
@@ -113,6 +114,36 @@ def _faces_by_slot(path: Path) -> dict[tuple[int, bool], TTFont]:
         (face["OS/2"].usWeightClass, bool(face["OS/2"].fsSelection & 0x01)): face
         for face in TTCollection(path).fonts
     }
+
+
+@pytest.mark.parametrize("mode,expected", [("base", {400, 700}), ("donor", {300, 400, 600})])
+def test_weight_mode_selects_one_side(
+    tmp_path, union_base, extending_donor, mode, expected
+):
+    recipe = _recipe(
+        tmp_path,
+        f"base: {union_base.name}\ndonors: [{extending_donor.name}]\n"
+        f"weight_mode: {mode}\noutput: {{format: ttc}}\n",
+    )
+    result = build(recipe, tmp_path / "out.ttc")
+    faces = _faces_by_slot(result.font_path)
+    assert set(faces) == {(weight, False) for weight in expected}
+    for face in faces.values():
+        assert set(BASE_CODEPOINTS) | {0x4E2D} <= set(face.getBestCmap())
+
+
+@pytest.mark.parametrize("fields", [
+    {"weight_mode": "invalid"},
+    {"weight_mode": "donor", "weights": [{"weight": 400}]},
+    {"base": {"faces": []}},
+    {"base": {"faces": [{"path": "a.ttf"}]}},
+    {"base": {"faces": [{"path": "a.ttf", "face": -1}]}},
+    {"base": {"faces": [{"path": "a.ttf", "face": 0}] * 2}},
+    {"base": {"path": "a.ttf", "faces": [{"path": "a.ttf", "face": 0}]}},
+])
+def test_reject_ambiguous_selection(tmp_path, fields):
+    with pytest.raises(RecipeError):
+        parse_recipe({"base": "a.ttf", "donors": ["b.ttf"], **fields}, tmp_path)
 
 
 class TestUnionSlots:

@@ -14,7 +14,8 @@ weights since issue #9):
 - ``sets``: user-defined named range sets — a mapping of a name to a
   codepoint, an interval string, or a non-empty list of either
 - ``normalization``: the normalization switches (ADR-0003) — ``mode``
-  (``auto``, the default: the grid scale capped by the optical ratio
+  (``plain`` by default, preserving donor widths, or ``auto`` for the
+  grid scale capped by the optical ratio
   so the Han ink stays inside the Noto-school zone; ``grid``, the bare
   terminal-grid scale; or ``optical``),
   ``optical_ratio`` (Han ink to cap height; default 1.23),
@@ -37,9 +38,11 @@ weights since issue #9):
   weight mapping for that slot: donor id → the donor family weight
   that must land in this output (explicit demand, exact — never a
   silent nearest approximation)
+- ``weight_mode`` chooses the default union, the base weights or the
+  donor weights. It is mutually exclusive with explicit ``weights``.
 
 A font reference (issue #4; catalog form since issue #23) is a plain
-path string, a mapping with a ``path``, or a mapping naming a catalog
+path string, a mapping with a ``path`` or ``faces``, or a mapping naming a catalog
 ``family`` the committed manifest pins:
 
 .. code-block:: yaml
@@ -59,6 +62,9 @@ path string, a mapping with a ``path``, or a mapping naming a catalog
         sha256: "<64 hex chars>"       # optional: pin the file's exact bytes
       - path: AlloyFamily-Regular.ttf  # round 13: a path may carry a pattern
         pattern: "AlloyFamily-*"       # same-dir siblings join the reference
+      - faces:                         # exact files and zero-based indices
+          - {path: SomeFamily.ttc, face: 2}
+          - {path: Bold.ttf, face: 0}
     normalization:
       mode: grid
       quote_dash_width: fullwidth
@@ -132,6 +138,7 @@ RECIPE_FIELDS = (
     "normalization",
     "output",
     "weights",
+    "weight_mode",
 )
 
 #: The keys a weights-section entry accepts.
@@ -154,7 +161,7 @@ _TARGET_FIELDS = (CODEPOINT, RANGE, SET)
 #: glob — narrows a multi-file artifact of either form: a catalog zip's
 #: extracted faces, or (round 13) the named path's same-directory
 #: sibling font files.
-REF_FIELDS = ("path", "face", "instance", "family", "variant", "pattern", "sha256")
+REF_FIELDS = ("path", "face", "instance", "family", "variant", "pattern", "sha256", "faces")
 
 #: A pinned source hash: 64 lowercase hex characters, like the catalog
 #: manifest's pins.
@@ -169,9 +176,9 @@ OUTPUT_FIELDS = ("format", "family")
 
 @dataclass(frozen=True)
 class FontRef:
-    """A reference to one face of one font file.
+    """A reference to a font or a specific selection of its faces.
 
-    Two forms (issue #23): a *path* reference (``path`` set — one font
+    A *path* reference (``path`` set — one font
     file, resolved against the recipe root) or a *catalog* reference
     (``family`` set — a family the committed manifest pins). A catalog
     reference carries no loose URL: the assets machinery resolves it
@@ -185,7 +192,10 @@ class FontRef:
     reference with a ``pattern`` (round 13) resolves its own
     ``paths`` at parse time — the named file's same-directory sibling
     font files matching the glob — so a local family pick's whole
-    weight matrix rides one reference.
+    weight matrix rides one reference. A ``faces`` reference instead
+    lists the exact (path, zero-based face index) pairs chosen from a
+    scan. This can span unrelated filenames or part of a collection.
+    Unlike a single face pin, it still participates in the weight union.
 
     ``face`` selects a face of a TTC collection (``None`` means "not a
     collection reference"). ``instance`` pins variable-font axis values
@@ -208,6 +218,7 @@ class FontRef:
     sha256: str | None = None
     paths: tuple[Path, ...] = ()
     artifact: Path | None = None
+    faces: tuple[tuple[Path, int], ...] = ()
 
     @property
     def is_catalog_ref(self) -> bool:
@@ -259,6 +270,7 @@ class Recipe:
     )
     output: OutputSpec = field(default_factory=OutputSpec)
     weights: tuple[WeightRequest, ...] = ()
+    weight_mode: str = "union"
 
 
 def load_recipe(path: Path | str) -> Recipe:
@@ -309,6 +321,13 @@ def parse_recipe(data: object, root: Path | str) -> Recipe:
     normalization = _parse_normalization(data.get("normalization"))
     output = _parse_output(data.get("output"))
     weights = _parse_weights(data.get("weights"), len(donors))
+    weight_mode = data.get("weight_mode", "union")
+    if weight_mode not in ("union", "base", "donor"):
+        raise RecipeError("recipe field 'weight_mode' must be union, base or donor")
+    if "weight_mode" in data and weights:
+        raise RecipeError("choose 'weight_mode' or explicit 'weights', not both")
+    if weight_mode == "donor" and (not donors or base.face is not None):
+        raise RecipeError("donor weight mode requires a donor and an unpinned base")
 
     return Recipe(
         base=base,
@@ -318,6 +337,7 @@ def parse_recipe(data: object, root: Path | str) -> Recipe:
         normalization=normalization,
         output=output,
         weights=weights,
+        weight_mode=weight_mode,
     )
 
 
@@ -786,6 +806,27 @@ def _parse_mapping_ref(value: dict, field: str, root: Path) -> FontRef:
             f"unknown font reference field {unknown[0]!r} in recipe field "
             f"{field!r} (accepts: {', '.join(REF_FIELDS)})"
         )
+
+    if "faces" in value:
+        items = value["faces"]
+        if len(value) != 1 or not isinstance(items, list) or not items:
+            raise RecipeError(
+                f"recipe field '{field}.faces' must be a non-empty list "
+                "and cannot be combined with other reference fields"
+            )
+        selected: dict[tuple[Path, int], None] = {}
+        for i, item in enumerate(items):
+            where = f"{field}.faces[{i}]"
+            if not isinstance(item, dict) or set(item) != {"path", "face"}:
+                raise RecipeError(f"recipe field '{where}' requires 'path' and 'face'")
+            ref = _parse_mapping_ref(item, where, root)
+            assert ref.path is not None and ref.face is not None
+            key = (ref.path, ref.face)
+            if key in selected:
+                raise RecipeError(f"recipe field '{where}' repeats a selected face")
+            selected[key] = None
+        paths = tuple(dict.fromkeys(path for path, _ in selected))
+        return FontRef(path=paths[0], paths=paths, faces=tuple(selected))
 
     if "path" in value and "family" in value:
         raise RecipeError(
