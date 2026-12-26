@@ -831,7 +831,7 @@ test.describe("the serve-backed catalog", () => {
     }
   });
 
-  test("a failed family lands the serve's verbatim error in the footer; others stay pickable", async ({
+  test("a failed family gets a plain retry message and others stay pickable", async ({
     page,
   }) => {
     const { url, dispose } = await startCatalogServe(
@@ -845,10 +845,11 @@ test.describe("the serve-backed catalog", () => {
       await sweepDone(page);
       await expect(screen(page)).toBeHidden();
 
-      // The serve's own error string, VERBATIM, in the picker footer.
+      // A failed release remains diagnosable through the API.
       await pointerClick(page, page.locator('[data-role="picker-en"] .kit-hd'));
       await expect(pickerNote(page)).toContainText("AlloyMono");
-      await expect(pickerNote(page)).toContainText("1 of 3");
+      await expect(pickerNote(page)).toContainText("1/3");
+      await expect(pickerNote(page)).not.toContainText("sha256");
 
       // The failed family's row states itself and stays disabled; the
       // healthy families are pickable rows. The failed family was
@@ -858,7 +859,7 @@ test.describe("the serve-backed catalog", () => {
         .locator(".kit-fp[aria-disabled='true']")
         .filter({ hasText: "AlloyMono" });
       await expect(mono).toHaveCount(1);
-      await expect(mono.locator(".kit-fp-note")).toContainText("同步失败");
+      await expect(mono.locator(".kit-fp-note")).toContainText("下载失败");
       const sans = enPopup(page)
         .locator(".kit-fp:not([aria-disabled='true'])")
         .filter({ hasText: await parsedDisplayName(url, FONT_A) });
@@ -869,7 +870,7 @@ test.describe("the serve-backed catalog", () => {
     }
   });
 
-  test("an unreachable release origin: verbatim error, no blocking, local fonts unaffected", async ({
+  test("an unreachable release origin leaves a plain message and local fonts working", async ({
     page,
   }) => {
     const { url, dispose } = await startCatalogServe(FAMILY_SPECS, {
@@ -881,7 +882,8 @@ test.describe("the serve-backed catalog", () => {
       await expect(screen(page)).toBeHidden();
 
       await pointerClick(page, page.locator('[data-role="picker-en"] .kit-hd'));
-      await expect(pickerNote(page)).toContainText("catalog release document");
+      await expect(pickerNote(page)).toContainText("仍可加载本地字体");
+      await expect(pickerNote(page)).not.toContainText("file://");
       await expect(catalogRow(page, "AlloySans")).toHaveCount(0);
 
       // Local files work exactly as before the catalog existed.
@@ -1102,7 +1104,7 @@ test.describe("the serve-backed catalog", () => {
     // shared copy, verbatim (no new dialog variant).
     await pointerClick(page, page.locator('[data-role="picker-en"] .kit-hd'));
     await expect(pickerNote(page)).toContainText("字体服务未能启动");
-    await expect(pickerNote(page)).toContainText("本地字体不受影响");
+    await expect(pickerNote(page)).toContainText("暂时无法加载或合成字体");
     await expect(screen(page)).toBeHidden();
   });
 

@@ -198,14 +198,13 @@ def download_verified(
                 "assets directory"
             )
         temp.replace(target)
-    except AssetsError:
-        temp.unlink(missing_ok=True)
-        raise
     except (urllib.error.URLError, OSError) as exc:
-        temp.unlink(missing_ok=True)
         raise AssetsError(
             f"{describe}: download failed from {url}: {exc}"
         ) from None
+    finally:
+        # The progress callback can also interrupt a cancelled download.
+        temp.unlink(missing_ok=True)
 
 
 def _archive_kind(artifact: Path) -> str | None:

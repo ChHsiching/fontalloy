@@ -39,6 +39,7 @@ import { sep } from "../kit/icons";
 
 const STATUS_TEXT: Record<CatalogFamilyProgress["state"], string> = {
   pending: "等待下载",
+  queued: "排队中",
   downloading: "下载中",
   extracting: "解压中",
   verifying: "校验中",
@@ -355,7 +356,7 @@ export function mountCatalogScreen(): void {
           parts.error.className = "catalog-family-error";
           parts.row.appendChild(parts.error);
         }
-        parts.error.textContent = entry.error;
+        parts.error.textContent = "请检查网络连接后重试。";
       } else if (parts.error !== null) {
         parts.error.remove();
         parts.error = null;

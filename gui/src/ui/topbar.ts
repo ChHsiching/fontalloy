@@ -41,13 +41,13 @@ function disabledReason(): string | null {
     // The desktop shell's own service never came up — an explicit
     // branch (the fall-through would return null with both picks made,
     // leaving a clickable action over a dead client).
-    return `${service.error ?? "字体服务未能启动"}。合成功能需要服务运行；字体加载与字符映射不受影响。`;
+    return service.error ?? "字体服务未能启动，请重新打开应用。";
   }
   if (service.status === "unavailable") {
     return (
       "本地合成服务不可用" +
       (service.error ? `——${service.error}` : "") +
-      "。合成功能需要服务运行；字体加载与字符映射不受影响。"
+      "。连接字体服务后即可加载和合成字体。"
     );
   }
   if (selected.en === null || selected.cjk === null) {

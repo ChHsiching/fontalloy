@@ -425,6 +425,13 @@ export class ServeClient {
     );
   }
 
+  cancelCatalogFamily(family: string): Promise<{ accepted: boolean }> {
+    return this.requestJson<{ accepted: boolean }>(
+      `/catalog/families/${encodeURIComponent(family)}/cancel`,
+      { method: "POST" },
+    );
+  }
+
   /** The installed system fonts (`/system-fonts`, grouped: #34). */
   systemFonts(): Promise<{
     dirs: string[];

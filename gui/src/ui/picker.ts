@@ -10,11 +10,14 @@ import {
   loadDefaultSlotWithBudget,
 } from "../fonts/registry";
 import {
+  type LocalLoadOptions,
+  type LocalLoadOutcome,
   registerLocalFontFiles,
   registerLocalFontPaths,
 } from "../fonts/localFamily";
 import {
   ensureCatalogRegistered,
+  cancelCatalogFamily,
   fetchCatalogFamily,
   previewCssFamily,
   setCatalogScope,
@@ -145,6 +148,8 @@ function readinessTag(doc: CatalogFamilyDoc | undefined): string | undefined {
       return undefined;
     case "pending":
       return "等待同步";
+    case "queued":
+      return "排队中";
     case "downloading":
       return "下载中…";
     case "extracting":
@@ -154,7 +159,7 @@ function readinessTag(doc: CatalogFamilyDoc | undefined): string | undefined {
     case "indexing":
       return "索引中…";
     case "failed":
-      return "同步失败，稍后启动自动重试";
+      return "下载失败";
     case "unsynced":
       return "未同步";
     case "absent":
@@ -167,11 +172,15 @@ function readinessTag(doc: CatalogFamilyDoc | undefined): string | undefined {
 /** Catalog status line for the popup footer (visible text, never hover). */
 function catalogNote(catalog: CatalogState): string | null {
   if (catalog.status === "unavailable") {
-    // The serve's own error string, VERBATIM (ticket #30 / spec #25
-    // story 3): the owner reads what the sync actually said.
-    return catalog.error && catalog.error.length > 0
-      ? catalog.error
-      : "目录不可用，离线——本地字体不受影响。";
+    if (synthStore.get().service.status === "sidecar-timeout") {
+      return synthStore.get().service.error ?? "字体服务未能启动，请重新打开应用。";
+    }
+    const failed = catalog.progress.filter((f) => f.state === "failed");
+    if (failed.length) {
+      const names = failed.slice(0, 2).map((f) => f.family).join("、");
+      return `${names}${failed.length > 2 ? "等" : ""} 下载失败（${failed.length}/${catalog.progress.length}）。请检查网络连接后重试。`;
+    }
+    return "字体目录下载失败，请检查网络连接。仍可加载本地字体。";
   }
   if (catalog.status === "bootstrapping") {
     const done = catalog.progress.filter((f) => f.state === "done").length;
@@ -425,7 +434,7 @@ function rowChips(
       id: cut.id,
       label,
       on: selectedCutId === cut.id,
-      disabled: !synced,
+      disabled: !synced && store.get().catalog.scope !== "on-demand",
       tag: synced ? undefined : (readinessTag(doc) ?? "未收录"),
     };
   });
@@ -453,6 +462,8 @@ export function mountPicker(
   // footer action reach for it without an open/click warm-up).
   ensureFileInput();
   let error: string | null = null;
+  // Only the latest action in this picker may change its selection.
+  let intent = 0;
   /**
    * The in-flight local load's progress (round 21, owner item 2; round
    * 23 phases): the footer's inline spinner + count mirrors it while a
@@ -463,33 +474,36 @@ export function mountPicker(
     | { loaded: number; total: number; phase?: "reading" | "registering" }
     | null = null;
 
-  /**
-   * The picker's browser-fallback local-load flow (ticket #36): the
-   * hidden HTML file input has no paths to hand the serve, so its
-   * File objects UPLOAD — the fetch body IS the File (the browser
-   * streams it; no ArrayBuffer is ever constructed) — and the serve's
-   * scan answers the same family documents the path flow gets. Every
-   * PATH-bearing entry point (the native dialog, the typed path)
-   * funnels into {@link registerPickedPaths} instead.
-   */
-  const registerPicked = async (files: File[]): Promise<void> => {
+  const beginPick = (): number => {
+    loading = null;
     error = null;
+    return ++intent;
+  };
+
+  const registerLocal = async <T,>(
+    files: T[],
+    load: (files: T[], config: LocalLoadOptions) => Promise<LocalLoadOutcome>,
+  ): Promise<void> => {
+    const action = beginPick();
     loading = { loaded: 0, total: files.length, phase: "reading" };
     rerender();
-    let outcome;
+    let outcome: LocalLoadOutcome;
     try {
-      outcome = await registerLocalFontFiles(files, {
+      outcome = await load(files, {
         onProgress: (loaded, total, phase) => {
+          if (action !== intent) return;
           loading = { loaded, total, phase };
           rerender();
         },
       });
     } catch (err) {
+      if (action !== intent) return;
       loading = null;
       error = err instanceof Error ? err.message : String(err);
       rerender();
       return;
     }
+    if (action !== intent) return;
     loading = null;
     if (outcome.representative !== null) {
       store.set({
@@ -517,62 +531,9 @@ export function mountPicker(
     if (error === null) popup.close();
     rerender();
   };
+  const registerPicked = (files: File[]) => registerLocal(files, registerLocalFontFiles);
+  const registerPickedPaths = (paths: string[]) => registerLocal(paths, registerLocalFontPaths);
   localFlows.set(options.role, registerPicked);
-
-  /**
-   * The picker's PATH-level local-load flow (ticket #34): the picked
-   * absolute paths go to the serve's local-font scan; the returned
-   * family documents register as URL FontFaces (lazy per used
-   * weight/style — no font bytes ever enter the page) and THIS slot
-   * takes the first family as its pick, REPLACING whatever it held —
-   * 从本地加载了肯定就直接选中了. The loading UX is the round-21
-   * discipline: async with yields between faces, the footer's inline
-   * count while it runs, ONE outcome card (家族 N · 字形 M) at the
-   * end. A failure keeps the picker open with the error line; a
-   * partial failure still selects what loaded.
-   */
-  const registerPickedPaths = async (paths: string[]): Promise<void> => {
-    error = null;
-    loading = { loaded: 0, total: paths.length, phase: "reading" };
-    rerender();
-    let outcome;
-    try {
-      outcome = await registerLocalFontPaths(paths, {
-        onProgress: (loaded, total, phase) => {
-          loading = { loaded, total, phase };
-          rerender();
-        },
-      });
-    } catch (err) {
-      loading = null;
-      error = err instanceof Error ? err.message : String(err);
-      rerender();
-      return;
-    }
-    loading = null;
-    if (outcome.representative !== null) {
-      store.set({
-        selected: {
-          ...store.get().selected,
-          [options.role]: outcome.representative.cssFamily,
-        },
-      });
-      appMessages().push({
-        icon: outcome.failures.length > 0 ? "warn" : "check",
-        title: "已加载本地字体",
-        stats: [
-          { value: String(outcome.families), label: "家族" },
-          {
-            value: outcome.glyphs.toLocaleString("en-US"),
-            label: "字形",
-          },
-        ],
-      });
-    }
-    error = outcome.failures.length > 0 ? outcome.failures.join("；") : null;
-    if (error === null) popup.close();
-    rerender();
-  };
 
   /**
    * The typed-path fallback (round 20, owner item 3; ticket #34):
@@ -634,6 +595,7 @@ export function mountPicker(
    * keeps it.
    */
   const unloadSlotPick = (): void => {
+    ++intent;
     const prior = store.get().selected[options.role];
     if (prior !== null) {
       const other = options.role === "en" ? "cjk" : "en";
@@ -649,88 +611,67 @@ export function mountPicker(
     });
   };
 
-  /**
-   * Select a catalog cut for preview (round 7: a pick names the exact
-   * manifest family + VARIANT a row or chip resolved to; ticket
-   * #30/#32): the cut's slot winners register as lazy URL FontFaces
-   * with their descriptors, and the family's default slot is loaded
-   * so the anchor renders in it immediately.
-   */
-  /**
-   * On-demand pick (ADR-0010): the row's family carries no bytes yet —
-   * fetch exactly that family, then land the pick the user asked for.
-   * The wait is BOUNDED (600 × 500 ms = 5 minutes; a wedged download
-   * must never wedge the picker) and every failure is the
-   * consumer-plain line, never engineering vocabulary.
-   */
+  const selectCatalogEntry = async (
+    family: string,
+    variant: string | null,
+    action = beginPick(),
+  ): Promise<boolean> => {
+    try {
+      const cssKey = ensureCatalogRegistered(family, variant);
+      if (!cssKey) throw new Error("no usable faces");
+      await loadDefaultSlotWithBudget(cssKey);
+      if (action !== intent) return false;
+      store.set({ selected: { ...store.get().selected, [options.role]: cssKey } });
+      return true;
+    } catch {
+      if (action === intent) {
+        error = `无法载入 ${family}，请重试。`;
+        appMessages().push({ icon: "warn", title: error });
+        rerender();
+      }
+      return false;
+    }
+  };
+
   const fetchThenSelect = async (
     family: string,
     variant: string | null,
   ): Promise<void> => {
+    const action = beginPick();
     try {
-      await fetchCatalogFamily(family);
+      const current = documentsOf().find((d) => d.family === family);
+      if (!current || current.readiness === "pending" || current.readiness === "failed") {
+        await fetchCatalogFamily(family);
+      }
+      while (action === intent) {
+        const doc = documentsOf().find((d) => d.family === family);
+        if (doc?.readiness === "done") {
+          const pick = variant || docCuts({ id: family, families: [family] })[0]?.variant;
+          if (await selectCatalogEntry(family, pick ?? null, action)) popup.close();
+          return;
+        }
+        const catalog = store.get().catalog;
+        if (!catalog.polling && doc?.readiness === "pending") return;
+        if (!catalog.polling || catalog.status === "unavailable") {
+          throw new Error("download failed");
+        }
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
     } catch {
-      error = `下载 ${family} 失败，请检查网络连接后重试。`;
+      if (action !== intent) return;
+      error = `${family} 下载失败，请检查网络连接后重试。`;
       rerender();
-      return;
     }
-    for (let attempt = 0; attempt < 600; attempt += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 500));
-      const doc = store
-        .get()
-        .catalog.documents.find((entry) => entry.family === family);
-      if (doc !== undefined && doc.readiness === "done") {
-        await selectCatalogEntry(family, variant ?? "");
-        // The pick landed — the dropdown's normal close-on-pick.
-        popup.close();
-        return;
-      }
-      if (doc !== undefined && doc.readiness === "failed") {
-        error = `下载 ${family} 失败，请稍后重试。`;
-        rerender();
-        return;
-      }
-    }
-    error = `下载 ${family} 时间过长，请稍后重试。`;
-    rerender();
   };
 
-  const selectCatalogEntry = async (
-    family: string,
-    variant: string,
-  ): Promise<void> => {
-    error = null;
-    let cssKey: string | null;
+  const cancelDownload = async (family: string): Promise<void> => {
+    beginPick();
     try {
-      cssKey = await ensureCatalogRegistered(family, variant);
-    } catch (err) {
-      cssKey = null;
-      error = err instanceof Error ? err.message : String(err);
-    }
-    if (!cssKey) {
-      if (error === null) {
-        error = `无法载入目录字体 ${family}：目录中尚无该字体的可用字面。`;
-      }
+      await cancelCatalogFamily(family);
+    } catch {
+      error = "无法取消，请检查下载状态。";
       rerender();
-      return;
     }
-    // Deterministic load of the default slot for immediate rendering,
-    // under the shared abort budget (a parked byte fetch must fail
-    // loudly, never hang the pick — the r30 lesson's FontFace half);
-    // the other slots stay lazy (a load failure is the picker's error
-    // line, never an unhandled rejection).
-    try {
-      await loadDefaultSlotWithBudget(cssKey);
-    } catch (err) {
-      error = `无法载入目录字体 ${family}：${
-        err instanceof Error ? err.message : String(err)
-      }`;
-      rerender();
-      return;
-    }
-    store.set({
-      selected: { ...store.get().selected, [options.role]: cssKey },
-    });
   };
 
   /**
@@ -743,6 +684,7 @@ export function mountPicker(
    * A failure keeps the picker open with the error line.
    */
   const selectSystemFamily = async (familyName: string): Promise<void> => {
+    const action = beginPick();
     const client = synthStore.get().service.client;
     const family = systemFamilies().find((f) => f.family === familyName);
     if (!client || !family) return;
@@ -751,6 +693,7 @@ export function mountPicker(
       // Round 25 (owner item 2): a failed LOAD is an outcome, not a
       // form validation error — it rides the message system like the
       // local-load outcome card, never the picker's inline line.
+      if (action !== intent) return;
       appMessages().push({
         icon: "warn",
         title: "无法载入系统字体",
@@ -763,6 +706,7 @@ export function mountPicker(
       // fetch can hang exactly like a catalog face's.
       await loadDefaultSlotWithBudget(cssKey);
     } catch (err) {
+      if (action !== intent) return;
       appMessages().push({
         icon: "warn",
         title: "无法载入系统字体",
@@ -772,45 +716,8 @@ export function mountPicker(
       });
       return;
     }
-    store.set({
-      selected: { ...store.get().selected, [options.role]: cssKey },
-    });
-  };
-
-  /**
-   * Plain pick of a release family the manifest mirror does not carry
-   * (the e2e fixtures' invented families, the dev extras): the serve
-   * document's own default cut rides the catalog identity (ticket #32:
-   * the same URL FontFace registration as any catalog pick).
-   */
-  const selectReleaseFamily = async (family: string): Promise<void> => {
-    error = null;
-    let cssKey: string | null;
-    try {
-      cssKey = await ensureCatalogRegistered(family, null);
-    } catch (err) {
-      cssKey = null;
-      error = err instanceof Error ? err.message : String(err);
-    }
-    if (!cssKey) {
-      if (error === null) {
-        error = `无法载入目录字体 ${family}：目录中尚无该字体的可用字面。`;
-      }
-      rerender();
-      return;
-    }
-    try {
-      await loadDefaultSlotWithBudget(cssKey);
-    } catch (err) {
-      error = `无法载入目录字体 ${family}：${
-        err instanceof Error ? err.message : String(err)
-      }`;
-      rerender();
-      return;
-    }
-    store.set({
-      selected: { ...store.get().selected, [options.role]: cssKey },
-    });
+    if (action !== intent) return;
+    store.set({ selected: { ...store.get().selected, [options.role]: cssKey } });
   };
 
   /**
@@ -898,6 +805,15 @@ export function mountPicker(
     // Owner item 2/3: a DOWNLOADING row shows its byte progress —
     // 「下载中 43%」 when the origin sent Content-Length, else MiB —
     // never a motionless verb over running bytes.
+    const canCancel = (doc: CatalogFamilyDoc): boolean =>
+      ["queued", "downloading", "extracting", "verifying"].includes(doc.readiness);
+    const progressText = (doc: CatalogFamilyDoc): string | undefined => {
+      if (catalog.scope !== "on-demand") return tagWithProgress(doc);
+      if (doc.readiness === "pending") return "未下载";
+      if (doc.readiness === "failed") return "下载失败 · 点击重试";
+      if (canCancel(doc)) return `${tagWithProgress(doc)} · 取消`;
+      return tagWithProgress(doc);
+    };
     const tagWithProgress = (doc: CatalogFamilyDoc): string | undefined => {
       if (doc.readiness === "downloading") {
         const p = catalog.progress.find((e) => e.family === doc.family);
@@ -1030,15 +946,7 @@ export function mountPicker(
               rowNoteDoc !== undefined &&
               (rowNoteDoc.readiness === "failed" ||
                 rowNoteDoc.readiness === "absent"),
-            note: anyDone
-              ? undefined
-              : onDemand &&
-                  rowNoteDoc !== undefined &&
-                  rowNoteDoc.readiness === "pending"
-                ? "未下载"
-                : rowNoteDoc === undefined
-                  ? undefined
-                  : tagWithProgress(rowNoteDoc),
+            note: !anyDone && rowNoteDoc ? progressText(rowNoteDoc) : undefined,
             chips: chips.length > 1 ? chips : undefined,
             keywords: [
               display.id,
@@ -1251,6 +1159,10 @@ export function mountPicker(
             store.get().catalog.scope === "on-demand" &&
             (onDemandDoc === undefined || onDemandDoc.readiness !== "done")
           ) {
+            if (onDemandDoc && canCancel(onDemandDoc)) {
+              void cancelDownload(onDemandDoc.family);
+              return "keep-open";
+            }
             void fetchThenSelect(
               cut?.family ?? display.id,
               cut?.variant ?? null,
@@ -1259,22 +1171,10 @@ export function mountPicker(
             // popup stays open until the pick lands.
             return "keep-open";
           }
-          // A release-only family (absent from the manifest mirror):
-          // plain pick.
-          if (
-            !display.families.some((family) =>
-              MANIFEST_FAMILIES.has(family),
-            )
-          ) {
-            void selectReleaseFamily(display.id);
-            return;
-          }
-          if (cut) void selectCatalogEntry(cut.family, cut.variant);
+          void selectCatalogEntry(cut?.family ?? display.id, cut?.variant ?? null);
           return;
         }
-        // Round 24: an installed system family that nobody picked
-        // yet has no registry record — load it (the service serves the
-        // scanned file's bytes) and select what registers.
+        beginPick();
         if (
           !fonts.some((f) => f.cssFamily === id) &&
           systemFamilies().some((f) => f.family === id)
@@ -1300,6 +1200,7 @@ export function mountPicker(
             .get()
             .catalog.documents.find((d) => d.family === cut.family);
           if (chipDoc === undefined || chipDoc.readiness !== "done") {
+            variantSelections.set(display.id, cut.id);
             void fetchThenSelect(cut.family, cut.variant);
             return;
           }

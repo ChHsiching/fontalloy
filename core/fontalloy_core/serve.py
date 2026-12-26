@@ -1156,10 +1156,12 @@ class _ServeHandler(BaseHTTPRequestHandler):
             detail = re.fullmatch(r"/builds/([^/]+)", path)
             cancel = re.fullmatch(r"/builds/([^/]+)/cancel", path)
             artifact = re.fullmatch(r"/builds/([^/]+)/(font|report)", path)
-            fetch = re.fullmatch(r"/catalog/families/([^/]+)/fetch", path)
+            fetch = re.fullmatch(r"/catalog/families/([^/]+)/(fetch|cancel)", path)
             if fetch is not None:
                 self._require_methods(method, ("POST",))
-                self._fetch_catalog_family(_path_segment(fetch.group(1)))
+                self._fetch_catalog_family(
+                    _path_segment(fetch.group(1)), cancel=fetch.group(2) == "cancel"
+                )
             elif preview is not None:
                 self._require_methods(method, ("GET",))
                 self._catalog_preview(_path_segment(preview.group(1)))
@@ -1595,7 +1597,7 @@ class _ServeHandler(BaseHTTPRequestHandler):
             self.state.catalog_sync.request_sync(verify_hashes=False)
         self._send_json(self.state.catalog_sync.status_document())
 
-    def _fetch_catalog_family(self, family: str) -> None:
+    def _fetch_catalog_family(self, family: str, *, cancel: bool = False) -> None:
         """POST /catalog/families/<family>/fetch — one family's bytes on
         demand (ADR-0010); the status feed streams the states. The
         request carries no body; anything a client insists on sending
@@ -1610,13 +1612,14 @@ class _ServeHandler(BaseHTTPRequestHandler):
             return
         if length:
             self.rfile.read(length)
-        status = self.state.catalog_sync.request_family_fetch(family)
+        sync = self.state.catalog_sync
+        status = sync.cancel_family_fetch(family) if cancel else sync.request_family_fetch(family)
         if status == 202:
             self._send_json({"family": family, "accepted": True}, status=202)
         elif status == 404:
             self._send_error(404, f"no such catalog family: {family}")
         else:
-            self._send_error(409, f"{family} is already fetching")
+            self._send_error(409, f"{family} is not fetching" if cancel else f"{family} is already fetching")
 
     def _catalog_preview(self, family: str) -> None:
         """``GET /catalog/families/{family}/preview``: the family's tiny

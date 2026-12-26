@@ -70,6 +70,34 @@ def _downloaded(catalog_dir: Path) -> list[str]:
 
 
 class TestChooseMode:
+    def test_queued_and_active_downloads_can_be_cancelled_and_retried(
+        self, fontalloy_exe, tmp_path, monkeypatch
+    ):
+        monkeypatch.setenv("FONTALLOY_CATALOG_SYNC_DELAY", "0.6")
+        site = build_site(tmp_path / "site", families=FAMILIES)
+        cache = tmp_path / "catalog"
+        with running_service(
+            fontalloy_exe,
+            _choose_args(site.release_origin, cache, tmp_path / "work"),
+            cwd=tmp_path,
+        ) as (client, _):
+            client.post("/catalog/scope", {"mode": "on-demand"})
+            _wait_terminal(client)
+            a, b = (f"/catalog/families/{name}" for name, _ in FAMILIES)
+            assert client.post(a + "/fetch", {}).status == 202
+            assert client.post(b + "/fetch", {}).status == 202
+            assert _status(client)["families"][1]["state"] == "queued"
+            assert client.post(b + "/cancel", {}).status == 202
+            assert client.post(a + "/cancel", {}).status == 202
+            deadline = time.monotonic() + 10
+            while not all(f["state"] == "pending" for f in _status(client)["families"]):
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+            assert _downloaded(cache) == []
+            assert client.post(a + "/fetch", {}).status == 202
+            _wait_family(client, "FakeCode")
+            assert _downloaded(cache) == ["FakeCode.zip", "FakeCode.zip.complete"]
+
     def test_no_byte_moves_until_the_scope_lands(
         self, fontalloy_exe, tmp_path
     ):

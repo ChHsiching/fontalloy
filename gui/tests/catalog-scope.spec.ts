@@ -21,7 +21,7 @@ test.describe("first-run catalog scope choice (ADR-0010)", () => {
   let disposeServe: (() => Promise<void>) | null = null;
   let cleanupRoots: (() => Promise<void>) | null = null;
 
-  test.beforeAll(async () => {
+  test.beforeEach(async () => {
     const root = await mkdtemp(resolve(tmpdir(), "fontalloy-scope-"));
     const faceA = await generateNamedFace(root, "Scope A", "ScopeFontA");
     const faceB = await generateNamedFace(root, "Scope B", "ScopeFontB");
@@ -44,7 +44,7 @@ test.describe("first-run catalog scope choice (ADR-0010)", () => {
       site.catalogDir,
       "--catalog-scope",
       "choose",
-    ]);
+    ], { env: { FONTALLOY_CATALOG_SYNC_DELAY: "1.5" } });
     serveUrl = await spawned.url;
     disposeServe = () => spawned.dispose();
     cleanupRoots = async () => {
@@ -53,7 +53,7 @@ test.describe("first-run catalog scope choice (ADR-0010)", () => {
     };
   });
 
-  test.afterAll(async () => {
+  test.afterEach(async () => {
     await disposeServe?.();
     await cleanupRoots?.();
   });
@@ -191,10 +191,35 @@ test.describe("first-run catalog scope choice (ADR-0010)", () => {
     await expect(page.locator("html")).toHaveAttribute("data-catalog-sweep", "done");
   });
 
+  test("cancel a queued pick without reviving an earlier selection", async ({ page }) => {
+    const screen = page.locator(".catalog-screen");
+    await expect(screen).toBeVisible();
+    await pointerClick(page, page.locator("[data-role='catalog-choice']").getByRole("button", { name: /按需使用/ }));
+    await expect(screen).toBeHidden();
+    const header = page.locator("[data-role='picker-en'] .kit-hd");
+    await pointerClick(page, header);
+    const popup = page.locator("[data-picker-popup='en']");
+    const first = popup.locator(".kit-fp", { hasText: "ScopeFontA" });
+    const second = popup.locator(".kit-fp", { hasText: "ScopeFontB" });
+    await pointerClick(page, first);
+    await expect(first).toContainText("取消");
+    await pointerClick(page, second);
+    await expect(second).toContainText("排队");
+    await pointerClick(page, second.locator(".kit-fp-note"));
+    await expect(second).toContainText("未下载");
+    await expect.poll(async () => (await statusFamilies()).get("ScopeFontA")).toBe("done");
+    await expect(page.locator("html")).toHaveAttribute("data-catalog-sweep", "done");
+    await expect(header).not.toContainText("ScopeFontA");
+    await expect(popup).toBeVisible();
+    await pointerClick(page, second);
+    await expect(header).toContainText("ScopeFontB", { timeout: 15_000 });
+    await expect(popup).toBeHidden();
+  });
+
   test("the choice is remembered — a reload never asks again", async ({
     page,
   }) => {
-    // fullyParallel gives every test its own fresh serve; record the
+    // Each test has its own fresh serve. Record the
     // choice node-side, then prove a full page load never re-asks.
     await fetch(`${serveUrl}/catalog/scope`, {
       method: "POST",

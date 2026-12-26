@@ -312,6 +312,16 @@ export async function fetchCatalogFamily(family: string): Promise<void> {
 
 let pollGeneration = 0;
 
+export async function cancelCatalogFamily(family: string): Promise<void> {
+  const client = synthStore.get().service.client;
+  if (client === null) return;
+  try {
+    await client.cancelCatalogFamily(family);
+  } finally {
+    void runCatalogPoll(client.baseUrl);
+  }
+}
+
 /**
  * One poll pass over the serve's catalog endpoints, looping while the
  * sync runs or the documents scan. The loop is the ONLY writer of the
@@ -322,7 +332,10 @@ async function runCatalogPoll(base: string): Promise<void> {
   let lastDocKey = "";
   const sweep =
     typeof document !== "undefined" ? document.documentElement : null;
-  if (store.get().catalog.status === "none") patchCatalog({ status: "connecting" });
+  patchCatalog({
+    polling: true,
+    ...(store.get().catalog.status === "none" ? { status: "connecting" } : {}),
+  });
   sweep?.setAttribute("data-catalog-sweep", "running");
   while (generation === pollGeneration) {
     let status: CatalogStatusDoc;
@@ -429,7 +442,8 @@ async function runCatalogPoll(base: string): Promise<void> {
         status.state === "unavailable") &&
       !matActive &&
       !status.families.some(({ state }) =>
-        state === "downloading" || state === "extracting" || state === "verifying"
+        state === "queued" || state === "downloading" ||
+        state === "extracting" || state === "verifying"
       )
     ) {
       patchCatalog({ screen: false });
@@ -437,7 +451,10 @@ async function runCatalogPoll(base: string): Promise<void> {
     }
     await new Promise((resolve) => setTimeout(resolve, POLL_MS));
   }
-  if (generation === pollGeneration) sweep?.setAttribute("data-catalog-sweep", "done");
+  if (generation === pollGeneration) {
+    patchCatalog({ polling: false });
+    sweep?.setAttribute("data-catalog-sweep", "done");
+  }
 }
 
 /* ---------- the pick path (ticket #32: URL FontFaces only) ---------- */

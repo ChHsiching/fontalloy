@@ -171,6 +171,7 @@ export interface LoadedFont {
  */
 export type CatalogFamilySyncState =
   | "pending"
+  | "queued"
   | "downloading"
   | "extracting"
   | "verifying"
@@ -304,6 +305,7 @@ export interface CatalogMaterializerProgress {
 }
 
 export interface CatalogState {
+  polling?: boolean;
   status: CatalogStatus;
   /**
    * The catalog's failure reason. When the serve reports unavailable
