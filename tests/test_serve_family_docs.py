@@ -716,6 +716,45 @@ class TestFaceBytes:
 class TestPreviewSubset:
     """GET /catalog/families/{family}/preview — self-rendering picker rows."""
 
+    def test_bundled_previews_are_available_before_any_download(
+        self, fontalloy_exe, site, manifest, catalog_dir, work_dir, tmp_path
+    ):
+        from fontalloy_core.catalog import load_manifest
+        from fontalloy_core.preview_pack import PACK_NAME, PreviewPack, build_preview_pack
+
+        catalog = load_manifest(manifest)
+        fetched = tmp_path / "fetched"
+        fetched.mkdir()
+        for item in catalog.entries:
+            archive = fetched / item.file
+            archive.write_bytes((site.origin_dir / f"{item.family}.zip").read_bytes())
+            members = fetched / archive.stem
+            members.mkdir()
+            for name, data in site.faces[item.family].items():
+                (members / name).write_bytes(data)
+        pack = manifest.with_name(PACK_NAME)
+        build_preview_pack(catalog, fetched, pack, TAG)
+        first = pack.read_bytes()
+        build_preview_pack(catalog, fetched, pack, TAG)
+        assert first == pack.read_bytes()
+        assert PreviewPack(manifest).tag == TAG
+        with running_service(
+            fontalloy_exe,
+            picker_args(site.release_origin, catalog_dir, work_dir, manifest)
+            + ["--catalog-scope", "choose"],
+            cwd=tmp_path,
+        ) as (client, _):
+            doc = client.get("/catalog/families").json()["families"][0]
+            assert doc["display_names"] == ["FakeCode", "FakeCode Nerd Font"]
+            assert all(not cut["faces"] for cut in doc["cuts"])
+            with TTFont(io.BytesIO(client.get(doc["preview"]).data)) as font:
+                assert set(map(ord, "FakeCode")) <= set(font.getBestCmap())
+            assert not (catalog_dir / "catalog-release.json").exists()
+            client.post("/catalog/scope", {"mode": "on-demand"})
+            assert wait_for_terminal(client)["state"] == "ready"
+            assert not list(catalog_dir.glob("*.zip"))
+            assert client.get(doc["preview"]).status == 200
+
     def test_the_subset_loads_and_carries_the_name_codepoints(
         self, fontalloy_exe, site, manifest, catalog_dir, work_dir, tmp_path
     ):

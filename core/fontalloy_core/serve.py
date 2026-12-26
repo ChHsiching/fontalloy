@@ -1632,7 +1632,10 @@ class _ServeHandler(BaseHTTPRequestHandler):
             self._send_error(404, f"no preview subset for family: {family}")
             return
         path, etag = source
-        self._send_font_file(path, "font/ttf", etag=etag or None)
+        if isinstance(path, bytes):
+            self._send_font_bytes(path, "font/ttf", etag=etag)
+        else:
+            self._send_font_file(path, "font/ttf", etag=etag or None)
 
     def _send_font_file(
         self, path: Path, content_type: str, etag: str | None = None

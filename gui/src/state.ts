@@ -230,6 +230,7 @@ export interface CatalogFaceDoc {
 /** One cut of a family document: variant, label, faces, readiness. */
 export interface CatalogCutDoc {
   variant: string;
+  has_cjk?: boolean;
   def: boolean;
   /** The release artifact's own stem (shown until the scan lands). */
   label: string;

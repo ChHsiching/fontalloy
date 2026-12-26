@@ -50,6 +50,9 @@ def newest_source_mtime() -> float:
         REPO_ROOT / "cli",
         REPO_ROOT / "gui" / "scripts" / "sidecar_entry.py",
         REPO_ROOT / "gui" / "scripts" / "build-sidecar.py",
+        REPO_ROOT / "assets" / "fonts.manifest.json",
+        REPO_ROOT / "assets" / "licenses",
+        REPO_ROOT / "dist" / "catalog-previews.zip",
         REPO_ROOT / "pyproject.toml",
         REPO_ROOT / "uv.lock",
     ]

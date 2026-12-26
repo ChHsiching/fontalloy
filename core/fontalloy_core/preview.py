@@ -30,10 +30,6 @@ from fontalloy_core.atomic import atomic_target
 #: The directory under the catalog cache the subsets live in.
 PREVIEW_DIR = "previews"
 
-#: Temp suffix of an in-flight subset write (swept by regeneration).
-PART_SUFFIX = ".part"
-
-
 def preview_cache_dir(catalog_dir: Path) -> Path:
     """The previews directory under one catalog cache directory."""
     return catalog_dir / PREVIEW_DIR
@@ -72,6 +68,10 @@ def ensure_preview(
         {ord(character) for name in names for character in name if not character.isspace()}
     )
     options = subset.Options()
+    options.font_number = 0
+    # A name ribbon needs no cross-script baseline table. Some otherwise
+    # usable releases carry a malformed BASE that fails during subsetting.
+    options.drop_tables.append("BASE")
     options.hinting = False  # a name ribbon does not need it
     font = subset.load_font(str(source), options)
     try:

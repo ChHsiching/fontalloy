@@ -311,7 +311,9 @@ function docCuts(display: DisplayFamily): DocCut[] {
     // Mono NF). Prefer an edition with verified CJK coverage in the
     // Chinese picker. An explicit chip selection still takes priority.
     const supportsCjk = (cut: CatalogFamilyDoc["cuts"][number]): boolean =>
-      cut.faces.some((face) => face.selected !== false && face.coverage.cjk);
+      cut.faces.length
+        ? cut.faces.some((face) => face.selected !== false && face.coverage.cjk)
+        : cut.has_cjk === true;
     const variants = CJK_SLOT_FAMILIES.has(family)
       ? [...doc.cuts].sort((a, b) => Number(supportsCjk(b)) - Number(supportsCjk(a)))
       : doc.cuts;

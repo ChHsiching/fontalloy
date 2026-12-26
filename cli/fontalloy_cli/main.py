@@ -168,7 +168,7 @@ def serve(
             "(default: assets/fonts.manifest.json in the working directory; "
             "a missing manifest means an empty catalog).",
         ),
-    ] = Path("assets") / "fonts.manifest.json",
+    ] = None,
     font_dir: Annotated[
         Optional[list[Path]],
         typer.Option(
@@ -258,6 +258,10 @@ def serve(
             "holds for the desktop client's split layout (ticket #43).",
         ),
     ] = None,
+    bundled_catalog: Annotated[
+        bool,
+        typer.Option("--bundled-catalog", help="Use the sidecar's offline catalog metadata."),
+    ] = False,
     catalog_scope: Annotated[
         str,
         typer.Option(
@@ -286,6 +290,14 @@ def serve(
     shutdown on SIGINT/SIGTERM (Ctrl-Break on Windows) removes every
     temporary artifact.
     """
+    if bundled_catalog:
+        if manifest is not None:
+            raise typer.BadParameter("--manifest and --bundled-catalog are mutually exclusive")
+        manifest = Path(fontalloy_core.__file__).parent / "desktop" / "fonts.manifest.json"
+        if not manifest.is_file():
+            raise typer.BadParameter("this binary has no bundled catalog")
+    elif manifest is None:
+        manifest = Path("assets") / "fonts.manifest.json"
     options = fontalloy_core.ServeOptions(
         port=port,
         allow_origins=tuple(allow_origin or ()),

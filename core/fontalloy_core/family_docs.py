@@ -53,6 +53,7 @@ import re
 import threading
 import time
 import urllib.parse
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -65,6 +66,7 @@ from fontalloy_core.errors import FontAlloyError
 from fontalloy_core.load import FaceInfo, resolve_slot_faces, scan_families
 from fontalloy_core.placeholder import face_coverage
 from fontalloy_core.preview import ensure_preview, preview_cache_dir
+from fontalloy_core.preview_pack import PreviewPack
 from fontalloy_core.quota import classify, run_worker
 from fontalloy_core.release import METADATA_NAME
 from fontalloy_core.systemfonts import _CJK_MARKERS, _LATIN_MARKERS
@@ -821,6 +823,7 @@ class FamilyDocuments:
 
     def __init__(self, catalog: Catalog | None, sync: Any, catalog_dir: Path | None):
         self._catalog = catalog
+        self._pack = PreviewPack.beside(catalog)
         self._sync = sync
         self._dir = catalog_dir
         self._lock = threading.Lock()
@@ -939,6 +942,7 @@ class FamilyDocuments:
         except (KeyError, TypeError, ValueError):
             return False
         preview = body.get("preview")
+        self._apply_preview_pack(document)
         built = _Built(
             key=key,
             document=document,
@@ -1086,7 +1090,7 @@ class FamilyDocuments:
             return None
         return None
 
-    def preview_source(self, family: str) -> tuple[Path, str] | None:
+    def preview_source(self, family: str) -> tuple[Path | bytes, str] | None:
         """The family's preview subset (path + ETag), or None.
 
         READ-ONLY by the P0 memory rule: the preview was derived in
@@ -1098,11 +1102,12 @@ class FamilyDocuments:
         never a lazy computation.
         """
         release = self._release_document()
-        if release is None or not self._in_release(release, family):
-            return None
         state = self._progress().get(family)
-        if state is None or state.get("state") != "done":
-            return None
+        if (
+            release is None or not self._in_release(release, family)
+            or state is None or state.get("state") != "done"
+        ):
+            return self._packed_preview(family)
         key = self._current_key(family, release)
         if key is None:
             return None
@@ -1113,12 +1118,18 @@ class FamilyDocuments:
             with self._lock:
                 built = self._built.get(family)
         if built is None or built.preview_path is None:
-            return None
+            return self._packed_preview(family)
         if not built.preview_path.is_file():
             with self._lock:
                 self._built.pop(family, None)  # the next pass regenerates
-            return None
+            return self._packed_preview(family)
         return built.preview_path, built.preview_etag or ""
+
+    def _packed_preview(self, family: str) -> tuple[bytes, str] | None:
+        try:
+            return self._pack.subset(family) if self._pack else None
+        except (KeyError, OSError, ValueError, zipfile.BadZipFile):
+            return None
 
     # -- internals ----------------------------------------------------------------
 
@@ -1205,10 +1216,31 @@ class FamilyDocuments:
     ) -> dict[str, Any]:
         """The unscanned shape: full cut structure, no face metadata."""
         entry = self._release_entry(release, family)
-        return stub_document(
+        doc = stub_document(
             family,
             self._manifest_families.get(family, []),
             entry.zip if entry is not None else "",
             entry.sha256 if entry is not None else None,
             self._release_files(release, family),
         )
+        self._apply_preview_pack(doc)
+        return doc
+
+    def _apply_preview_pack(self, doc: dict[str, Any]) -> None:
+        family = doc["family"]
+        if self._pack is None or family not in self._pack.families:
+            return
+        metadata = self._pack.families[family]["cuts"]
+        for cut in doc["cuts"]:
+            info = metadata.get(cut["variant"])
+            if info is None:
+                continue
+            cut["has_cjk"] = info["cjk"]
+            if not cut["display_name"]:
+                cut["display_name"] = info["name"]
+            if cut["def"]:
+                doc["display_name"] = cut["display_name"]
+        doc["display_names"] = sorted({
+            cut["display_name"] for cut in doc["cuts"] if cut["display_name"]
+        })
+        doc["preview"] = f"/catalog/families/{urllib.parse.quote(family, safe='')}/preview"

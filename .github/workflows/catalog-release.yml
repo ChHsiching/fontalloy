@@ -58,12 +58,14 @@ jobs:
       # metadata carrying the ordered origin list. Byte-reproducible.
       - name: Stage the release artifacts
         run: |
+          uv run python scripts/build-preview-pack.py --tag "$TAG"
           uv run fontalloy assets notices --output dist/THIRD-PARTY-NOTICES.md
           uv run fontalloy assets package \
             --out dist \
             --repo "$GITHUB_REPOSITORY" \
             --tag "$TAG" \
-            --include dist/THIRD-PARTY-NOTICES.md
+            --include dist/THIRD-PARTY-NOTICES.md \
+            --include dist/catalog-previews.zip
 
       - name: Verify the checksums file
         run: cd dist && sha256sum -c SHA256SUMS

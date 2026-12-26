@@ -61,6 +61,8 @@ def kill_tree(child: subprocess.Popen) -> None:
 
 def wait_line(child: subprocess.Popen) -> str:
     line = child.stdout.readline().strip()
+    if not line and child.stderr is not None:
+        raise AssertionError(f"sidecar closed stdout before bind: {child.stderr.read()[-2000:]}")
     assert line.startswith("http://127.0.0.1:"), f"bad startup line: {line!r}"
     return line
 
@@ -84,6 +86,7 @@ with tempfile.TemporaryDirectory(prefix="sidecar-smoke-") as tmp:
             "http://tauri.localhost",
             "--font-dir",
             str(fonts),
+            "--bundled-catalog",
             "--work-dir",
             str(work),
         ],
@@ -96,6 +99,17 @@ with tempfile.TemporaryDirectory(prefix="sidecar-smoke-") as tmp:
         base = wait_line(child)
         health = json.load(urllib.request.urlopen(f"{base}/health"))
         assert health["service"] == "fontalloy", health
+        catalog = json.load(urllib.request.urlopen(f"{base}/catalog/families"))
+        families = catalog["families"]
+        assert families, "bundled manifest is empty"
+        pack = Path(__file__).resolve().parents[2] / "dist" / "catalog-previews.zip"
+        if pack.is_file():
+            assert all(f["preview"] for f in families), "missing bundled previews"
+            sample = next(f for f in families if f["family"] == "MapleMono")
+            assert len(sample["cuts"]) >= 2
+            preview = urllib.request.urlopen(base + sample["preview"]).read()
+            assert preview[:4] in (b"\x00\x01\x00\x00", b"OTTO")
+            print(f"SMOKE OFFLINE OK: {len(families)} name previews without a catalog download")
         body = json.dumps(
             {
                 "base": str(fonts / "base.ttf"),

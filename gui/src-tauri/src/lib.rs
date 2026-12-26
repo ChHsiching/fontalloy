@@ -5,7 +5,7 @@
 /// 1. **The core sidecar** (issue #16; ticket #30 adds the catalog
 ///    flags): the bundled `fontalloy` binary is spawned as `fontalloy
 ///    serve --port 0` with the app's catalog directory
-///    (`appDataDir/catalog`) as BOTH `--font-dir` and `--catalog-dir`,
+///    (`appDataDir/catalog`) as `--catalog-dir`,
 ///    plus `--catalog-release-origin` (the dev `/dev-catalog` origin
 ///    under `tauri dev`, the production GitHub Releases tag in release
 ///    builds) — the serve owns the catalog lifecycle and serves the
@@ -72,17 +72,8 @@ const ALLOWED_ORIGINS: [&str; 3] = [
 #[cfg(debug_assertions)]
 const CATALOG_RELEASE_ORIGIN: &str = "http://localhost:5173/dev-catalog";
 
-/// The per-entry fetched-layout origin (ticket #43): the same release
-/// tag the sync downloads family archives from, serving manifest.json,
-/// entry/<file>, and licenses/<name> (the vite dev-catalog in dev
-/// builds, the GitHub release in production).
-#[cfg(debug_assertions)]
-const CATALOG_MANIFEST_ORIGIN: &str = "http://localhost:5173/dev-catalog";
 #[cfg(not(debug_assertions))]
 const CATALOG_RELEASE_ORIGIN: &str =
-    "https://github.com/ChHsiching/fontalloy/releases/download/font-catalog-v1";
-#[cfg(not(debug_assertions))]
-const CATALOG_MANIFEST_ORIGIN: &str =
     "https://github.com/ChHsiching/fontalloy/releases/download/font-catalog-v1";
 
 /// Shared state between the spawn thread, the commands, and shutdown.
@@ -365,62 +356,30 @@ async fn open_external(app: AppHandle, url: String) -> Result<(), String> {
 /// Spawn the `fontalloy serve` sidecar and watch its stdout.
 fn spawn_sidecar(handle: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let app_data = handle.path().app_data_dir()?;
-    // Ticket #30: the serve owns the catalog. It syncs the release
-    // document's families into the catalog cache directory (--catalog-dir,
-    // --catalog-release-origin) and serves the extracted faces from the
-    // SAME directory as --font-dir, so recipes resolve picked catalog
-    // faces by path against the /fonts listing exactly as before.
+    // The family documents already carry the exact verified file paths.
+    // An independent directory scan would reopen the entire catalog and
+    // could also encounter unrelated fonts from a previous release.
     let catalog_dir = app_data.join("catalog");
     std::fs::create_dir_all(&catalog_dir)?;
-    // Round 25: the system-font scan caches its result here — a
-    // steady-state launch stat-walks the system directories instead
-    // of re-parsing every installed font. Spec #25 review P1-1: the
-    // /fonts scan (over the FULL catalog directory below) caches the
-    // same way, so reconnecting to the synced catalog never re-parses
-    // every face.
     let system_cache = app_data.join("system-fonts");
     std::fs::create_dir_all(&system_cache)?;
-    let fonts_cache = app_data.join("fonts-scan");
-    std::fs::create_dir_all(&fonts_cache)?;
 
     let mut command = handle.shell().sidecar("fontalloy")?;
-    #[allow(unused_mut)]
-    let mut serve_args: Vec<String> = vec![
-        "serve".into(),
-        "--port".into(),
-        "0".into(),
-        "--font-dir".into(),
-        catalog_dir.to_string_lossy().into_owned(),
-        "--catalog-dir".into(),
-        catalog_dir.to_string_lossy().into_owned(),
-        "--catalog-release-origin".into(),
-        CATALOG_RELEASE_ORIGIN.into(),
-        "--system-cache-dir".into(),
-        system_cache.to_string_lossy().into_owned(),
-        "--fonts-cache-dir".into(),
-        fonts_cache.to_string_lossy().into_owned(),
+    let serve_args = [
+        "serve",
+        "--port",
+        "0",
+        "--catalog-dir",
+        &catalog_dir.to_string_lossy(),
+        "--catalog-release-origin",
+        CATALOG_RELEASE_ORIGIN,
+        "--system-cache-dir",
+        &system_cache.to_string_lossy(),
+        "--bundled-catalog",
+        "--catalog-scope",
+        "choose",
     ];
-    // Ticket #43: the catalog manifest lives IN the catalog directory —
-    // the serve's materializer thread (post-bind) downloads the
-    // per-entry artifacts + a self-consistent manifest from the same
-    // release tag the sync uses, so the resolver's fetched-layout
-    // verification holds for the client's split layout. Until it lands
-    // on a first run the /catalog document is empty and fills in live
-    // (the serve hot-reloads the manifest by mtime).
-    serve_args.extend([
-        "--manifest".into(),
-        catalog_dir
-            .join("fonts.manifest.json")
-            .to_string_lossy()
-            .into_owned(),
-        "--catalog-manifest-origin".into(),
-        CATALOG_MANIFEST_ORIGIN.into(),
-        // ADR-0010: the desktop client shows the first-run scope choice
-        // — nothing downloads until the user picks full or on-demand.
-        "--catalog-scope".into(),
-        "choose".into(),
-    ]);
-    command = command.args(&serve_args);
+    command = command.args(serve_args);
     for origin in ALLOWED_ORIGINS {
         command = command.args(["--allow-origin", origin]);
     }
