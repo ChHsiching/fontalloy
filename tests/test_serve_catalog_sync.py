@@ -491,7 +491,41 @@ class TestStartupSync:
 
 
 class TestHealing:
-    """Interrupted and corrupt states heal on a later run."""
+    """Interrupted and corrupt states heal on a later run or at use."""
+
+    @pytest.mark.parametrize("action", ["serve", "preview", "build"])
+    def test_a_changed_face_is_blocked_and_repaired_at_use(
+        self, action, fontalloy_exe, site, catalog_dir, work_dir, tmp_path
+    ):
+        with running_service(
+            fontalloy_exe, sync_args(site.release_origin, catalog_dir, work_dir), cwd=tmp_path
+        ) as (client, _):
+            assert wait_for_terminal(client)["state"] == "ready"
+            face = catalog_dir / "FakeCode" / "FakeCode-Regular.ttf"
+            original = face.read_bytes()
+            if action == "serve":
+                face.write_bytes(b"!" * len(original))
+                future = time.time() + 5
+                os.utime(face, (future, future))
+            else:
+                face.write_bytes(b"broken")
+            picks = {"base": str(face), "donors": []}
+            if action == "serve":
+                response = client.get("/catalog/faces/FakeCode/FakeCode-Regular.ttf")
+                assert response.status == 409
+            elif action == "preview":
+                response = client.post("/precedence-resolve", {"picks": picks, "rules": []})
+                assert response.status in (400, 409)
+            else:
+                response = client.post("/builds", picks)
+                assert response.status in (400, 409)
+            assert "repair" in response.json()["error"]
+            deadline = time.monotonic() + 10
+            while face.read_bytes() != original:
+                assert time.monotonic() < deadline
+                time.sleep(0.05)
+            assert client.get("/catalog/faces/FakeCode/FakeCode-Regular.ttf").data == original
+
 
     def test_a_killed_download_leaves_no_false_complete_and_heals(
         self, fontalloy_exe, site, catalog_dir, work_dir, tmp_path
@@ -693,6 +727,22 @@ class TestFastPath:
         doc = sync.status_document()
         assert doc["state"] in ("ready", "unavailable"), doc
         return doc
+
+    def test_warm_listing_precedes_the_first_face_stat(self, site, catalog_dir, monkeypatch):
+        assert self._launch(site, catalog_dir, verify_hashes=False)["state"] == "ready"
+        service = CatalogSync(site.release_origin, catalog_dir)
+        snapshots = []
+        check = service._family_complete
+
+        def observe(*args, **kwargs):
+            snapshots.append(service.status_document())
+            return check(*args, **kwargs)
+
+        monkeypatch.setattr(service, "_family_complete", observe)
+        service.start()
+        service._thread.join(30)
+        assert snapshots and snapshots[0]["warm"]
+        assert all(item["state"] == "done" for item in snapshots[0]["families"])
 
     def test_a_same_content_relaunch_hashes_nothing(
         self, tmp_path, catalog_dir, hash_counter

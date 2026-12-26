@@ -70,6 +70,19 @@ def _downloaded(catalog_dir: Path) -> list[str]:
 
 
 class TestChooseMode:
+    def test_explicit_on_demand_starts_without_fetching_any_archive(
+        self, fontalloy_exe, tmp_path
+    ):
+        site = build_site(tmp_path / "site", families=FAMILIES)
+        cache = tmp_path / "catalog"
+        args = sync_args(site.release_origin, cache, tmp_path / "work")
+        with running_service(
+            fontalloy_exe, args + ["--catalog-scope", "on-demand"], cwd=tmp_path
+        ) as (client, _):
+            terminal = _wait_terminal(client)
+            assert terminal["scope"] == "on-demand"
+            assert _downloaded(cache) == []
+
     def test_queued_and_active_downloads_can_be_cancelled_and_retried(
         self, fontalloy_exe, tmp_path, monkeypatch
     ):

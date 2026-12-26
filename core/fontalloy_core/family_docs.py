@@ -891,7 +891,9 @@ class FamilyDocuments:
             key = self._current_key(family.family, release)
             if key is None:
                 continue
-            if built is not None and built.key == key and self._preview_intact(built):
+            # A missing subset is evicted by preview_source on access.
+            # No need to stat every preview four times a second at idle.
+            if built is not None and built.key == key:
                 continue
             if self._load_cached(family.family, key):
                 settled = True
@@ -903,11 +905,6 @@ class FamilyDocuments:
         if settled:
             _yield_between_families()
         return settled
-
-    @staticmethod
-    def _preview_intact(built: _Built) -> bool:
-        """Whether a built entry's preview claim still holds on disk."""
-        return built.preview_path is None or built.preview_path.is_file()
 
     def _load_cached(self, family: str, key: dict[str, Any]) -> bool:
         """Load one family's disk-cached document, or record its cached
@@ -942,11 +939,20 @@ class FamilyDocuments:
         except (KeyError, TypeError, ValueError):
             return False
         preview = body.get("preview")
+        preview_path = None
+        if preview is not None:
+            if not isinstance(preview, dict) or not isinstance(preview.get("path"), str):
+                return False
+            # Existing entries store absolute paths. A relocated catalog
+            # must use its own subset, and a deleted one must be rebuilt.
+            preview_path = preview_cache_dir(self._dir) / Path(preview["path"]).name
+            if not preview_path.is_file():
+                return False
         self._apply_preview_pack(document)
         built = _Built(
             key=key,
             document=document,
-            preview_path=Path(preview["path"]) if preview else None,
+            preview_path=preview_path,
             preview_etag=preview.get("etag") if preview else None,
         )
         with self._lock:
@@ -1055,11 +1061,13 @@ class FamilyDocuments:
             # usable faces is still being indexed by the worker — serve
             # INDEXING so the picker disables the row with its tag
             # instead of offering a pick that cannot resolve.
-            if (
-                readiness == "done"
-                and not errors.get(family)
-                and not any(cut.get("faces") for cut in document["cuts"])
+            if readiness == "done" and errors.get(family):
+                readiness = "failed"
+            elif readiness == "done" and document["scanned"] and not any(
+                cut.get("faces") for cut in document["cuts"]
             ):
+                readiness, error = "failed", "No usable faces in this family"
+            elif readiness == "done" and not document["scanned"]:
                 readiness = INDEXING
             document["readiness"] = readiness
             document["error"] = errors.get(family) or error
@@ -1085,6 +1093,7 @@ class FamilyDocuments:
                 if listed.file != file:
                     continue
                 path = self._dir / Path(entry.zip).stem / file
+                self._sync.verify_source(path)
                 if path.is_file():
                     return path, listed.sha256
             return None

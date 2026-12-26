@@ -446,6 +446,13 @@ class ServeState:
 
     # -- submission --------------------------------------------------------
 
+    def verify_inputs(self, recipe: Recipe) -> None:
+        if self.options.catalog_dir is None:
+            return
+        for ref in (recipe.base, *recipe.donors):
+            for path in ref.paths or ((ref.path,) if ref.path is not None else ()):
+                self.catalog_sync.verify_source(path)
+
     def submit(self, data: object) -> BuildJob:
         """Validate a recipe submission and queue it as a build.
 
@@ -455,6 +462,7 @@ class ServeState:
         never occupy the queue.
         """
         recipe = parse_recipe(data, self.recipe_root)
+        self.verify_inputs(recipe)
         job = BuildJob(id=uuid.uuid4().hex, recipe=recipe)
         with self.lock:
             self.jobs[job.id] = job
@@ -478,6 +486,7 @@ class ServeState:
             root=self.recipe_root,
             manifest=self.options.manifest,
             scans=self.local_fonts,
+            verify=self.verify_inputs,
         )
 
     def queue_position(self, job: BuildJob) -> int | None:
@@ -935,6 +944,7 @@ class _BuildWorker(threading.Thread):
                 return
         state.mark(job, status="running", started_at=_now())
         try:
+            state.verify_inputs(job.recipe)
             job.build_dir = state.scratch_for(job)
             build_recipe(
                 job.recipe,
@@ -1543,7 +1553,11 @@ class _ServeHandler(BaseHTTPRequestHandler):
         The ETag is the face's release-pinned sha256, so the cache
         truth and the checksum truth are one string.
         """
-        source = self.state.family_docs.face_source(family, file)
+        try:
+            source = self.state.family_docs.face_source(family, file)
+        except FontAlloyError as exc:
+            self._send_error(409, str(exc))
+            return
         if source is None:
             self._send_error(404, f"not a release-listed face: {family}/{file}")
             return

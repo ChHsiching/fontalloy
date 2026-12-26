@@ -304,12 +304,15 @@ async function serveOverSite(
   site: ServeCatalogSite,
   origin: GatingOrigin,
   env?: Record<string, string>,
+  scope: "choose" | "full" = "full",
 ): Promise<{ url: string; dispose: () => Promise<void> }> {
   const spawned = await spawnServeOverFonts(
     site.catalogDir,
     [
       "--catalog-release-origin",
       origin.baseUrl,
+      "--catalog-scope",
+      scope,
       "--catalog-dir",
       site.catalogDir,
       ...(site.manifestPath !== null
@@ -558,7 +561,7 @@ test.describe("the serve-backed catalog", () => {
     // document fetch, which a millisecond loopback round trip wins).
     origin.holdDocument();
     origin.holdAllZips();
-    const serve = await serveOverSite(site, origin, SLOW_SYNC.env);
+    const serve = await serveOverSite(site, origin, SLOW_SYNC.env, "choose");
     try {
       await openOnServe(page, serve.url);
 

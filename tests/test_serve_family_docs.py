@@ -809,6 +809,27 @@ class TestPreviewSubset:
             second = client.get("/catalog/families/FakeCode/preview")
             assert second.data == b"poisoned cache bytes"
 
+    def test_a_deleted_preview_is_regenerated_from_verified_faces(
+        self, fontalloy_exe, site, manifest, catalog_dir, work_dir, tmp_path
+    ):
+        with running_service(
+            fontalloy_exe,
+            picker_args(site.release_origin, catalog_dir, work_dir, manifest),
+            cwd=tmp_path,
+        ) as (client, _):
+            assert wait_for_terminal(client)["state"] == "ready"
+            wait_for_scanned(client, "FakeCode")
+            url = "/catalog/families/FakeCode/preview"
+            assert client.get(url).status == 200
+            for path in (catalog_dir / "previews").glob("*.ttf"):
+                path.unlink()
+            deadline = time.monotonic() + 15
+            while (response := client.get(url)).status == 404:
+                assert time.monotonic() < deadline
+                time.sleep(0.1)
+            assert response.status == 200
+            assert response.data.startswith(b"\x00\x01\x00\x00")
+
     def test_families_without_synced_faces_have_no_preview(
         self, fontalloy_exe, manifest, work_dir, tmp_path
     ):

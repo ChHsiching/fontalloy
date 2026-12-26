@@ -405,7 +405,7 @@ async function runCatalogPoll(base: string): Promise<void> {
     // and a warm boot never raised one.
     if (generation !== pollGeneration) return;
     const firstRunDocsHold =
-      status.scope === "full" && docsKnown && scanning && !screenDismissed;
+      status.scope === "full" && !status.warm && docsKnown && scanning && !screenDismissed;
     patchCatalog({
       status: status.state,
       error: status.state === "unavailable" ? (status.error ?? "") : undefined,
@@ -420,6 +420,7 @@ async function runCatalogPoll(base: string): Promise<void> {
       screen:
         (!screenDismissed &&
           status.state === "bootstrapping" &&
+          status.scope !== "on-demand" &&
           !warmSuppress) ||
         firstRunDocsHold,
       ...(families !== null ? { documents: families, scanning } : {}),

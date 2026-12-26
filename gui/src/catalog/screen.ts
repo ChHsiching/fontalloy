@@ -107,7 +107,7 @@ export function mountCatalogScreen(): void {
         <div class="catalog-choice-cards">
           <button class="catalog-choice-card" type="button" data-choice="full">
             <span class="catalog-choice-name">下载全部字体</span>
-            <span class="catalog-choice-note">下载后完全离线可用</span>
+            <span class="catalog-choice-note">约占 48 GB，下载后可离线使用</span>
           </button>
           <button class="catalog-choice-card" type="button" data-choice="on-demand">
             <span class="catalog-choice-name">按需使用</span>
@@ -120,7 +120,7 @@ export function mountCatalogScreen(): void {
       <div class="catalog-list"></div>
       <div class="catalog-actions">
         <button class="catalog-start" type="button" hidden>开始使用</button>
-        <button class="catalog-skip" type="button">跳过，稍后再说</button>
+        <button class="catalog-skip" type="button">跳过下载</button>
       </div>
     </div>
   `;
@@ -161,8 +161,8 @@ export function mountCatalogScreen(): void {
   // ADR-0010: the two-entry choice. An undecided scope owns the panel
   // until the user picks — "full" hands it to the progress story on the
   // next poll; "on-demand" settles ready on its own, so the screen
-  // closes immediately (the listing is already live). The skip stays
-  // available either way (decide later — the next launch asks again).
+  // closes immediately. Skipping also persists on-demand so a person
+  // who only uses local files never has to answer this again.
   for (const button of choiceButtons) {
     button.addEventListener("click", () => {
       const mode = button.dataset.choice as "full" | "on-demand";
@@ -173,7 +173,7 @@ export function mountCatalogScreen(): void {
           if (mode === "on-demand") skipCatalogScreen();
         })
         .catch(() => {
-          choiceError.textContent = "未能记录选择，请检查网络连接后重试。";
+          choiceError.textContent = "未能保存选择，请重试。";
           choiceError.hidden = false;
           for (const other of choiceButtons) other.disabled = false;
         });
@@ -183,6 +183,10 @@ export function mountCatalogScreen(): void {
   /** Whether a USER click closed the screen (the serve's settle did not). */
   let userDismissed = false;
   skip.addEventListener("click", () => {
+    if (!choice.hidden) {
+      choiceButtons.find((button) => button.dataset.choice === "on-demand")?.click();
+      return;
+    }
     userDismissed = true;
     skipCatalogScreen();
   });
@@ -439,7 +443,7 @@ export function mountCatalogScreen(): void {
     // the panel while the sync keeps running in the serve.
     start.hidden = !complete;
     skip.hidden = complete;
-    skip.textContent = choosing ? "稍后再选" : "后台继续下载";
+    skip.textContent = choosing ? "跳过下载，按需使用" : connecting ? "先使用本地字体" : "后台继续下载";
     bar.classList.toggle("complete", complete);
     // Indeterminate while nothing is countable yet — the sidecar window
     // or the ultra-early document fetch of a true first start.

@@ -94,10 +94,27 @@ test.describe("first-run catalog scope choice (ADR-0010)", () => {
     // Native buttons with real accessible names (keyboard + AT for free).
     await expect(
       choice.getByRole("button", { name: /下载全部字体/ }),
-    ).toBeVisible();
+    ).toContainText(/48\s*GB/);
     await expect(
       choice.getByRole("button", { name: /按需使用/ }),
     ).toBeVisible();
+  });
+
+  test("skipping remembers on-demand and leaves the listing usable", async ({ page }) => {
+    const panel = page.locator(".catalog-screen");
+    await expect(panel.locator(".catalog-choice")).toBeVisible();
+    await pointerClick(page, panel.locator(".catalog-skip"));
+    await expect(panel).toBeHidden();
+    await expect.poll(async () => (await fetch(`${serveUrl}/catalog/status`)).json())
+      .toMatchObject({ scope: "on-demand", state: "ready" });
+    await page.reload();
+    await waitForFontsReady(page);
+    await expect(page.locator("html")).toHaveAttribute("data-catalog-sweep", "done");
+    await expect(panel).toBeHidden();
+    await pointerClick(page, page.locator(".kit-fsel[data-role='picker-en'] .kit-hd"));
+    await expect(page.locator("[data-picker-popup='en'] .kit-fp", { hasText: "ScopeFontA" }))
+      .toContainText("未下载");
+    expect([...await statusFamilies()].map(([, state]) => state)).toEqual(["pending", "pending"]);
   });
 
   test("on-demand enters immediately; a row click delivers exactly that family", async ({
