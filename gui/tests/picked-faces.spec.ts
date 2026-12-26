@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { assertNoJsErrors, collectJsErrors, pointerClick, waitForFontsReady } from "./helpers";
@@ -83,6 +83,44 @@ test.describe("preview and output use the same picked faces", () => {
       coverage: { latin: boolean; cjk: boolean };
     }>;
   }
+
+  test("the live terminal agrees with the advances of the saved font", async ({ page }) => {
+    test.setTimeout(90_000);
+    await upload(page, "en", service.baseFont);
+    await upload(page, "cjk", service.donorFont);
+    await pointerClick(page, page.locator(".kit-modebar .kit-mseg button[data-value='scene']"));
+    const terminal = page.locator(".kit-sc[data-scene='terminal']");
+    const han = terminal.locator('span[data-cp="U+4E2D"][data-winner="donor-0"]').first();
+    const latin = terminal.locator('span[data-cp="U+0052"][data-winner="base"]').first();
+    const widths = async () => {
+      const a = await latin.boundingBox({ timeout: 4_000 });
+      const b = await han.boundingBox({ timeout: 4_000 });
+      return b!.width / a!.width;
+    };
+    const choose = async (key: string, option: string) => {
+      const row = page.locator(`.settings-rows [data-setting='${key}']`);
+      await pointerClick(page, row.locator(".kit-csel"));
+      await pointerClick(page, row.locator(`.kit-cso[data-value='${option}']`));
+    };
+    await expect(han).toBeVisible({ timeout: 12_000 });
+    const original = await widths();
+    await choose("baseline", "grid");
+    await expect.poll(widths, { timeout: 12_000 }).toBeCloseTo(2, 1);
+    await choose("cjkWidth", "1.5");
+    await expect.poll(widths, { timeout: 12_000 }).toBeCloseTo(1.5, 1);
+    await build(page, "ttf");
+    const actual = await page.evaluate(async (encoded) => {
+      const bytes = Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0));
+      const face = await new FontFace("SavedGrid", bytes).load();
+      document.fonts.add(face);
+      const ctx = document.createElement("canvas").getContext("2d")!;
+      ctx.font = '100px "SavedGrid"';
+      return ctx.measureText("中").width / ctx.measureText("R").width;
+    }, (await readFile(saved[0]!)).toString("base64"));
+    expect(actual).toBeCloseTo(await widths(), 1);
+    await choose("baseline", "plain");
+    await expect.poll(widths, { timeout: 12_000 }).toBeCloseTo(original, 1);
+  });
 
   test("a donor-only weight triggers collection output in auto mode", async ({ page }) => {
     const bold = await generateWeightedFace(root, "Only Bold", "OnlyBold", 700, "Bold");

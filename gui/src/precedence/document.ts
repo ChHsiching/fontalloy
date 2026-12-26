@@ -24,7 +24,7 @@
  */
 
 import { store, createStore, type LoadedFont } from "../state";
-import { pickRefs } from "./picks";
+import { pickRefs, type PickRefs } from "./picks";
 import type { EditorRule } from "./model";
 import { applyRulesToDraft } from "./serialize";
 import { defaultDraft, fontRef, type FontSlot } from "../recipe/model";
@@ -74,12 +74,53 @@ export function liveDocument(): PrecedenceDocument | null {
   const key = pullSignature();
   if (key !== pullKey) {
     pullKey = key;
+    if (precedenceStore.get().document || precedenceStore.get().error) {
+      apply({ document: null, deeper: null, error: null });
+    }
     void refresh();
   }
   return precedenceStore.get().document;
 }
 
-/** The render-signature input: bumps once per applied change. */
+/** Coverage of the actual output slot, falling back during a cold scan. */
+export function previewPicks(): PickRefs {
+  const picks = pickRefs();
+  const faces = liveDocument()?.preview?.faces;
+  if (!faces) return picks;
+  const supply = (font: LoadedFont | null, ref: string): LoadedFont | null => {
+    const face = faces[ref];
+    return font && face ? {
+      ...font,
+      intervals: face.intervals,
+      placeholderIntervals: face.placeholder_intervals,
+    } : font;
+  };
+  return { ...picks, base: supply(picks.base, "base"), donor: supply(picks.donor, "donor-0") };
+}
+
+/** A donor's ink scales relative to its em. Its advance uses the base em. */
+export function glyphStyle(
+  doc: PrecedenceDocument | null,
+  run: PrecedenceRun | null,
+  inText = false,
+): Partial<CSSStyleDeclaration> | undefined {
+  if (!run) return;
+  const face = doc?.preview?.faces[run.winner];
+  if (!face) return;
+  const style: Partial<CSSStyleDeclaration> = {};
+  if (face.weight !== 400) style.fontWeight = String(face.weight);
+  if (face.italic) style.fontStyle = "italic";
+  if (inText && run.advance_em !== undefined) {
+    style.display = "inline-block";
+    style.width = `${run.advance_em / face.scale}em`;
+    style.fontSize = `${face.scale}em`;
+    style.textAlign = "left";
+  } else if (!inText && face.scale !== 1) {
+    style.scale = String(face.scale);
+  }
+  return style;
+}
+
 export function precedenceVersion(): number {
   return precedenceStore.get().version;
 }
@@ -147,7 +188,7 @@ export async function documentFor(
 ): Promise<PrecedenceDocument | null> {
   const slots = await resolveSlots();
   if (slots === null) return null;
-  return fetchDocument(bodyFor(slots.en, slots.cjk, rules));
+  return (await fetchDocument(bodyFor(slots.en, slots.cjk, rules))).document;
 }
 
 /* ------------------------------ refresh ------------------------------ */
@@ -168,17 +209,19 @@ async function refresh(): Promise<void> {
     scheduleRetry(); // the slot may resolve once the serve settles
     return;
   }
-  const document = await fetchDocument(bodyFor(slots.en, slots.cjk, rules));
+  if (mine !== pullSeq) return;
+  const { document, error } = await fetchDocument(bodyFor(slots.en, slots.cjk, rules));
+  if (mine !== pullSeq) return;
   // The deeper-layer document — only while codepoint overrides exist.
   const deeperRules = rules.filter(
     (rule) => rule.target.kind !== "codepoint" || rule.target.cp === null,
   );
   const deeper =
     deeperRules.length !== rules.length
-      ? await fetchDocument(bodyFor(slots.en, slots.cjk, deeperRules))
+      ? (await fetchDocument(bodyFor(slots.en, slots.cjk, deeperRules))).document
       : null;
   if (mine !== pullSeq) return;
-  apply({ document, deeper, error: document === null ? lastResolveError : null });
+  apply({ document, deeper, error });
   if (document === null) scheduleRetry();
 }
 
@@ -191,20 +234,30 @@ async function refresh(): Promise<void> {
 function pullSignature(): string {
   const picks = pickRefs();
   if (picks.base === null) return "none"; // picks.base is required
-  return `${fontSig(picks.base)}|${fontSig(picks.donor)}|${rulesSig(
-    store.get().rules,
-    picks.donor !== null,
-  )}`;
+  return JSON.stringify([
+    selectionId(picks.base), selectionId(picks.donor), previewOptions(picks.donor !== null),
+    rulesSig(store.get().rules, picks.donor !== null),
+  ]);
 }
 
-/** A pick's identity as the request sees it (the slot's inputs). */
-function fontSig(font: LoadedFont | null): string {
-  return font === null
-    ? ""
-    : `${font.origin}:${font.cssFamily}:${font.fileName}:${font.path ?? ""}`;
+// A re-import of the same path creates a new record, possibly with different ink.
+const ids = new WeakMap<LoadedFont, number>();
+let sequence = 0;
+function selectionId(font: LoadedFont | null): number {
+  if (font === null) return 0;
+  if (!ids.has(font)) ids.set(font, ++sequence);
+  return ids.get(font)!;
 }
 
-/** The rules' wire form (refs stripped to what the merge carries). */
+function previewOptions(hasDonor: boolean): Record<string, unknown> {
+  if (!hasDonor) return {};
+  const { weightMode, baseline, cjkWidth } = store.get().settings;
+  return {
+    weight_mode: weightMode === "nearest" ? "union" : weightMode,
+    normalization: { mode: baseline, width_factor: cjkWidth },
+  };
+}
+
 function rulesSig(rules: readonly EditorRule[], hasDonor: boolean): string {
   return JSON.stringify(rulesWire(rules, hasDonor));
 }
@@ -225,6 +278,7 @@ async function resolveSlots(): Promise<{
   if (en === null) return null;
   const cjk =
     picks.donor !== null ? await resolvePickSlot(picks.donor, "donor") : null;
+  if (picks.donor !== null && cjk === null) return null;
   return { en, cjk };
 }
 
@@ -241,6 +295,7 @@ function bodyFor(
       ...(cjk !== null ? { donors: [fontRef(cjk)] } : {}),
     },
     rules: wire.rules,
+    preview: previewOptions(cjk !== null),
   };
   if (Object.keys(wire.sets).length > 0) body.sets = wire.sets;
   return body;
@@ -286,46 +341,24 @@ function rulesWire(
 
 /* ------------------------------- cache ------------------------------- */
 
-/** Request-keyed memo: key (canonical body JSON) → in-flight or landed. */
-const cache = new Map<string, Promise<PrecedenceDocument | null>>();
+type Resolution = { document: PrecedenceDocument | null; error: string | null };
+const cache = new Map<string, Promise<Resolution>>();
 
-/**
- * One request per distinct body: the memo behind the ticket's "one
- * request per picks/rules change" acceptance. Failures leave the cache
- * (the next pull retries); successes stay, so undo/redo back-and-forth
- * and the announce-vs-live overlap resolve without a second POST.
- */
-/** The last resolve attempt's failure message (null after a success). */
-let lastResolveError: string | null = null;
-
-function fetchDocument(
-  body: Record<string, unknown>,
-): Promise<PrecedenceDocument | null> {
-  const key = JSON.stringify(body);
+/** Share in-flight pulls and undo history within the same pick identities. */
+function fetchDocument(body: Record<string, unknown>): Promise<Resolution> {
+  const { base, donor } = pickRefs();
+  const key = JSON.stringify([selectionId(base), selectionId(donor), body]);
   const hit = cache.get(key);
-  if (hit !== undefined) return hit;
+  if (hit) return hit;
   const client = synthStore.get().service.client;
-  const promise: Promise<PrecedenceDocument | null> =
-    client === null
-      ? Promise.resolve(null)
-      : client.resolvePrecedence(body).then(
-          (doc) => {
-            if (doc !== null) lastResolveError = null;
-            return doc;
-          },
-          (err: unknown) => {
-            lastResolveError =
-              err instanceof Error ? err.message : String(err);
-            return null;
-          },
-        );
+  if (!client) return Promise.resolve({ document: null, error: null });
+  const promise = client.resolvePrecedence(body).then(
+    (document) => ({ document, error: null }),
+    (err: unknown) => ({ document: null, error: err instanceof Error ? err.message : String(err) }),
+  );
   cache.set(key, promise);
-  // A failed resolve must not pin its absence; bound the successes.
-  void promise.then((doc) => {
-    if (doc === null) {
-      cache.delete(key);
-      return;
-    }
+  void promise.then(({ document }) => {
+    if (document === null && cache.get(key) === promise) cache.delete(key);
     if (cache.size > 24) {
       for (const k of cache.keys()) {
         if (cache.size <= 16) break;

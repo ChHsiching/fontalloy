@@ -23,8 +23,8 @@
  * per picks change (memoized).
  */
 
-import { store, type LoadedFont } from "../state";
-import { pickRefs } from "../precedence/picks";
+import type { LoadedFont } from "../state";
+import { previewPicks } from "../precedence/document";
 import { BROWSE_UNIVERSE } from "../unicode/universe";
 import {
   materializeIntervals,
@@ -42,19 +42,21 @@ export {
 export const MISSING_CATEGORY_ID = "missing";
 
 /** The memoized missing list (recomputed when the picks change). */
-let memo: { signature: string; missing: number[] } | null = null;
+let memo: {
+  base: LoadedFont["intervals"] | undefined;
+  donor: LoadedFont["intervals"] | undefined;
+  missing: number[];
+} | null = null;
 
 /**
  * Every visible codepoint of the browsable universe that NO picked
  * font covers (ascending; empty until at least one pick exists).
  */
 export function missingCodepoints(): number[] {
-  const state = store.get();
-  const picks = pickRefs();
-  const signature = `${state.fonts
-    .map((f) => `${f.cssFamily}:${f.intervals.length}`)
-    .join("|")}:${state.selected.en ?? ""}:${state.selected.cjk ?? ""}`;
-  if (memo && memo.signature === signature) return memo.missing;
+  const picks = previewPicks();
+  const base = picks.base?.intervals;
+  const donor = picks.donor?.intervals;
+  if (memo && memo.base === base && memo.donor === donor) return memo.missing;
 
   let missing: number[] = [];
   if (picks.base !== null || picks.donor !== null) {
@@ -65,7 +67,7 @@ export function missingCodepoints(): number[] {
       subtractIntervals(BROWSE_UNIVERSE, covered),
     );
   }
-  memo = { signature, missing };
+  memo = { base, donor, missing };
   return missing;
 }
 

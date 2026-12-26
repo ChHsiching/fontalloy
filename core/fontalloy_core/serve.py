@@ -477,6 +477,7 @@ class ServeState:
             data,
             root=self.recipe_root,
             manifest=self.options.manifest,
+            scans=self.local_fonts,
         )
 
     def queue_position(self, job: BuildJob) -> int | None:

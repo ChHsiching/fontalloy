@@ -26,7 +26,7 @@ from typing import Any
 
 import pytest
 
-from conftest import synth_font
+from conftest import synth_font, synth_ttc
 from test_cli_assets import FAKE_OFL, entry, write_manifest
 from test_cli_serve import ALLOWED_ORIGIN, running_service, synth_wide_font
 
@@ -253,6 +253,51 @@ def _library_resolution(body: dict[str, Any]):
         coverages=coverages,
         named_sets={**BUILTIN_NAMED_SETS, **recipe.named_sets},
     )
+
+
+def test_preview_uses_the_output_slot_and_selected_weight_mode(prec_service, tmp_path):
+    base = synth_ttc(tmp_path / "base.ttc", faces=[
+        dict(family="Latin", codepoints=(0x41,), weight=400),
+        dict(family="Latin", codepoints=(0x41, 0x4E2D), weight=700, subfamily="Bold"),
+    ])
+    donor = synth_font(tmp_path / "CJK.ttf", family="Chinese", codepoints=(0x4E2D,), weight=700)
+    picks = {"base": str(base), "donors": [str(donor)]}
+    default = prec_service.post("/precedence-resolve", {"picks": picks})
+    assert default.status == 200
+    assert lookup_run(default.json()["runs"], 0x4E2D)["winner"] == "base"
+    for mode, count, weight, winner in [
+        ("union", 2, 400, "donor-0"), ("donor", 1, 700, "base")
+    ]:
+        result = prec_service.post(
+            "/precedence-resolve", {"picks": picks, "preview": {"weight_mode": mode}}
+        )
+        assert result.status == 200, result.data
+        doc = result.json()
+        assert doc["preview"]["slots"] == count
+        assert doc["preview"]["weight"] == weight
+        assert doc["preview"]["faces"]["base"]["weight"] == weight
+        assert doc["preview"]["faces"]["donor-0"]["weight"] == 700
+        assert lookup_run(doc["runs"], 0x4E2D)["winner"] == winner
+
+
+def test_preview_matches_grid_and_punctuation_policy(prec_service, tmp_path):
+    base = synth_font(tmp_path / "base.ttf", family="Latin", codepoints=(0x41, 0x2014))
+    donor = synth_font(tmp_path / "CJK.ttf", family="Chinese", codepoints=(0x4E2D, 0x2014))
+    body = {
+        "picks": {"base": str(base), "donors": [str(donor)]},
+        "preview": {"normalization": {
+            "mode": "grid", "width_factor": 1.5, "quote_dash_width": "fullwidth"
+        }},
+    }
+    result = prec_service.post("/precedence-resolve", body)
+    assert result.status == 200, result.data
+    doc = result.json()
+    for cp in (0x4E2D, 0x2014):
+        run = lookup_run(doc["runs"], cp)
+        assert run["winner"] == "donor-0"
+        assert run["advance_em"] == 0.9
+    assert doc["preview"]["faces"]["donor-0"]["scale"] > 0
+    assert "advance_em" not in lookup_run(doc["runs"], 0x41)
 
 
 class TestPrecedenceResolve:

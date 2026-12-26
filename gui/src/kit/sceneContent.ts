@@ -37,6 +37,7 @@ export interface SceneContentProps {
    * like their grids. Absent keys leave the attribute unset.
    */
   spanAttrs?: SpanAttrs;
+  glyphStyle?: (ch: string) => Partial<CSSStyleDeclaration> | undefined;
   /** Full variant (fullscreen view) adds the extra sections. */
   full?: boolean;
   /** The document scene's custom preview text (自定义预览文字). */
@@ -106,7 +107,7 @@ export function buildTerminal(props: SceneContentProps = {}): HTMLElement {
       if (line.className) span.className = line.className;
       span.textContent = ch === " " ? "\u00A0" : ch;
       span.style.fontFamily = resolve(ch);
-      applySpanAttrs(span, ch, props.spanAttrs);
+      applySpanAttrs(span, ch, props);
       term.appendChild(span);
     }
     term.appendChild(document.createElement("br"));
@@ -118,10 +119,11 @@ export function buildTerminal(props: SceneContentProps = {}): HTMLElement {
 function applySpanAttrs(
   span: HTMLElement,
   ch: string,
-  spanAttrs: SpanAttrs | undefined,
+  props: SceneContentProps,
 ): void {
-  if (!spanAttrs) return;
-  const attrs = spanAttrs(ch);
+  const style = props.glyphStyle?.(ch);
+  if (style) Object.assign(span.style, style);
+  const attrs = props.spanAttrs?.(ch);
   if (!attrs) return;
   for (const [key, value] of Object.entries(attrs)) {
     span.dataset[key] = value;
@@ -236,7 +238,7 @@ export function buildCode(props: SceneContentProps = {}): HTMLElement {
           if (cls) span.className = cls;
           span.textContent = ch === " " ? "\u00A0" : ch;
           span.style.fontFamily = resolve(ch);
-          applySpanAttrs(span, ch, props.spanAttrs);
+          applySpanAttrs(span, ch, props);
           content.appendChild(span);
         }
       }
@@ -277,7 +279,7 @@ function spanned(
     const span = document.createElement("span");
     span.textContent = ch;
     span.style.fontFamily = (props.resolveFont ?? defaultResolveFont)(ch);
-    applySpanAttrs(span, ch, props.spanAttrs);
+    applySpanAttrs(span, ch, props);
     node.appendChild(span);
   }
   return node;

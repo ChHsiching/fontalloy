@@ -2,6 +2,8 @@ import { store } from "../state";
 import { inIntervals } from "../unicode/intervalMath";
 import {
   liveDocument,
+  glyphStyle,
+  previewPicks,
   lookupEntry,
   precedenceStore,
   precedenceVersion,
@@ -83,7 +85,10 @@ function fullscreenProps(kind: SceneKind): Parameters<FullscreenScene["render"]>
     },
     onPrev: (): void => step(-1),
     onNext: (): void => step(1),
-    onClose: (): void => undefined,
+    onClose: (): void => {
+      fullscreen = null;
+      fullscreenKind = null;
+    },
   };
 }
 
@@ -113,10 +118,13 @@ function isCjkChar(ch: string): boolean {
 /** The content props resolving every character through the landed
  *  precedence document (the same one the grid reads). */
 function contentProps(): SceneContentProps {
-  const picks = pickRefs();
+  const picks = previewPicks();
   const doc = liveDocument();
   return {
     customText: store.get().customPreview || undefined,
+    glyphStyle: (ch) => doc && doc.preview
+      ? glyphStyle(doc, lookupEntry(doc, ch.codePointAt(0)!), true)
+      : undefined,
     resolveFont: (ch) => {
       const cp = ch.codePointAt(0)!;
       const entry = doc !== null ? lookupEntry(doc, cp) : null;
@@ -126,9 +134,7 @@ function contentProps(): SceneContentProps {
       }
       // The fallback stack: the picked pair (whichever holds), then the
       // system tail — the same ordering the plain grid preview uses.
-      const candidates = isCjkChar(ch)
-        ? [picks.donor, picks.base]
-        : [picks.base, picks.donor];
+      const candidates = doc ? [] : [picks.base, picks.donor];
       for (const font of candidates) {
         if (font && inIntervals(font.intervals, cp)) {
           return `${cssFamily(font.cssFamily)},${isCjkChar(ch) ? SANS_TAIL : MONO_TAIL}`;

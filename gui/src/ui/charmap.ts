@@ -18,6 +18,9 @@ import {
 import { newRule, parseCodepointInput, type EditorRule } from "../precedence/model";
 import {
   deeperWinner,
+  glyphStyle,
+  previewPicks,
+  precedenceVersion,
   documentFor,
   liveDocument,
   lookupEntry,
@@ -108,7 +111,7 @@ function codepointRule(cp: number): EditorRule | undefined {
 
 /** Upsert a codepoint rule (the popup's side buttons). */
 function applyCodepointSide(cp: number, side: FontSide): void {
-  const picks = pickRefs();
+  const picks = previewPicks();
   const wanted = side === "base" ? "base" : "donor-0";
   if (!picks.refs.includes(wanted)) return;
   // Prototype semantics (setOv): pressing the side the character
@@ -444,7 +447,7 @@ let defaultSidesMemo: {
 
 /** The default side per block id, memoized on the pick pair. */
 function defaultSideMap(picks: PickRefs): Map<string, FontSide | "" | null> {
-  const key = `${picks.base?.cssFamily ?? ""}|${picks.donor?.cssFamily ?? ""}`;
+  const key = `${picks.base?.cssFamily ?? ""}|${picks.donor?.cssFamily ?? ""}|${precedenceVersion()}`;
   if (defaultSidesMemo && defaultSidesMemo.key === key) {
     return defaultSidesMemo.sides;
   }
@@ -518,7 +521,7 @@ function assignBlocks(
 ): void {
   const ref = sideRef(side);
   if (ref === null) return;
-  const picks = pickRefs();
+  const picks = previewPicks();
   const fonts = sideRuleFonts(side);
   const exact = new Set(
     blocks.flatMap((block) =>
@@ -575,7 +578,7 @@ function classificationOf(cp: number): string | undefined {
  */
 function charFacts(cp: number): CharPopupFacts {
   const ch = String.fromCodePoint(cp);
-  const picks = pickRefs();
+  const picks = previewPicks();
   const effective = picks.refs.length > 0;
   const doc = effective ? liveDocument() : null;
   const entry = doc !== null ? lookupEntry(doc, cp) : null;
@@ -652,6 +655,7 @@ function charFacts(cp: number): CharPopupFacts {
 
   return {
     glyph: ch,
+    glyphStyle: glyphStyle(doc, entry),
     glyphFamily: winnerFont
       ? `${cssFamily(winnerFont.cssFamily)},${winnerTail}`
       : undefined,
@@ -1141,7 +1145,7 @@ export function mountCharmap(root: HTMLElement): void {
       findGroupCategory(categoryId) === undefined
         ? ALL_BLOCKS.find((b) => b.id === categoryId)
         : undefined;
-    const picks = pickRefs();
+    const picks = previewPicks();
 
     if (multiMode && selection.length > 0 && !painting) {
       actionBar.render({
@@ -1240,7 +1244,7 @@ export function mountCharmap(root: HTMLElement): void {
         : categorySize(categoryId);
     const first = (page - 1) * livePageSize;
     const count = Math.min(livePageSize, size - first);
-    const picks = pickRefs();
+    const picks = previewPicks();
     // Round 20 (owner item 1): ONE pick already judges — the grid may
     // not wait for the pair to mark the gaps (the round-19 plain
     // preview rendered an icon-less pick's unmapped NF cells as fallback
@@ -1360,6 +1364,7 @@ export function mountCharmap(root: HTMLElement): void {
         adjusted: entry?.adjusted ?? false,
         selected: selectionSet.has(cp),
         cursor: cp === selectedCodepoint,
+        glyphStyle: glyphStyle(doc, entry),
         fontFamily: winnerFont
           ? `${cssFamily(winnerFont.cssFamily)}, sans-serif`
           : plainStack,

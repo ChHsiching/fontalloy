@@ -254,6 +254,8 @@ export function mountFullscreenScene(
   const close = (): void => {
     if (closed) return;
     closed = true;
+    document.removeEventListener("keydown", escape);
+    current.onClose();
     zf.classList.add("out");
     setTimeout(() => {
       if (host.contains(zf)) host.innerHTML = "";
@@ -261,9 +263,10 @@ export function mountFullscreenScene(
   };
 
   closeBtn.addEventListener("click", close);
-  document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && !closed) close();
-  });
+  const escape = (e: KeyboardEvent): void => {
+    if (e.key === "Escape") close();
+  };
+  document.addEventListener("keydown", escape);
 
   syncChrome();
   fill();

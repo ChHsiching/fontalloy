@@ -150,7 +150,16 @@ export interface SubmitResult {
  * discipline — a non-set rule effectively moved the winner off the
  * no-rule default.
  */
+export interface PreviewFace {
+  weight: number;
+  italic: boolean;
+  scale: number;
+  intervals: Array<[number, number]>;
+  placeholder_intervals: Array<[number, number]>;
+}
+
 export interface PrecedenceRun {
+  advance_em?: number;
   start: number;
   end: number;
   /** Font ref: `base` or `donor-<index>`. */
@@ -164,6 +173,12 @@ export interface PrecedenceRun {
 
 /** `POST /precedence-resolve` — the effective table as compressed runs. */
 export interface PrecedenceDocument {
+  preview?: {
+    slots: number;
+    weight: number;
+    italic: boolean;
+    faces: Record<string, PreviewFace>;
+  };
   /** The merge's font ids in default order (`base`, `donor-0`, …). */
   fonts: string[];
   /** The declaration count (complete rules that serialize). */

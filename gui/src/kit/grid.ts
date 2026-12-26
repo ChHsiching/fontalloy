@@ -56,6 +56,7 @@ export interface GridCellData {
   cursor?: boolean;
   /** CSS font-family stack for the glyph (the effective font). */
   fontFamily?: string;
+  glyphStyle?: Partial<CSSStyleDeclaration>;
   /**
    * Round 20: for a MISSING cell whose codepoint a picked font maps to
    * a suspected placeholder glyph — the cell KEEPS rendering the
@@ -122,6 +123,7 @@ export function gridCell(props: GridCellProps): HTMLElement {
   const glyph = document.createElement("span");
   glyph.className = "ch";
   glyph.textContent = data.ch;
+  if (data.glyphStyle) Object.assign(glyph.style, data.glyphStyle);
   cell.appendChild(glyph);
 
   // The codepoint row: 编码 mode shows it on every cell, and a missing

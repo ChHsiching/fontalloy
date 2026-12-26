@@ -41,6 +41,7 @@ export interface CharPopupFacts {
    * dim 'Microsoft YaHei' system reference face, like the prototype).
    */
   glyphFamily?: string;
+  glyphStyle?: Partial<CSSStyleDeclaration>;
   /** True when no pick covers the glyph (the dim missing treatment). */
   missing?: boolean;
   /** Code label ("U+4E2D"), rendered in the accent mono. */
@@ -179,6 +180,9 @@ export function mountCharPopup(): CharPopup {
     // (both lines are hidden-by-default in kit.css) and the copy
     // would never render — round 11, owner item 8.
     note.style.display = next.note ? "block" : "none";
+    glyph.style.fontWeight = next.glyphStyle?.fontWeight ?? "";
+    glyph.style.fontStyle = next.glyphStyle?.fontStyle ?? "";
+    glyph.style.scale = next.glyphStyle?.scale ?? "";
     if (next.missing || !next.glyphFamily) {
       glyph.style.fontFamily = "'Microsoft YaHei',serif";
       // The missing treatment stays a DISTINCT tier below a covered

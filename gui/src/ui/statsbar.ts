@@ -2,12 +2,12 @@ import { store, type AppState } from "../state";
 import { mountStatusBar, type StatusBar } from "../kit/statusBar";
 import {
   liveDocument,
-  lookupEntry,
   precedenceError,
   precedenceStore,
   precedenceVersion,
+  previewPicks,
 } from "../precedence/document";
-import { pickRefs, type PickRefs } from "../precedence/picks";
+import type { PickRefs } from "../precedence/picks";
 import { missingCodepoints } from "./missing";
 import { BROWSE_UNIVERSE, CJK_UNIVERSE } from "../unicode/universe";
 import {
@@ -104,14 +104,10 @@ function computeStats(state: AppState, picks: PickRefs): LiveStats {
     cjk = countIntervals(intersectIntervals(universe, CJK_UNIVERSE));
     en = countIntervals(universe) - cjk;
     if (doc !== null) {
-      for (const [start, end] of universe) {
-        let entry = lookupEntry(doc, start);
-        for (let cp = start; cp <= end; cp++) {
-          const next = lookupEntry(doc, cp);
-          if (next !== entry) entry = next;
-          if (entry !== null && entry.adjusted) adjusted++;
-        }
-      }
+      const changed = doc.runs
+        .filter((run) => run.adjusted)
+        .map((run): [number, number] => [run.start, run.end]);
+      adjusted = countIntervals(intersectIntervals(universe, changed));
     }
   }
   const total = hasPick ? en + cjk + missing.length : 0;
@@ -147,8 +143,8 @@ export function mountStatsbar(root: HTMLElement): StatusBar {
   bar.el.appendChild(errEl);
 
   const render = (): void => {
-    bar.render(computeStats(store.get(), pickRefs()));
-    const picks = pickRefs();
+    const picks = previewPicks();
+    bar.render(computeStats(store.get(), picks));
     const error =
       picks.base !== null ? precedenceError() : null;
     if (error !== null) {

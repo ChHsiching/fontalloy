@@ -14,7 +14,20 @@
  */
 
 body {
+  --workspace-rail-width: 260px;
   overflow: hidden;
+}
+
+/* Keep action cards and their hover pause clear of the settings rail.
+   The build panel occupies the opposite corner. */
+body > .kit-msgs {
+  left: min(calc(var(--workspace-rail-width) + 14px), max(14px, 100vw - 374px));
+}
+
+@media (max-width: 1060px) {
+  body:has(.build-panel:not([hidden])) > .kit-msgs {
+    left: 14px;
+  }
 }
 
 #app {
@@ -50,7 +63,7 @@ body {
 
 .workspace-rail {
   flex: none;
-  width: 260px;
+  width: var(--workspace-rail-width);
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;

@@ -62,6 +62,8 @@ def main(argv: list[str]) -> int:
             _scan_system_files(job)
         elif command == "scan-local-files":
             _scan_local_files(job)
+        elif command == "measure-preview":
+            _measure_preview(job)
         else:
             print(f"font-worker: unknown command {command!r}", file=sys.stderr)
             return 2
@@ -208,6 +210,31 @@ def _scan_local_files(job: dict[str, Any]) -> None:
             }
         yield_between_files()
     _write_json(Path(job["out"]), {"files": files})
+
+
+def _measure_preview(job: dict[str, Any]) -> None:
+    """Compute the actual normalization plan without grafting any outlines."""
+    from contextlib import ExitStack
+    from dataclasses import asdict
+
+    from fontalloy_core.errors import FontAlloyError
+    from fontalloy_core.load import load_face
+    from fontalloy_core.normalize import NormalizationOptions, plan_normalization
+    from fontalloy_core.recipe import FontRef
+
+    out = Path(job["out"])
+    try:
+        with ExitStack() as opened:
+            fonts = {}
+            for key, path, index in job["sources"]:
+                face = load_face(FontRef(path=Path(path), face=index), role=key)
+                opened.callback(face.font.close)
+                fonts[key] = face.font
+            base = fonts.pop("base")
+            plan = plan_normalization(base, fonts, NormalizationOptions(**job["options"]))
+            _write_json(out, {"upem": base["head"].unitsPerEm, "plan": asdict(plan)})
+    except FontAlloyError as exc:
+        _write_json(out, {"error": str(exc)})
 
 
 if __name__ == "__main__":
