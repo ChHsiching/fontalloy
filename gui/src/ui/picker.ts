@@ -107,7 +107,7 @@ function ensureFileInput(): HTMLInputElement {
   if (fileInput === null) {
     const input = document.createElement("input");
     input.type = "file";
-    input.accept = ".ttf,.otf,.woff,.woff2,.ttc";
+    input.accept = ".ttf,.otf,.woff2,.ttc";
     input.multiple = true;
     input.hidden = true;
     input.dataset.role = "font-file";

@@ -252,19 +252,14 @@ export function describeFontFileFailure(
  * the family's faces are evicted and the rejection carries the
  * timeout, so the caller's existing error handling (the picker's error
  * line, the outcome card) states it — the flow fails loudly instead of
- * hanging. A genuine load REJECTION (corrupt bytes, a 404) passes
- * through — only the never-settling fetch warrants eviction — with
- * one repair: a rejection whose message is the BROWSER's own runtime
- * English network wording rides {@link localizedFontLoadError}, so
- * the failure surfaces never show the untranslated original. The
- * config seam `testFontLoadBudgetMs` overrides the budget for the
- * e2e regression specs only.
+ * hanging. A rejected FontFace also has a permanent error state.
+ * Discard that registration so another pick can retry from the URL.
  */
 export async function loadDefaultSlotWithBudget(cssKey: string): Promise<void> {
   const budgetMs = readConfig().testFontLoadBudgetMs ?? FONT_LOAD_BUDGET_MS;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    await Promise.race([
+    const loaded = await Promise.race([
       document.fonts.load(`16px ${cssFamily(cssKey)}`),
       new Promise<never>((_, reject) => {
         timer = setTimeout(
@@ -278,17 +273,9 @@ export async function loadDefaultSlotWithBudget(cssKey: string): Promise<void> {
         );
       }),
     ]);
+    if (loaded.length === 0) throw new Error("未找到可预览的字体。");
   } catch (err) {
-    if (err instanceof FontLoadBudgetError) {
-      // The stuck face must leave the set: a loading FontFace parked
-      // on document.fonts keeps the set's ready promise pending
-      // forever — the very wedge this budget exists to end.
-      evictCssFamily(cssKey);
-      throw err;
-    }
-    // A genuine rejection keeps its identity — but a message the
-    // browser itself worded (a NetworkError's runtime English) must
-    // not reach an error surface untranslated.
+    evictCssFamily(cssKey);
     throw localizedFontLoadError(err);
   } finally {
     if (timer !== undefined) clearTimeout(timer);

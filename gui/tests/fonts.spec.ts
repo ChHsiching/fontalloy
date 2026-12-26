@@ -1,5 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import {
@@ -65,6 +65,44 @@ test.describe("local font loading (the upload fallback)", () => {
     await page.goto("/");
     await waitForFontsReady(page);
   }
+
+  test("the packaged font policy permits the actual sidecar face", async ({ page }) => {
+    const config = JSON.parse(
+      await readFile(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"),
+    );
+    const sources = config.app.security.csp["font-src"];
+    // Apply the release font policy to the dev page. CSS font-family and
+    // document.fonts.check() alone can both pass with a fallback font.
+    await openWorkspace(page);
+    await page.evaluate((value) => {
+      const meta = document.createElement("meta");
+      meta.httpEquiv = "Content-Security-Policy";
+      meta.content = `font-src ${value}`;
+      document.head.append(meta);
+    }, sources);
+    await pointerClick(page, page.locator('[data-role="picker-en"] .kit-hd'));
+    await page.locator("input[data-role='font-file']").setInputFiles(font1);
+    await expect.poll(() => page.evaluate(() =>
+      [...document.fonts].some((f) => f.family.includes("Alloy Upload A") && f.status === "loaded")
+    )).toBe(true);
+    await expect(page.locator('[data-role="picker-en"] .kit-hd b')).toHaveText("Alloy Upload A");
+  });
+
+  test("a failed face never becomes a pick and the same file can be retried", async ({ page }) => {
+    await openWorkspace(page);
+    await pointerClick(page, page.locator('[data-role="picker-en"] .kit-hd'));
+    const popup = page.locator('[data-picker-popup="en"]');
+    const input = page.locator("input[data-role='font-file']");
+    await page.route("**/local-fonts/face**", (route) => route.abort("connectionreset"));
+    await input.setInputFiles(font1);
+    await expect(popup.locator("[data-picker-error]")).toBeVisible();
+    await expect(page.locator('[data-role="picker-en"] .kit-hd')).not.toContainText("Alloy Upload A");
+    await expect(popup.locator(".kit-fp", { hasText: "Alloy Upload A" })).toHaveCount(0);
+    await page.unroute("**/local-fonts/face**");
+    await input.setInputFiles(font1);
+    await expect(popup).toBeHidden();
+    await expect(page.locator('[data-role="picker-en"] .kit-hd b')).toHaveText("Alloy Upload A");
+  });
 
   test("an uploaded font file loads into a self-rendered picker row", async ({
     page,

@@ -24,7 +24,6 @@ import { synthStore } from "../service/state";
 import {
   registerCatalogUrlFaces,
   loadDefaultSlotWithBudget,
-  FontLoadBudgetError,
   describeFontFileFailure,
 } from "./registry";
 import { readConfig } from "../platform/config";
@@ -279,15 +278,13 @@ async function registerScannedFamilies(
   // the pick renders in it immediately, and a face the serve can no
   // longer serve surfaces here instead of as a silent blank. The
   // shared abort budget rides it (a parked byte fetch must fail
-  // loudly, never hang the load — the r30 lesson's FontFace half); a
-  // BUDGET expiry also evicted the family, so its representative must
-  // not become the pick (the record no longer exists).
+  // loudly, never hang the load). An evicted face must not be selected.
   const first = representative;
   if (first !== null) {
     try {
       await loadDefaultSlotWithBudget(first.cssFamily);
     } catch (err) {
-      if (err instanceof FontLoadBudgetError) representative = null;
+      representative = null;
       failures.push(`无法加载 ${first.cssFamily}：${reason(err)}`);
     }
   }
