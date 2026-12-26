@@ -296,6 +296,7 @@ export async function setCatalogScope(
   const client = synthStore.get().service.client;
   if (client === null) return;
   await client.setCatalogScope(mode);
+  void runCatalogPoll(client.baseUrl);
 }
 
 /**
@@ -306,7 +307,10 @@ export async function fetchCatalogFamily(family: string): Promise<void> {
   const client = synthStore.get().service.client;
   if (client === null) throw new Error("no service connection");
   await client.fetchCatalogFamily(family);
+  void runCatalogPoll(client.baseUrl);
 }
+
+let pollGeneration = 0;
 
 /**
  * One poll pass over the serve's catalog endpoints, looping while the
@@ -314,15 +318,19 @@ export async function fetchCatalogFamily(family: string): Promise<void> {
  * catalog's status fields; every patch is a full snapshot.
  */
 async function runCatalogPoll(base: string): Promise<void> {
+  const generation = ++pollGeneration;
+  let lastDocKey = "";
   const sweep =
     typeof document !== "undefined" ? document.documentElement : null;
-  patchCatalog({ status: "connecting" });
+  if (store.get().catalog.status === "none") patchCatalog({ status: "connecting" });
   sweep?.setAttribute("data-catalog-sweep", "running");
-  for (;;) {
+  while (generation === pollGeneration) {
     let status: CatalogStatusDoc;
     try {
       status = await getJson<CatalogStatusDoc>(`${base}/catalog/status`);
+      if (generation !== pollGeneration) return;
     } catch (err) {
+      if (generation !== pollGeneration) return;
       patchCatalog({
         status: "unavailable",
         error: describe(err),
@@ -352,27 +360,37 @@ async function runCatalogPoll(base: string): Promise<void> {
         (family) =>
           family.state === "downloading" || family.state === "extracting",
       );
-    let scanning = false;
+    let scanning = store.get().catalog.scanning ?? false;
     // docsKnown: THIS pass actually read /catalog/families. A failed
     // documents fetch leaves `scanning` at its false default — letting
     // that pass settle the screen closes the panel onto a picker full
     // of 索引构建中 rows (the r31v4 owner hit). An unknown documents
     // state must hold the screen, not release it.
-    let docsKnown = false;
+    // Download byte counters change often. Face coverage is large and
+    // changes only at a state transition or while the worker is scanning.
+    const docKey = JSON.stringify([
+      status.tag, status.state, status.scope,
+      status.families.map(({ family, state }) => [family, state]),
+    ]);
+    let docsKnown = lastDocKey === docKey && !scanning;
     let families: CatalogFamiliesDoc["families"] | null = null;
-    try {
-      const doc = await getJson<CatalogFamiliesDoc>(`${base}/catalog/families`);
-      scanning = doc.scanning;
-      families = doc.families;
-      docsKnown = true;
-    } catch {
-      // The status is the truth; documents refresh on the next pass.
+    if (!docsKnown) {
+      try {
+        const doc = await getJson<CatalogFamiliesDoc>(`${base}/catalog/families`);
+        scanning = doc.scanning;
+        families = doc.families;
+        lastDocKey = docKey;
+        docsKnown = true;
+      } catch {
+        // The status is the truth; documents refresh on the next pass.
+      }
     }
     // r31v4 (owner item 4): a FULL first run is not over when the sync
     // reports ready — the documents' indexing tail (scanning) is part
     // of the same loading story, and the panel stays up for it. Only a
     // FULL scope holds: the on-demand choice dismissed its own screen,
     // and a warm boot never raised one.
+    if (generation !== pollGeneration) return;
     const firstRunDocsHold =
       status.scope === "full" && docsKnown && scanning && !screenDismissed;
     patchCatalog({
@@ -410,18 +428,16 @@ async function runCatalogPoll(base: string): Promise<void> {
       ((status.state === "ready" && docsKnown && !scanning) ||
         status.state === "unavailable") &&
       !matActive &&
-      // ADR-0010 on-demand: the serve idles ready but single-family
-      // fetches land at any time — the poll keeps refreshing the
-      // status feed and family documents forever (the picker's rows
-      // and the pending picks ride it).
-      status.scope !== "on-demand"
+      !status.families.some(({ state }) =>
+        state === "downloading" || state === "extracting" || state === "verifying"
+      )
     ) {
       patchCatalog({ screen: false });
       break;
     }
     await new Promise((resolve) => setTimeout(resolve, POLL_MS));
   }
-  sweep?.setAttribute("data-catalog-sweep", "done");
+  if (generation === pollGeneration) sweep?.setAttribute("data-catalog-sweep", "done");
 }
 
 /* ---------- the pick path (ticket #32: URL FontFaces only) ---------- */
@@ -447,6 +463,7 @@ function slotWinners(
 ): CatalogFaceDoc[] {
   const winners = new Map<string, CatalogFaceDoc>();
   for (const face of faces) {
+    if (face.selected === false) continue;
     const key = `${face.weight}/${face.italic ? "italic" : "normal"}`;
     const held = winners.get(key);
     if (held === undefined || (held.placeholder && !face.placeholder)) {
@@ -529,11 +546,12 @@ export function ensureCatalogRegistered(
     cssFamily: family,
     family,
     names: { family: displayName, display: displayName },
-    fileName: cut.representative ?? winners[0]!.file,
+    fileName: coverageFace.file,
+    path: coverageFace.path,
     origin: "catalog",
     catalog: identity,
-    members: winners.map(({ weight, italic, face_index }) => ({
-      weight, italic, face: face_index,
+    members: winners.map(({ path, weight, italic, face_index }) => ({
+      path, weight, italic, face: face_index,
     })),
     intervals: coverageFace.coverage.intervals as unknown as CpIntervals,
     placeholderIntervals: coverageFace.coverage

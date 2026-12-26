@@ -211,6 +211,9 @@ export interface CatalogFaceCoverage {
 /** One face of a cut, as the family document reports it (issue #38). */
 export interface CatalogFaceDoc {
   file: string;
+  /** Resolved by the service from the verified release entry. */
+  path?: string;
+  selected?: boolean;
   face_index: number;
   sha256: string;
   href: string;

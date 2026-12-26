@@ -1466,13 +1466,9 @@ test.describe("sidecar synthesize", () => {
   // basename matching died with 无法定位字体文件路径. This test builds
   // exactly that layout and proves the flow green end to end.
   //
-  // Round 12 (owner item 8): the base zip carries the cut's SECOND
-  // weight (Bold, a synthesized 700 face), so the family pick submits
-  // the FAMILY CUT pattern (`JetBrainsMonoNerdFont-*.ttf`), the build
-  // emits the family's whole weight matrix as a ttc collection, and
-  // the report's 字重档位 lists every slot. The donor stays
-  // pattern-free — the whole variant pools into nearest matching.
-  test("catalog picks submit catalog-family references against a manifest serve", async ({
+  // Both styles must come from the served release even when the
+  // directory index is empty and the manifest files are elsewhere.
+  test("catalog picks submit every verified face with an empty /fonts index", async ({
     page,
   }) => {
     test.setTimeout(180_000);
@@ -1595,7 +1591,7 @@ test.describe("sidecar synthesize", () => {
       // The catalog release names the manifest variants (round 6), so
       // the GUI can emit {family, variant} references. The base family
       // carries BOTH faces of its cut (round 12) — the GUI registers
-      // the set, the recipe narrows by the cut pattern.
+      // the set, the recipe preserves the exact members.
       const serveUrl = await service.url;
       await page.addInitScript((serve: string) => {
         const config = window as unknown as {
@@ -1673,10 +1669,7 @@ test.describe("sidecar synthesize", () => {
       );
       await waitForFontsReady(page);
 
-      // The submission body names the catalog families (round 6). The
-      // base carries the FAMILY CUT pattern (round 12: every face of
-      // the picked variant's cut — the output's weight matrix); the
-      // donor references the whole variant, pattern-free as before.
+      // The exact base and donor picks are independent of the directory index.
       const bodyPromise = page
         .waitForRequest(
           (request) =>
@@ -1689,15 +1682,14 @@ test.describe("sidecar synthesize", () => {
       await pointerClick(page, synthesize);
       const body = await bodyPromise;
       expect(body.base).toEqual({
-        family: "JetBrainsMono",
-        variant: "Nerd Font",
-        pattern: "JetBrainsMonoNerdFont-*.ttf",
+        faces: [
+          { path: resolve(catalogCache, "JetBrainsMono", baseFace), face: 0 },
+          { path: resolve(catalogCache, "JetBrainsMono", boldFace), face: 0 },
+        ],
       });
-      expect(body.donors).toEqual([
-        { family: "MapleMono", variant: "NF-CN" },
-      ]);
-      // A family pick builds the whole matrix — a multi-face output is
-      // a ttc collection.
+      expect(body.donors).toEqual([{
+        faces: [{ path: resolve(catalogCache, "MapleMono-NF-CN", donorFace), face: 0 }],
+      }]);
       expect(body.output).toEqual({ format: "ttc", family: "ChHsich" });
 
       const panel = page.locator('[data-testid="build-panel"]');
@@ -1737,7 +1729,7 @@ test.describe("sidecar synthesize", () => {
 
       // The saved artifact is the family collection (ttcf magic); its
       // first face parses as the merged font (中 + a Nerd Font
-      // powerline glyph — the manifest-resolved sources both grafted).
+      // powerline glyph — both exact picks contributed).
       const savedPath = saved[0]!;
       expect(savedPath.endsWith("ChHsich.ttc")).toBe(true);
       const bytes = readFileSync(savedPath);
@@ -1751,18 +1743,9 @@ test.describe("sidecar synthesize", () => {
     }
   });
 
-  // Round 14 — the owner's P0: a catalog pick the /fonts listing CAN
-  // see resolved through the PATH form, and that form dropped the
-  // family-cut pattern — the reference narrowed to the representative
-  // face alone and the owner's report showed ONE weight slot where the
-  // family ships sixteen (the Tauri sidecar's font-dir IS the catalog
-  // storage, so EVERY pick there takes the path form). The /fonts scan
-  // now descends one level into the extracted-family directories
-  // (round 14), and every catalog pick carries its cut pattern in
-  // either form. This test pins the path form: the same fetched-layout
-  // serve as the catalog-form test above, watched over the fonts dir
-  // itself, plus the weight-mode wiring the pattern keeps alive.
-  test("a catalog pick the /fonts listing sees submits the path form with the family-cut pattern", async ({
+  // The index and release cache contain identically named files. Only
+  // the latter are the faces the user actually previewed.
+  test("a matching /fonts basename does not divert the pick from the verified cache", async ({
     page,
   }) => {
     test.setTimeout(180_000);
@@ -1972,25 +1955,21 @@ test.describe("sidecar synthesize", () => {
       );
       await waitForFontsReady(page);
 
-      // The path form carries the family-cut pattern on BOTH refs
-      // (round 14): the base's pattern keeps the pick the family, and
-      // the donor's pools its cut's faces into nearest matching. A
-      // known two-face base resolves the auto format as ttc.
+      // Both members survive the pick, so the result is a collection.
       const bodyPromise = captureBody();
       const synthesize = page.locator(".topbar [data-role='synthesize']");
       await expect(synthesize).toHaveAttribute("aria-disabled", "false");
       await pointerClick(page, synthesize);
       const body = await bodyPromise;
       expect(body.base).toEqual({
-        path: resolve(fontsDir, "JetBrainsMono", baseFace),
-        pattern: "JetBrainsMonoNerdFont-*.ttf",
+        faces: [
+          { path: resolve(catalogCache, "JetBrainsMono", baseFace), face: 0 },
+          { path: resolve(catalogCache, "JetBrainsMono", boldFace), face: 0 },
+        ],
       });
-      expect(body.donors).toEqual([
-        {
-          path: resolve(fontsDir, "MapleMono-NF-CN", donorFace),
-          pattern: "MapleMono-NF-CN-*.ttf",
-        },
-      ]);
+      expect(body.donors).toEqual([{
+        faces: [{ path: resolve(catalogCache, "MapleMono-NF-CN", donorFace), face: 0 }],
+      }]);
       expect(body.output).toEqual({ format: "ttc", family: "ChHsich" });
 
       const panel = page.locator('[data-testid="build-panel"]');

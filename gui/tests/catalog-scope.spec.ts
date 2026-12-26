@@ -8,7 +8,7 @@ import {
   pointerClick,
   waitForFontsReady,
 } from "./helpers";
-import { generateNamedFace, spawnServeOverFonts } from "./serve";
+import { generateFonts, generateNamedFace, spawnServeOverFonts } from "./serve";
 import {
   buildServeCatalogSite,
   type SiteFamilySpec,
@@ -17,6 +17,7 @@ import {
 test.describe("first-run catalog scope choice (ADR-0010)", () => {
   const jsErrors: string[] = [];
   let serveUrl = "";
+  let donor = "";
   let disposeServe: (() => Promise<void>) | null = null;
   let cleanupRoots: (() => Promise<void>) | null = null;
 
@@ -24,6 +25,7 @@ test.describe("first-run catalog scope choice (ADR-0010)", () => {
     const root = await mkdtemp(resolve(tmpdir(), "fontalloy-scope-"));
     const faceA = await generateNamedFace(root, "Scope A", "ScopeFontA");
     const faceB = await generateNamedFace(root, "Scope B", "ScopeFontB");
+    donor = (await generateFonts(root, { donorGlyphs: 120 })).donor;
     const specs: SiteFamilySpec[] = [
       {
         family: "ScopeFontA",
@@ -170,6 +172,23 @@ test.describe("first-run catalog scope choice (ADR-0010)", () => {
     await expect(card.locator(".kit-hd")).toContainText("ScopeFontA", {
       timeout: 30_000,
     });
+    // The service started with an empty --font-dir. A newly fetched
+    // family must be usable without a restart or a directory rescan.
+    await pointerClick(page, page.locator('[data-role="picker-cjk"] .kit-hd'));
+    await page.locator("input[data-role='font-file']").setInputFiles(donor);
+    await expect(page.locator("[data-picker-popup='cjk']")).toBeHidden();
+    const download = page.waitForEvent("download", { timeout: 12_000 });
+    await pointerClick(page, page.locator(".topbar [data-role='synthesize']"));
+    const file = await download;
+    expect(file.suggestedFilename()).toBe("ChHsich.ttf");
+    const saved = resolve(donor, "..", file.suggestedFilename());
+    await file.saveAs(saved);
+    const readback = await page.request.post(serveUrl + "/local-fonts", {
+      data: { paths: [saved] },
+    });
+    expect((await readback.json()).families[0].cuts[0].faces[0].coverage)
+      .toMatchObject({ latin: true, cjk: true });
+    await expect(page.locator("html")).toHaveAttribute("data-catalog-sweep", "done");
   });
 
   test("the choice is remembered — a reload never asks again", async ({

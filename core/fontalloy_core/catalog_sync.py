@@ -399,6 +399,7 @@ class CatalogSync:
             if family in self._fetching:
                 return 409
             self._fetching.add(family)
+            self._families[family] = _FamilyProgress(family, VERIFYING)
         target = next(f for f in release.families if f.family == family)
 
         def _fetch() -> None:

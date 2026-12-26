@@ -62,7 +62,7 @@ const RELEASE_ORIGIN = `${PREVIEW_ORIGIN}/dev-catalog`;
  * later run boots warm.
  */
 async function catalogDir(): Promise<string> {
-  const dir = join(REPO_ROOT, ".scratch", "web-catalog");
+  const dir = join(REPO_ROOT, ".scratch", process.env.FONTALLOY_WEB_TEST_CACHE ?? "web-catalog");
   await mkdir(dir, { recursive: true });
   return dir;
 }
@@ -84,9 +84,12 @@ async function syncCatalogScratch(dir: string): Promise<void> {
     const deadline = Date.now() + 20 * 60_000;
     for (;;) {
       let state: string | undefined;
+      let error: string | undefined;
       try {
         const res = await fetch(`${warm.baseUrl}/catalog/status`);
-        state = (await res.json()).state as string;
+        const status = await res.json();
+        state = status.state;
+        error = status.error;
       } catch {
         // Not accepting yet — keep polling within the deadline.
       }
@@ -94,7 +97,7 @@ async function syncCatalogScratch(dir: string): Promise<void> {
       if (state === "unavailable") {
         throw new Error(
           "the catalog sync reported unavailable — the preview origin's " +
-            "dev catalog did not serve the release document",
+            "catalog error: " + error,
         );
       }
       if (Date.now() > deadline) {
@@ -269,7 +272,7 @@ test("the real catalog lists real families with real meta", async ({ page }) => 
     ...cjkDisplayIds.filter((id) => !meta.front.cjk.includes(id)),
   ];
   const cjkRowNames: Record<string, string> = {
-    MapleMono: "Maple Mono NF",
+    MapleMono: "Maple Mono NF CN",
     LXGWWenKai: "LXGW WenKai",
     NotoSansSC: "Noto Sans SC",
   };
@@ -325,6 +328,11 @@ test("the real catalog drives the live submission end to end", async ({
 }) => {
   test.setTimeout(300_000);
   const errors: string[] = [];
+  page.on("response", async (response) => {
+    if (response.url().endsWith("/precedence-resolve") && response.status() === 400) {
+      errors.push(`preview request rejected: ${await response.text()}`);
+    }
+  });
   collectJsErrors(page, errors);
   await loadCatalogPage(page);
 
@@ -333,7 +341,7 @@ test("the real catalog drives the live submission end to end", async ({
   // pick serves the DEFAULT cut's faces — Maple's NF entry, 「Maple
   // Mono NF」).
   await pickCatalogFamily(page, "en", "JetBrainsMono Nerd Font");
-  await pickCatalogFamily(page, "cjk", "Maple Mono", 240_000, "Maple Mono NF");
+  await pickCatalogFamily(page, "cjk", "Maple Mono", 240_000, "Maple Mono NF CN");
 
   // The pair tags carry both picks as plain text — the name-table
   // display names (the same ones the picker rows and rail cards
@@ -342,7 +350,7 @@ test("the real catalog drives the live submission end to end", async ({
     "JetBrainsMono Nerd Font",
   );
   await expect(page.locator(".topbar [data-pair='donor']")).toHaveText(
-    "Maple Mono NF",
+    "Maple Mono NF CN",
   );
 
   // Open-at-the-selection: the EN picker reopens with the checked row
@@ -406,16 +414,11 @@ test("the real catalog drives the live submission end to end", async ({
   // serve. Its submitted body is the workspace's own recipe (ticket
   // #29: one recipe model, one wire-JSON serializer) — the same JSON
   // the old no-service panel previewed, pinned here at the POST seam
-  // the serve validates. The serve mounts the synced catalog dir as
-  // its font dir (the J11 configuration), so both picks resolve to
-  // PATH slots against the serve's own /fonts listing — the base
-  // carrying the family-cut pattern (round 13: the whole weight
-  // matrix) — with the paths DERIVED from that listing, never
-  // hardcoded.
+  // the serve validates. Every face must belong to the chosen cut.
   const serve = await theServe();
   const facePaths = await serveFacePaths(serve, [
     "JetBrainsMonoNerdFont-Regular.ttf",
-    "MapleMono-NF-Regular.ttf",
+    "MapleMono-NF-CN-Regular.ttf",
   ]);
   const bodyPromise = new Promise<Record<string, unknown>>((resolveBody) => {
     page.on("request", (request: Request) => {
@@ -439,15 +442,14 @@ test("the real catalog drives the live submission end to end", async ({
     output: unknown;
   };
   expect(body.base).toEqual({
-    path: facePaths.get("JetBrainsMonoNerdFont-Regular.ttf"),
-    pattern: "JetBrainsMonoNerdFont-*.ttf",
+    faces: [{ path: facePaths.get("JetBrainsMonoNerdFont-Regular.ttf"), face: 0 }],
   });
-  // The donor carries the SAME family-cut pattern form as the base
-  // (round 13: the whole weight matrix on both sides) — the path from
-  // the serve's listing, the glob derived from the face's own stem.
-  const donorFace = facePaths.get("MapleMono-NF-Regular.ttf");
-  const donorPattern = basename(donorFace!).replace(/-[^-]+\.ttf$/, "-*.ttf");
-  expect(body.donors).toEqual([{ path: donorFace, pattern: donorPattern }]);
+  const donorPaths = [...facePaths].filter(([file]) => file.startsWith("MapleMono-NF-CN-"));
+  expect(donorPaths).toHaveLength(16);
+  expect(body.donors).toEqual([{
+    faces: expect.arrayContaining(donorPaths.map(([, path]) => ({ path, face: 0 }))),
+  }]);
+  expect(body.donors[0]!.faces).toHaveLength(donorPaths.length);
   // The boot-seeded zh_cn preset (the declared 文字范围 scope) first,
   // then the 日文 chip's ja preset, then the 按编码指定 rules (the range
   // and the single codepoint). Round 6: side assignments carry the
@@ -464,9 +466,7 @@ test("the real catalog drives the live submission end to end", async ({
     mode: "optical",
     width_factor: 1.5,
   });
-  // A catalog-family base pick packages the family's whole weight
-  // matrix (the pattern above), so the resolved output format is ttc —
-  // the draft's own extension rule, not a topbar setting.
+  // The donor contributes its sixteen slots to the default union.
   expect(body.output).toEqual({ format: "ttc", family: "ChHsich" });
 
   // The submission reached a running build (the minutes-long merge is

@@ -298,7 +298,15 @@ function docCuts(display: DisplayFamily): DocCut[] {
   for (const family of display.families) {
     const doc = documents.find((entry) => entry.family === family);
     if (doc === undefined) continue;
-    for (const cut of doc.cuts) {
+    // A release's default may be a Latin-only edition (e.g. Maple
+    // Mono NF). Prefer an edition with verified CJK coverage in the
+    // Chinese picker. An explicit chip selection still takes priority.
+    const supportsCjk = (cut: CatalogFamilyDoc["cuts"][number]): boolean =>
+      cut.faces.some((face) => face.selected !== false && face.coverage.cjk);
+    const variants = CJK_SLOT_FAMILIES.has(family)
+      ? [...doc.cuts].sort((a, b) => Number(supportsCjk(b)) - Number(supportsCjk(a)))
+      : doc.cuts;
+    for (const cut of variants) {
       cuts.push({
         id: `${family}::${cut.variant}`,
         family,
@@ -938,7 +946,8 @@ export function mountPicker(
         const activeDoc = docOf(activeCut?.family ?? primaryFamily);
         const rowName = activeFont
           ? fontDisplayName(activeFont)
-          : documentRowName(activeDoc ?? primaryDoc, activeCut?.family ?? primaryFamily);
+          : activeDoc?.cuts.find((cut) => cut.variant === activeCut?.variant)?.display_name ??
+            documentRowName(activeDoc ?? primaryDoc, activeCut?.family ?? primaryFamily);
         let meta = familyMeta(primaryFamily);
         // The handoff duplicates (f3): the row NAME is the file's own
         // name-table family, so two manifest families sharing one font

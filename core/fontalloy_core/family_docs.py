@@ -62,7 +62,7 @@ from fontTools.ttLib import TTFont
 from fontalloy_core.catalog import Catalog, CatalogEntry
 from fontalloy_core.catalog_release import CatalogRelease, load_catalog_release
 from fontalloy_core.errors import FontAlloyError
-from fontalloy_core.load import FaceInfo, scan_families
+from fontalloy_core.load import FaceInfo, resolve_slot_faces, scan_families
 from fontalloy_core.placeholder import face_coverage
 from fontalloy_core.preview import ensure_preview, preview_cache_dir
 from fontalloy_core.quota import classify, run_worker
@@ -618,6 +618,7 @@ def _face_entry(family: str, file: str, sha256: str, scan: FaceScan) -> dict[str
         "subfamily": scan.info.subfamily,
         "weight": scan.info.weight,
         "italic": scan.info.italic,
+        "style_consistent": scan.info.style_consistent,
         "variable": scan.info.variable,
         "coverage": {
             "codepoints": scan.codepoints,
@@ -739,6 +740,68 @@ class _Built:
     document: dict[str, Any]
     preview_path: Path | None = None
     preview_etag: str | None = None
+
+
+def _served_document(
+    document: dict[str, Any], key: dict[str, Any], directory: Path, entries: list[CatalogEntry]
+) -> dict[str, Any]:
+    """Bind cached scans to this cache root and the current manifest.
+
+    Older caches may have been scanned before the manifest arrived.
+    Repartition their scans without opening a font or guessing a glob in
+    the renderer. Keep every scanned face visible to metadata clients.
+    """
+    family = document["family"]
+    files = [name for name, _ in key["faces"]]
+    scanned = {
+        (face["file"], face["face_index"]): face
+        for cut in document["cuts"] for face in cut["faces"]
+    }
+    if entries:
+        cuts = stub_document(family, entries, key["zip"], key["sha256"], files)["cuts"]
+        for cut in cuts:
+            names = set(variant_face_files(files, cut["variant"], family))
+            cut["faces"] = [face for (name, _), face in scanned.items() if name in names]
+    else:
+        cuts = [dict(cut) for cut in document["cuts"]]
+    root = directory.absolute() / Path(key["zip"]).stem
+    for cut in cuts:
+        faces = cut["faces"]
+        if not faces:
+            continue
+        representative = next(
+            (face for face in faces if face["file"] == cut["representative"]), faces[0]
+        )
+        cut["representative"] = representative["file"]
+        cut["display_name"] = representative["family"]
+        # A single release cut can include Propo, Mono, and other
+        # name-table families. They are not extra weights of this pick.
+        candidates = [
+            FaceInfo(
+                root / face["file"], face["face_index"], face["family"],
+                face["subfamily"], face["weight"], face["italic"], face["variable"],
+                face.get("style_consistent", True),
+            )
+            for face in sorted(faces, key=lambda f: f["placeholder"])
+            if face["family"] == representative["family"]
+        ]
+        winners, _ = resolve_slot_faces(candidates)
+        selected = {(face.path.name, face.face_index) for face in winners}
+        cut["faces"] = []
+        for face in faces:
+            name, index = face["file"], face["face_index"]
+            path = root / name
+            href = f"/catalog/faces/{urllib.parse.quote(family, safe='')}/{urllib.parse.quote(name, safe='')}"
+            if path.suffix.lower() in (".ttc", ".otc"):
+                href += f"?index={index}"
+            cut["faces"].append({
+                **face, "path": str(path), "href": href, "selected": (name, index) in selected,
+            })
+    return {
+        **document, "cuts": cuts,
+        "display_names": sorted({cut["display_name"] for cut in cuts if cut["display_name"]}),
+        "display_name": next((cut["display_name"] for cut in cuts if cut["def"]), None),
+    }
 
 
 class FamilyDocuments:
@@ -869,6 +932,12 @@ class FamilyDocuments:
         document = body.get("document")
         if not isinstance(document, dict):
             return False
+        try:
+            document = _served_document(
+                document, key, self._dir, self._manifest_families.get(family, [])
+            )
+        except (KeyError, TypeError, ValueError):
+            return False
         preview = body.get("preview")
         built = _Built(
             key=key,
@@ -957,7 +1026,6 @@ class FamilyDocuments:
         families: list[dict[str, Any]] = []
         scanning = False
         for family in self._family_order(release):
-            document = self._stub_document(family, release)
             state = progress.get(family)
             if not sync_configured:
                 readiness, error = UNSYNCED, None
@@ -969,11 +1037,14 @@ class FamilyDocuments:
                 readiness, error = ABSENT, None
             entry = built.get(family)
             if entry is not None and self._current_key(family, release) == entry.key:
-                document = entry.document
-            elif (
+                document = dict(entry.document)
+            else:
+                document = self._stub_document(family, release)
+            if (
                 state is not None
                 and state.get("state") == "done"
                 and family not in errors
+                and not document["scanned"]
             ):
                 scanning = True
             # The honest readiness: a "done" sync whose document has no

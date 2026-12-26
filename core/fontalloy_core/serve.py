@@ -1308,7 +1308,7 @@ class _ServeHandler(BaseHTTPRequestHandler):
             )
             return
         font_path, etag, face_count = source
-        if face_count == 1:
+        if face_count == 1 and font_path.suffix.lower() not in (".ttc", ".otc"):
             # A plain font file: the exact bytes off disk, streamed.
             self._send_font_file(
                 font_path,
@@ -1464,7 +1464,7 @@ class _ServeHandler(BaseHTTPRequestHandler):
             )
             return
         path, etag, face_count = source
-        if face_count == 1:
+        if face_count == 1 and path.suffix.lower() not in (".ttc", ".otc"):
             # A plain font file: the exact bytes off disk, streamed.
             self._send_font_file(
                 path,
@@ -1546,6 +1546,18 @@ class _ServeHandler(BaseHTTPRequestHandler):
             self._send_error(404, f"not a release-listed face: {family}/{file}")
             return
         path, sha256 = source
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        if path.suffix.lower() in (".ttc", ".otc") and "index" in query:
+            try:
+                index = int(query["index"][0])
+                if index < 0:
+                    raise ValueError
+                payload, content_type = extract_face(path, index)
+            except Exception:
+                self._send_error(404, f"unknown collection face: {family}/{file}")
+                return
+            self._send_font_bytes(payload, content_type, etag=f"{sha256}-{index}")
+            return
         self._send_font_file(
             path,
             FONT_CONTENT_TYPES.get(

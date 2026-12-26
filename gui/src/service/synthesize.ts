@@ -401,11 +401,11 @@ export function buildWorkspaceDraft(
  * uploads get unique prefixes and a TTC may contain unrelated families. */
 export function pathSlot(font: LoadedFont, path: string): FontSlot {
   const slot: FontSlot = { catalog: null, path, face: null };
-  if (font.origin === "catalog") {
+  if (font.origin === "catalog" && !font.path) {
     const pattern = familyCutPattern(font.fileName);
     if (pattern.includes("*")) slot.pattern = pattern;
   } else if (font.members?.length && (font.members.length > 1 ||
-    font.members[0]!.face !== 0 || /\.ttc$/i.test(path))) {
+    font.origin === "catalog" || font.members[0]!.face !== 0 || /\.[ot]tc$/i.test(path))) {
     slot.faces = font.members.map((member) => ({
       path: member.path ?? path,
       face: member.face,
