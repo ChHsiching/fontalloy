@@ -19,6 +19,7 @@ import json
 import unicodedata
 from pathlib import Path
 
+import pytest
 from fontTools.pens.boundsPen import BoundsPen
 from fontTools.ttLib import TTFont
 
@@ -27,6 +28,8 @@ from conftest import (
     DONOR_CODEPOINTS,
     synth_cff_font,
     synth_composite_font,
+    synth_font,
+    synth_placeholder_font,
 )
 from fontalloy_core import build
 
@@ -181,6 +184,128 @@ class TestCompositeGraft:
         # drawing oracle): donor (70, 70, 470, 420) * 1.2.
         out_bounds = _bounds(out, out_cmap[0x4E09])
         assert out_bounds == (84, 84, 564, 504)
+
+
+@pytest.mark.parametrize("graft", [False, True])
+def test_cff_base_produces_a_truetype_container(tmp_path, graft):
+    base = synth_cff_font(tmp_path / "base.otf", family="CffBase")
+    # Without sCapHeight the normalization plan measures Latin H.
+    with TTFont(base) as font:
+        for table in font["cmap"].tables:
+            table.cmap[0x48] = table.cmap[0x4E2D]
+        base = tmp_path / "caps.otf"
+        font.save(base)
+    synth_font(tmp_path / "latin.ttf", family="Latin", codepoints=(0x41,))
+    recipe = tmp_path / "recipe.yaml"
+    recipe.write_text(
+        f"base: {base.name}\ndonors: [{'latin.ttf' if graft else ''}]\n",
+        encoding="utf-8",
+    )
+    result = build(recipe, tmp_path / "out.ttf")
+    with TTFont(base) as src, TTFont(result.font_path) as out:
+        assert out.sfntVersion == "\x00\x01\x00\x00"
+        assert "glyf" in out and "CFF " not in out
+        assert out["maxp"].tableVersion == 0x10000
+        assert set(out.getBestCmap()) == ({0x48, 0x4E2D, 0x56FD} | ({0x41} if graft else set()))
+        for cp, original in src.getBestCmap().items():
+            name = out.getBestCmap()[cp]
+            assert _bounds(out, name) == _bounds(src, original)
+            assert out["hmtx"][name] == src["hmtx"][original]
+
+
+def test_reusing_a_merge_preserves_the_previous_donor(tmp_path):
+    synth_font(tmp_path / "base.ttf", family="Latin", codepoints=(0x41,))
+    synth_font(tmp_path / "first.ttf", family="First", codepoints=(0x4E2D,), advance=800)
+    second = synth_font(tmp_path / "second.ttf", family="Second", codepoints=(0x4E2D,), advance=900)
+    # The two donors name distinct characters alike. Glyph names are local to a font.
+    with TTFont(second) as font:
+        for table in font["cmap"].tables:
+            if 0x4E2D in table.cmap:
+                table.cmap[0x56FD] = table.cmap.pop(0x4E2D)
+        font.save(tmp_path / "second-map.ttf")
+    recipe = tmp_path / "recipe.yaml"
+    recipe.write_text("base: base.ttf\ndonors: [first.ttf]\n", encoding="utf-8")
+    build(recipe, tmp_path / "first-out.ttf")
+    recipe.write_text("base: first-out.ttf\ndonors: [second-map.ttf]\n", encoding="utf-8")
+    result = build(recipe, tmp_path / "out.ttf")
+    with TTFont(result.font_path) as out:
+        cmap = out.getBestCmap()
+        assert cmap[0x4E2D] != cmap[0x56FD]
+        assert out["hmtx"][cmap[0x4E2D]][0] == 800
+        assert out["hmtx"][cmap[0x56FD]][0] == 900
+
+
+def test_base_with_vertical_metrics_can_accept_horizontal_donors(tmp_path):
+    from fontTools.fontBuilder import FontBuilder
+
+    base = synth_font(tmp_path / "base.ttf", family="Latin", codepoints=(0x41,))
+    with TTFont(base) as font:
+        builder = FontBuilder(font=font)
+        builder.setupVerticalMetrics({n: (1000, 100) for n in font.getGlyphOrder()})
+        builder.setupVerticalHeader(ascent=500, descent=-500)
+        font.save(tmp_path / "vertical.ttf")
+    synth_font(tmp_path / "second.ttf", family="Second", codepoints=(0x56FD,))
+    recipe = tmp_path / "recipe.yaml"
+    recipe.write_text("base: vertical.ttf\ndonors: [second.ttf]\n", encoding="utf-8")
+    with TTFont(build(recipe, tmp_path / "out.ttf").font_path) as out:
+        cmap = out.getBestCmap()
+        assert out["vmtx"][cmap[0x41]] == (1000, 100)
+        assert out["vmtx"][cmap[0x56FD]][0] == 1000
+
+
+def test_no_graft_still_removes_false_coverage(tmp_path):
+    synth_placeholder_font(
+        tmp_path / "base.ttf", family="Base", codepoints=(0x41,),
+        placeholder_codepoints=(0x56FD,),
+    )
+    synth_font(tmp_path / "second.ttf", family="Second", codepoints=(0x41,))
+    recipe = tmp_path / "recipe.yaml"
+    recipe.write_text("base: base.ttf\ndonors: [second.ttf]\n", encoding="utf-8")
+    with TTFont(build(recipe, tmp_path / "out.ttf").font_path) as out:
+        assert set(out.getBestCmap()) == {0x41}
+
+
+def test_one_glyph_mapped_at_both_widths_gets_two_grid_advances(tmp_path):
+    synth_font(tmp_path / "base.ttf", family="Latin", codepoints=(0x41,))
+    donor = synth_font(tmp_path / "donor.ttf", family="CJK", codepoints=(0x4E2D,))
+    with TTFont(donor) as font:
+        for table in font["cmap"].tables:
+            table.cmap[0x42] = table.cmap[0x4E2D]
+        font.save(tmp_path / "alias.ttf")
+    recipe = tmp_path / "recipe.yaml"
+    recipe.write_text(
+        "base: base.ttf\ndonors: [alias.ttf]\nnormalization: {mode: grid}\n",
+        encoding="utf-8",
+    )
+    with TTFont(build(recipe, tmp_path / "out.ttf").font_path) as out:
+        cmap = out.getBestCmap()
+        assert out["hmtx"][cmap[0x42]][0] == 600
+        assert out["hmtx"][cmap[0x4E2D]][0] == 1200
+        assert _bounds(out, cmap[0x42]) == _bounds(out, cmap[0x4E2D])
+
+
+def test_large_reordered_cmap_uses_full_unicode_encoding_ids():
+    from fontalloy_core.graft import _rebuild_cmap
+
+    font = TTFont()
+    names = [f"custom{i}" for i in range(40000)]
+    font.setGlyphOrder([".notdef", *names])
+    mapping = dict(enumerate(reversed(names), 32))
+    _rebuild_cmap(font, mapping)
+    assert font.getBestCmap() == mapping
+    assert {(t.format, t.platformID, t.platEncID) for t in font["cmap"].tables} == {
+        (12, 3, 10), (12, 0, 4),
+    }
+
+
+def test_large_glyph_order_does_not_overflow_post_name_indices():
+    from fontalloy_core.graft import _persist_glyph_names
+
+    font = TTFont()
+    font.setGlyphOrder([".notdef", *(f"d0.g{i}" for i in range(65534))])
+    _persist_glyph_names(font)
+    assert font["post"].formatType == 3.0
+    assert font["post"].compile(font)
 
 
 class TestCFFDonorGraft:

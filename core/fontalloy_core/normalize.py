@@ -398,12 +398,18 @@ def _cap_height(base: TTFont) -> float:
     if os2 is not None and getattr(os2, "sCapHeight", 0):
         return float(os2.sCapHeight)
     name = base.getBestCmap().get(0x48)
-    if name is not None:
+    if name is not None and "glyf" in base:
         glyph = base["glyf"][name]
         y_max = getattr(glyph, "yMax", None)
         y_min = getattr(glyph, "yMin", None)
         if y_max is not None and y_min is not None:
             return float(y_max - y_min)
+    elif name is not None and ("CFF " in base or "CFF2" in base):
+        glyphs = base.getGlyphSet()
+        pen = BoundsPen(glyphs)
+        glyphs[name].draw(pen)
+        if pen.bounds is not None:
+            return float(pen.bounds[3] - pen.bounds[1])
     return 0.7 * base["head"].unitsPerEm
 
 
