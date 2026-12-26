@@ -28,6 +28,7 @@ import hashlib
 import json
 import os
 import shutil
+import threading
 import time
 import zipfile
 from collections.abc import Iterator
@@ -350,6 +351,41 @@ class TestStatusContract:
 
 
 class TestStartupSync:
+    def test_independent_serves_share_a_cold_family(self, tmp_path, catalog_dir, monkeypatch):
+        """Two windows may start before either window has an archive."""
+        from fontalloy_core import catalog_sync
+
+        site = build_site(tmp_path, families=[("FakeCode", ".zip")])
+        syncs = [CatalogSync(site.release_origin, catalog_dir) for _ in range(2)]
+        fetched = []
+        first_started = threading.Event()
+        release_first = threading.Event()
+        fetch = catalog_sync.fetch_from_origins
+
+        def paused_fetch(*args, **kwargs):
+            fetched.append(args[1])
+            first_started.set()
+            assert release_first.wait(10)
+            return fetch(*args, **kwargs)
+
+        monkeypatch.setattr(catalog_sync, "fetch_from_origins", paused_fetch)
+        syncs[0].start()
+        assert first_started.wait(10)
+        syncs[1].start()
+        try:
+            deadline = time.monotonic() + 5
+            while not syncs[1].status_document()["families"] and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert syncs[1].status_document()["families"]
+        finally:
+            release_first.set()
+        for service in syncs:
+            service._thread.join(10)
+            assert service.status_document()["state"] == "ready", service.status_document()
+        assert fetched == [site.spec("FakeCode").archive]
+        assert not list(catalog_dir.glob("*.part"))
+        assert not list(catalog_dir.glob(".unpack-*"))
+
     def test_startup_sync_downloads_extracts_and_marks_complete(
         self, fontalloy_exe, site, catalog_dir, work_dir, tmp_path
     ):

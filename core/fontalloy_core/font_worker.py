@@ -80,10 +80,11 @@ def _write_json(path: Path, body: dict[str, Any]) -> None:
     """Atomically write one result file (temp + replace, the catalog
     sync's marker discipline: a killed run never leaves a torn JSON
     a consumer could mistake for a result)."""
+    from fontalloy_core.atomic import atomic_target
+
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(path.name + ".part")
-    temp.write_text(json.dumps(body, ensure_ascii=False), encoding="utf-8")
-    temp.replace(path)
+    with atomic_target(path) as temp:
+        temp.write_text(json.dumps(body, ensure_ascii=False), encoding="utf-8")
 
 
 def _family_documents(job: dict[str, Any]) -> None:

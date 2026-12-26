@@ -67,7 +67,7 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
+import tempfile
 import threading
 import time
 import urllib.error
@@ -76,6 +76,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from filelock import FileLock
+
+from fontalloy_core.atomic import atomic_target
 from fontalloy_core.assets import extract_font_faces, sha256_of
 from fontalloy_core.catalog_release import (
     CatalogRelease,
@@ -179,7 +182,7 @@ def _yield_between_families() -> None:
     time.sleep(float(delay) if delay else SYNC_YIELD_SECONDS)
 
 
-def _marker_claim(marker: Path, tag: str) -> tuple[int, dict[str, int]] | None:
+def _marker_claim(marker: Path, tag: str, sha256: str | None = None) -> tuple[int, dict[str, int]] | None:
     """Parse a complete marker's claim: the release tag it was written
     under plus the byte sizes its verification pinned (the archive's
     and every listed face's). ``None`` when the marker is missing,
@@ -194,6 +197,9 @@ def _marker_claim(marker: Path, tag: str) -> tuple[int, dict[str, int]] | None:
     except (OSError, ValueError):
         return None
     if not isinstance(claim, dict) or claim.get("tag") != tag:
+        return None
+    # The public release tag may be reused for revised catalog bytes.
+    if sha256 is not None and claim.get("sha256", sha256) != sha256:
         return None
     archive_size = claim.get("archive")
     faces = claim.get("faces")
@@ -370,9 +376,8 @@ class CatalogSync:
         # creates the directory — the choice itself is its first writer.
         self._dir.mkdir(parents=True, exist_ok=True)
         target = self._dir / SCOPE_FILE
-        temp = target.with_name(target.name + PART_SUFFIX)
-        temp.write_text(json.dumps({"mode": mode}), encoding="utf-8")
-        temp.replace(target)
+        with atomic_target(target) as temp:
+            temp.write_text(json.dumps({"mode": mode}), encoding="utf-8")
         with self._lock:
             self._scope = mode
             self._scope_wait = False
@@ -686,22 +691,14 @@ class CatalogSync:
         assert self._origin is not None and self._dir is not None
         self._dir.mkdir(parents=True, exist_ok=True)
         # Stray temp files from a killed run never count as artifacts.
-        for stray in self._dir.glob(f"*{PART_SUFFIX}"):
-            try:
-                stray.unlink()
-            except OSError:
-                pass
-
         document = self._dir / METADATA_NAME
-        temp = document.with_name(document.name + PART_SUFFIX)
         url = f"{str(self._origin).rstrip('/')}/{METADATA_NAME}"
         try:
-            self._download_document(url, temp)
-            release = load_catalog_release(temp)
-            temp.replace(document)
+            with atomic_target(document) as temp:
+                self._download_document(url, temp)
+                release = load_catalog_release(temp)
             return release
         except (FontAlloyError, urllib.error.URLError, OSError) as exc:
-            temp.unlink(missing_ok=True)
             if document.is_file():
                 # The cached document of a previous run (offline launch).
                 return load_catalog_release(document)
@@ -735,6 +732,18 @@ class CatalogSync:
         *,
         verify_hashes: bool,
     ) -> None:
+        # A desktop window and a CLI serve can share the same cache. Check
+        # the marker *under* the family lock so only one pays for a cold
+        # download, while unrelated families remain independent.
+        assert self._dir is not None
+        locks = self._dir / ".locks"
+        locks.mkdir(exist_ok=True)
+        with FileLock(locks / f"{family.zip}.lock"):
+            self._sync_locked(release, family, verify_hashes=verify_hashes)
+
+    def _sync_locked(
+        self, release: CatalogRelease, family: ReleaseFamily, *, verify_hashes: bool
+    ) -> None:
         """Make one family whole: verify, repair, and only then mark.
 
         The launch fast path (``verify_hashes`` off) trusts the marker's
@@ -752,6 +761,9 @@ class CatalogSync:
         extracted = self._dir / Path(family.zip).stem
         marker = self._dir / (family.zip + COMPLETE_SUFFIX)
 
+        # A crash may leave this family's partial archive. Never sweep a
+        # different writer's live temp files.
+        archive.with_name(archive.name + PART_SUFFIX).unlink(missing_ok=True)
         self._mark_family(family.family, VERIFYING)
         if self._family_complete(
             release, family, marker, verify_hashes=verify_hashes
@@ -772,39 +784,38 @@ class CatalogSync:
             )
 
         self._mark_family(family.family, EXTRACTING)
-        # No half-built layout survives a repair: the stale extraction
-        # goes away before the archive is unpacked again.
-        shutil.rmtree(extracted, ignore_errors=True)
-        extract_font_faces(archive, extracted)
-
-        self._mark_family(family.family, VERIFYING)
-        for listed in family.files:
-            face = extracted / listed.file
-            if not face.is_file():
-                raise AssetsError(
-                    f"{family.zip}: extraction produced no {listed.file} "
-                    f"(the release document lists it)"
-                )
-            actual = sha256_of(face)
-            if actual != listed.sha256:
-                raise AssetsError(
-                    f"{family.zip}: extracted face {listed.file} hashes "
-                    f"{actual}, the release document pins {listed.sha256}"
-                )
-
-        marker.write_text(
-            json.dumps(
-                {
+        # Do not remove a working layout until the replacement has been
+        # extracted and validated. Readers only see complete files.
+        with tempfile.TemporaryDirectory(dir=self._dir, prefix=".unpack-") as staging:
+            staged = Path(staging)
+            extract_font_faces(archive, staged)
+            self._mark_family(family.family, VERIFYING)
+            sizes = {}
+            for listed in family.files:
+                face = staged / listed.file
+                if not face.is_file():
+                    raise AssetsError(
+                        f"{family.zip}: extraction produced no {listed.file} "
+                        f"(the release document lists it)"
+                    )
+                actual = sha256_of(face)
+                if actual != listed.sha256:
+                    raise AssetsError(
+                        f"{family.zip}: extracted face {listed.file} hashes "
+                        f"{actual}, the release document pins {listed.sha256}"
+                    )
+                sizes[listed.file] = face.stat().st_size
+            extracted.mkdir(exist_ok=True)
+            marker.unlink(missing_ok=True)
+            for file in sizes:
+                (staged / file).replace(extracted / file)
+            with atomic_target(marker) as temp:
+                temp.write_text(json.dumps({
                     "tag": release.tag,
+                    "sha256": family.sha256,
                     "archive": archive.stat().st_size,
-                    "faces": {
-                        listed.file: (extracted / listed.file).stat().st_size
-                        for listed in family.files
-                    },
-                }
-            ),
-            encoding="utf-8",
-        )
+                    "faces": sizes,
+                }), encoding="utf-8")
         self._mark_family(family.family, DONE)
 
     def _family_complete(
@@ -829,7 +840,7 @@ class CatalogSync:
         — a stale marker can never canonize corrupt bytes into a
         complete family.
         """
-        claim = _marker_claim(marker, release.tag)
+        claim = _marker_claim(marker, release.tag, family.sha256)
         if claim is None:
             return False
         archive_size, face_sizes = claim

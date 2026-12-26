@@ -25,6 +25,8 @@ from pathlib import Path
 
 from fontTools import subset
 
+from fontalloy_core.atomic import atomic_target
+
 #: The directory under the catalog cache the subsets live in.
 PREVIEW_DIR = "previews"
 
@@ -65,12 +67,6 @@ def ensure_preview(
         return target, key
 
     cache_dir.mkdir(parents=True, exist_ok=True)
-    # Stray temp files from a killed run never count as artifacts.
-    for stray in cache_dir.glob(f"*{PART_SUFFIX}"):
-        try:
-            stray.unlink()
-        except OSError:
-            pass
 
     unicodes = sorted(
         {ord(character) for name in names for character in name if not character.isspace()}
@@ -83,9 +79,8 @@ def ensure_preview(
         subsetter.populate(unicodes=unicodes)
         subsetter.subset(font)
         font.flavor = None  # whatever the source was, the preview is a TTF
-        temp = cache_dir / f"preview-{key}.ttf{PART_SUFFIX}"
-        subset.save_font(font, str(temp), options)
-        temp.replace(target)
+        with atomic_target(target) as temp:
+            subset.save_font(font, str(temp), options)
     finally:
         font.close()
     return target, key
