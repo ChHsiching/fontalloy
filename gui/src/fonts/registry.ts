@@ -98,20 +98,19 @@ function bindPreview(
     return { family, dispose: () => document.fonts.delete(entry) };
   }
 
-  // Collect one synchronous render per page or scene. The browser
-  // requests only ranges it displays, even for very long pasted text.
+  // A page and the scene cards update independently. Cards using the
+  // same face share one worker request, capped at 2048 codepoints.
+  type Group = "grid" | "scenes";
   interface Part {
     entries: FontFace[];
     chars: Set<number>;
     latest?: Set<number>;
   }
-  const parts = new Map<PreviewSurface, Part>();
+  const parts = new Map<Group, Part>();
+  const cards = new Map<PreviewSurface, Set<number>>();
   const pending = new Map<PreviewSurface, Set<number>>();
-  const flush = async (surface: PreviewSurface) => {
-    const chars = pending.get(surface);
-    pending.delete(surface);
-    if (!chars) return;
-    const prior = parts.get(surface);
+  const flush = async (group: Group, chars: Set<number>) => {
+    const prior = parts.get(group);
     if (prior) {
       prior.latest = chars;
       if ([...chars].every(cp => prior.chars.has(cp))) return;
@@ -119,7 +118,7 @@ function bindPreview(
       const loading = prior.entries.filter(entry => entry.status === "loading");
       if (loading.length) {
         await Promise.allSettled(loading.map(entry => entry.loaded));
-        if (parts.get(surface) !== prior || prior.latest !== chars) return;
+        if (parts.get(group) !== prior || prior.latest !== chars) return;
       }
       for (const entry of prior.entries) document.fonts.delete(entry);
     }
@@ -134,21 +133,37 @@ function bindPreview(
       register(entry);
       entries.push(entry);
     }
-    parts.set(surface, { entries, chars });
+    parts.set(group, { entries, chars });
+  };
+  const collect = () => {
+    const grid = pending.get("grid");
+    if (grid) {
+      pending.delete("grid");
+      void flush("grid", grid);
+    }
+    if (!pending.size) return;
+    // Typing can repaint the document alone. Keep code and terminal
+    // characters available when replacing its previous subset.
+    for (const [kind, chars] of pending) cards.set(kind, chars);
+    pending.clear();
+    const union = new Set<number>();
+    for (const chars of cards.values()) for (const cp of chars) union.add(cp);
+    void flush("scenes", union);
   };
   return {
     family,
     include(cp, surface) {
+      if (!pending.size) queueMicrotask(collect);
       let batch = pending.get(surface);
       if (!batch) {
         batch = new Set();
         pending.set(surface, batch);
-        queueMicrotask(() => void flush(surface));
       }
       batch.add(cp);
     },
     dispose() {
       pending.clear();
+      cards.clear();
       for (const { entries } of parts.values()) {
         for (const entry of entries) document.fonts.delete(entry);
       }

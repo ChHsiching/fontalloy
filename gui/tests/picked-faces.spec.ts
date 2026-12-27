@@ -55,9 +55,12 @@ test.describe("preview and output use the same picked faces", () => {
     await waitForFontsReady(page);
   });
 
-  test.afterEach(async () => {
-    await service.dispose();
-    await rm(root, { recursive: true, force: true });
+  test.afterEach(async ({ page }) => {
+    // Retire the consumer first. A previous preview subset can still be
+    // in flight when the user has already switched to a different mode.
+    await page.close();
+    await service?.dispose();
+    if (root) await rm(root, { recursive: true, force: true });
     assertNoJsErrors(errors);
   });
 
@@ -350,6 +353,8 @@ test.describe("preview and output use the same picked faces", () => {
     await text.fill("A" + String.fromCodePoint(0x5302));
     await text.fill("A" + String.fromCodePoint(0x5303));
     await expect.poll(() => loadedFor("5303"), { timeout: 12_000 }).toBe(true);
+    // Updating the document must not evict 中 from the terminal card.
+    expect(await loadedFor("4E2D")).toBe(true);
     expect(requests.every(chars => chars.length <= 1024)).toBe(true);
     await pointerClick(page, page.locator(".kit-modebar button[data-value='charmap']"));
     await expect.poll(() => loadedFor("5900")).toBe(true);
@@ -553,10 +558,22 @@ test.describe("preview and output use the same picked faces", () => {
     const han = terminal.locator('span[data-cp="U+4E2D"][data-winner="donor-0"]').first();
     // Sample one render. Changing normalization can temporarily remove both
     // winners while the worker measures the newly selected grid.
-    const widths = () => terminal.evaluate((root) => {
+    const widths = () => terminal.evaluate(async (root) => {
+      await document.fonts.ready;
       const a = root.querySelector('span[data-cp="U+0052"][data-winner="base"]');
       const b = root.querySelector('span[data-cp="U+4E2D"][data-winner="donor-0"]');
-      return a && b ? b.getBoundingClientRect().width / a.getBoundingClientRect().width : NaN;
+      if (!a || !b) return NaN;
+      // A fallback can have the same advance as the fixture. Require the
+      // primary family of each visible run to have actually loaded.
+      for (const glyph of [a, b]) {
+        const { fontFamily, fontWeight, fontStyle, fontSize } = getComputedStyle(glyph);
+        const primary = `${fontStyle} ${fontWeight} ${fontSize} ${fontFamily.split(",")[0]}`;
+        const text = glyph.textContent!;
+        if (!document.fonts.check(primary, text)) return NaN;
+        const matched = await document.fonts.load(primary, text);
+        if (!matched.some(face => face.weight === fontWeight && face.style === fontStyle)) return NaN;
+      }
+      return b.getBoundingClientRect().width / a.getBoundingClientRect().width;
     });
     const choose = async (key: string, option: string) => {
       const row = page.locator(`.settings-rows [data-setting='${key}']`);
@@ -566,10 +583,22 @@ test.describe("preview and output use the same picked faces", () => {
     await expect(han).toBeVisible({ timeout: 12_000 });
     const widthNote = page.getByText("直接组合时保留原宽", { exact: true });
     await expect(widthNote).toBeVisible();
-    const original = await widths();
+    await expect.poll(widths, { timeout: 12_000 }).toBeCloseTo(1, 2);
+    const subsets: string[] = [];
+    page.on("request", request => {
+      const url = new URL(request.url());
+      if (url.pathname === "/local-fonts/face" && url.searchParams.has("chars")) {
+        subsets.push(url.searchParams.get("chars")!);
+      }
+    });
     await choose("baseline", "grid");
     await expect(widthNote).toBeHidden();
     await expect.poll(widths, { timeout: 12_000 }).toBeCloseTo(2, 2);
+    // The terminal, code and document cards share this donor and scale.
+    // They fit in one subset. A separate worker per card delays the last
+    // preview while the earlier requests run in the service queue.
+    expect(subsets).toHaveLength(1);
+    expect(subsets[0]!.split(".")).toContain("4E2D");
     await choose("cjkWidth", "1.5");
     await expect.poll(widths, { timeout: 12_000 }).toBeCloseTo(1.5, 2);
     await build(page, "ttf");
@@ -609,7 +638,8 @@ test.describe("preview and output use the same picked faces", () => {
     }
     await choose("baseline", "plain");
     await expect(widthNote).toBeVisible();
-    await expect.poll(widths, { timeout: 12_000 }).toBeCloseTo(original, 1);
+    await expect.poll(widths, { timeout: 12_000 }).toBeCloseTo(1, 2);
+    await expect(page.locator(".statsbar")).not.toContainText("可能与成品不同");
   });
 
   test("a donor-only weight triggers collection output in auto mode", async ({ page }) => {
