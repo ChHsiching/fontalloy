@@ -215,6 +215,29 @@ test.describe("character map", () => {
     );
   });
 
+  test("codepoint labels follow scrolling and changes made while a row is offscreen", async ({ page }) => {
+    const cells = page.locator(".charmap-grid .kit-cell");
+    const toggle = page.locator('[data-role="toggle-codepoints"]');
+    const first = cells.first();
+    const last = cells.last();
+    await expect(last).toHaveCSS("border-top-width", "0px");
+    const cp = (await last.getAttribute("data-cp"))!.slice(2);
+    await pointerClick(page, toggle);
+    await expect(first.locator(".cp")).toBeVisible();
+    await expect(last).toHaveClass(/hascp/);
+    // Changing coverage or toggling labels must not populate the entire page.
+    await expect(last.locator(".cp")).toHaveCount(0);
+    await last.scrollIntoViewIfNeeded();
+    await expect(last.locator(".cp")).toHaveText(cp);
+    await expect(last.locator(".cp")).toBeVisible();
+    await first.scrollIntoViewIfNeeded();
+    await expect(last).toHaveCSS("border-top-width", "0px");
+    await pointerClick(page, toggle);
+    await last.scrollIntoViewIfNeeded();
+    await expect(last.locator(".ch")).toBeVisible();
+    await expect(last.locator(".cp")).toHaveCount(0);
+  });
+
   test("invisible codepoints never render as blank cells", async ({ page }) => {
     // Round 5, owner item 1: the prototype's hand-curated blocks contain
     // no control/format/separator/unassigned codepoints — the browsable

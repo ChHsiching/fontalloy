@@ -111,6 +111,18 @@ export function gridCell(props: GridCellProps): HTMLElement {
 // switching between missing and covered or toggling codepoint mode.
 const labels = new WeakMap<HTMLElement, HTMLElement>();
 
+function ensureLabel(cell: HTMLElement): void {
+  if (cell.childElementCount > 1) return;
+  let label = labels.get(cell);
+  if (!label) {
+    label = document.createElement("span");
+    label.className = "cp";
+    label.textContent = (cell.dataset.cp ?? formatCodepoint(cell.dataset.ch!)).replace(/^U\+/, "");
+    labels.set(cell, label);
+  }
+  cell.appendChild(label);
+}
+
 /** Refresh a cell in place only while it represents the same codepoint. */
 function paintCell(
   cell: HTMLElement,
@@ -160,19 +172,10 @@ function paintCell(
     Object.assign(glyph.style, data.glyphStyle);
   }
 
-  // A missing glyph always carries its codepoint, even outside code mode.
-  const label = glyph.nextElementSibling;
-  if (!showCp) label?.remove();
-  if (showCp && !label) {
-    let cp = labels.get(cell);
-    if (!cp) {
-      cp = document.createElement("span");
-      cp.className = "cp";
-      cp.textContent = (data.cp ?? formatCodepoint(data.ch)).replace(/^U\+/, "");
-      labels.set(cell, cp);
-    }
-    cell.appendChild(cp);
-  }
+  // Update the codepoint and coverage on every cell. Defer attaching
+  // hundreds of missing-glyph labels until their rows can display them.
+  if (!showCp) glyph.nextElementSibling?.remove();
+  else if (!cell.parentElement?.classList.contains("deferred")) ensureLabel(cell);
 }
 
 export interface CharGridProps {
@@ -223,6 +226,9 @@ export function mountCharGrid(host: HTMLElement): CharGrid {
     (entries) => {
       for (const entry of entries) {
         entry.target.classList.toggle("deferred", !entry.isIntersecting);
+        if (entry.isIntersecting) {
+          for (const cell of entry.target.querySelectorAll<HTMLElement>(".hascp")) ensureLabel(cell);
+        }
       }
     },
     { root: wrap, rootMargin: "128px 0px" },
