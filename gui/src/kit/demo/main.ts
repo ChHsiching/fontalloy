@@ -259,7 +259,7 @@ function cjkName(): string {
 const langHost = section("文字范围");
 const hint = document.createElement("div");
 hint.className = "hint2";
-hint.textContent = "勾选的文字由中文字体提供，并入成品";
+hint.textContent = "默认保留英文字体已有的字形，中文补缺";
 langHost.appendChild(hint);
 
 const langChips = mountLangChips(langHost, {

@@ -6,8 +6,7 @@
  * rebuild only), so each UI region subscribes and patches itself.
  */
 
-import type { EditorRule } from "./precedence/model";
-import { newRule } from "./precedence/model";
+import { newPresetRule, type EditorRule } from "./precedence/model";
 import type { CpInterval, CpIntervals } from "./unicode/intervalMath";
 
 export type { CpInterval, CpIntervals };
@@ -412,20 +411,10 @@ const BOOT_PRESET = "zh_cn";
  * Seeded ONLY into the first-ever initial state: afterwards the rule is
  * ordinary user state — removing or editing it is a plain rule
  * mutation, and nothing ever re-seeds over the user's rules.
- */function bootRules(): EditorRule[] {
-  const preset = (
-    presetsData.presets as Array<{
-      name: string;
-      sub_blocks: Array<{ name: string }>;
-    }>
-  ).find((entry) => entry.name === BOOT_PRESET);
-  if (!preset) return [];
-  return [
-    newRule(
-      { kind: "preset", name: preset.name, blocks: preset.sub_blocks.map((b) => b.name) },
-      ["base", "donor-0"],
-    ),
-  ];
+ */
+function bootRules(): EditorRule[] {
+  const preset = presetsData.presets.find((entry) => entry.name === BOOT_PRESET);
+  return preset ? [newPresetRule(preset)] : [];
 }
 
 /** Generic store factory: the GUI workspace and the web recipe builder

@@ -21,11 +21,7 @@
  */
 
 import { store } from "../state";
-import {
-  newRule,
-  type EditorRule,
-} from "../precedence/model";
-import { pickRefs } from "../precedence/picks";
+import { newPresetRule, type EditorRule } from "../precedence/model";
 import { mutateRules } from "../history";
 import { undoAllButton } from "../kit/actionBar";
 import { mountLangChips, type LangChips } from "../kit/langChips";
@@ -93,14 +89,7 @@ function toggleLanguage(name: string): void {
   }
   const preset = PRESETS_BY_NAME.get(name);
   if (!preset) return;
-  const refs = pickRefs().refs;
-  mutateRules([
-    ...rules,
-    newRule(
-      { kind: "preset", name, blocks: preset.sub_blocks.map((b) => b.name) },
-      refs.length > 0 ? refs : ["base", "donor-0"],
-    ),
-  ]);
+  mutateRules([...rules, newPresetRule(preset)]);
 }
 
 /** The 文字范围 section: the four language chips, nothing else. */

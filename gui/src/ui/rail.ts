@@ -19,7 +19,7 @@ export function mountRail(root: HTMLElement): { en: FontPicker; cjk: FontPicker 
   const sections: Array<[string, string | null, HTMLElement]> = [
     ["英文字体", null, enSlot],
     ["中文字体", null, cjkSlot],
-    ["文字范围", "勾选的文字由中文字体提供，并入成品", presetSlot],
+    ["文字范围", "默认保留英文字体已有的字形，中文补缺", presetSlot],
     ["自定义规则", null, rulesSlot],
     ["合成设置", null, settingsSlot],
   ];

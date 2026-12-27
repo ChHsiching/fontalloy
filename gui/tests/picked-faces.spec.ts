@@ -88,6 +88,24 @@ test.describe("preview and output use the same picked faces", () => {
     }>;
   }
 
+  test("choosing a language before the English font keeps the same precedence", async ({ page }) => {
+    await upload(page, "cjk", service.donorFont);
+    await pointerClick(page, page.locator('[data-role="lang-chip"][data-preset="zh_tw"]'));
+    // Both picks cover U+4E00. A preset must not pin the only loaded face.
+    await upload(page, "en", service.donorFont);
+    await build(page, "ttf");
+    const { builds } = await (await page.request.get(service.url + "/builds")).json();
+    const report = await (await page.request.get(
+      service.url + "/builds/" + builds.at(-1).id + "/report",
+    )).json();
+    expect(report.rules).toContainEqual(expect.objectContaining({
+      target: "zh_tw", fonts: ["base", "donor-0"],
+    }));
+    expect(report.provenance).toContainEqual(expect.objectContaining({
+      codepoint: 0x4e00, winner: "base", in_output: true,
+    }));
+  });
+
   test("the live terminal agrees with the advances of the saved font", async ({ page }) => {
     test.setTimeout(90_000);
     await upload(page, "en", service.baseFont);

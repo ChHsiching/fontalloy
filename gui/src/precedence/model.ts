@@ -75,6 +75,15 @@ export function newRule(
   return { id: takeRuleId(), target, fonts: [...refs] };
 }
 
+/** A language selection declares coverage, independent of load order.
+ * Single-font previews filter unavailable refs when sending the request. */
+export function newPresetRule(preset: Preset): EditorRule {
+  return newRule(
+    { kind: "preset", name: preset.name, blocks: preset.sub_blocks.map((b) => b.name) },
+    ["base", "donor-0"],
+  );
+}
+
 /** The recipe-syntax target label (also the row's display form). */
 export function targetLabel(rule: EditorRule): string {
   const target = rule.target;

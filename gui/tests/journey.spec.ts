@@ -969,7 +969,7 @@ test.describe("user journey", () => {
         }
         await expect(
           page.locator(".workspace-rail .section-desc"),
-        ).toHaveText("勾选的文字由中文字体提供，并入成品");
+        ).toHaveText("默认保留英文字体已有的字形，中文补缺");
         // Empty pickers: the honest 尚未加载字体 header, no invented tags.
         await expect(
           page.locator("[data-role='picker-en'] .kit-hdc"),
