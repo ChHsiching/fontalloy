@@ -292,10 +292,19 @@ catalogTest("the real catalog lists real families with real meta", async ({ page
       (row) => row.startsWith("LXGW WenKai") && !row.startsWith("LXGW WenKai "),
     ),
   ).toHaveLength(1);
-  // The curated star seed rides the Maple row with its trait tag.
-  const maple = cjkPopup.locator(".kit-fp", { hasText: "29.2k" });
-  await expect(maple).toContainText("Maple Mono");
+  // The launch sweep replaces the curated seed whenever GitHub answers.
+  // Match the row by family and compare its count with the current source.
+  const maple = cjkPopup.locator(".kit-fp", { hasText: "Maple Mono" });
+  await expect(maple).toHaveCount(1);
   await expect(maple).toContainText("圆角等宽");
+  await expect(async () => {
+    const response = await page.request.get(serve.baseUrl + "/catalog/stars");
+    expect(response.ok()).toBe(true);
+    const { stars } = await response.json();
+    const count = stars.MapleMono ?? meta.families.MapleMono?.stars;
+    expect(count).toEqual(expect.any(Number));
+    expect(await maple.locator(".kit-gh").textContent()).toBe(`${(count / 1000).toFixed(1)}k`);
+  }).toPass({ timeout: 10_000 });
   await page.keyboard.press("Escape");
 
   assertNoJsErrors(errors);
