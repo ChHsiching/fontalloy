@@ -10,8 +10,9 @@
  * Pull-based like the memo layer it replaces: renderers call
  * `liveDocument()` on every render; a cheap synchronous key (the
  * picks' identity + the rules' wire form) gates the async work, so
- * paging the grid, switching categories, or moving the cursor never
- * touches the network. When the key changes, the request fires and
+ * paging the grid or moving the cursor never resolves ownership again.
+ * CFF and scaled previews can request a new page of visible outlines.
+ * When the key changes, the request fires and
  * the landed document bumps `precedenceStore` — subscribers re-render
  * with fresh runs.
  *
@@ -48,6 +49,8 @@ interface PrecedenceState {
    * (statsbar) and the catalog-state subscription below retries.
    */
   error: string | null;
+  /** A derived face failed to load. The source can still be previewed. */
+  previewFallback: boolean;
   /**
    * The deeper-layer document (rules minus codepoint rules). Null when
    * no codepoint rule exists (the effective document is the deeper
@@ -61,6 +64,7 @@ export const precedenceStore = createStore<PrecedenceState>({
   document: null,
   deeper: null,
   error: null,
+  previewFallback: false,
 });
 
 let bindings = new Map<PreviewFace, PreviewBinding>();
@@ -81,7 +85,18 @@ function apply(patch: Partial<PrecedenceState>): void {
         }
       }
     }
-    bindings = bindPreviewFaces(selections);
+    patch.previewFallback = false;
+    bindings = bindPreviewFaces(selections, (failed) => {
+      failed.dispose();
+      for (const [face, binding] of bindings) {
+        if (binding !== failed) continue;
+        bindings.delete(face);
+        faceStyles.delete(face);
+      }
+      // Restore the CSS scale for raw outlines and keep the warning
+      // visible until a fresh preview replaces this document.
+      apply({ previewFallback: true });
+    });
   }
   precedenceStore.set({
     ...patch,
@@ -147,9 +162,12 @@ export function glyphStyle(
   };
   if (binding) style.fontFamily = binding.family;
   if (run.advance_em !== undefined) {
+    // A normalized subset already carries the output contours. Keep
+    // the CSS scale only for sources that cannot serve a subset.
+    const scale = binding && face.target_em !== undefined ? 1 : face.scale;
     style.display = "inline-block";
-    style.width = `${run.advance_em / face.scale}em`;
-    style.fontSize = `${face.scale}em`;
+    style.width = `${run.advance_em / scale}em`;
+    style.fontSize = `${scale}em`;
     style.textAlign = "left";
   }
   styles.set(run.advance_em, style);

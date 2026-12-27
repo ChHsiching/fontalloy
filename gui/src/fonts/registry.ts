@@ -80,14 +80,21 @@ export interface PreviewBinding {
 // The picker and a font opened alone always use the original face. The
 // paired view can fall back to it while the derived URL is loading.
 function bindPreview(
-  owner: string, source: CatalogFaceUrl, subset: boolean,
+  owner: string, source: CatalogFaceUrl, subset: boolean, onFailure: () => void,
 ): PreviewBinding {
   const name = availableCssFamily(`${owner} Preview ${++previewId}`);
   const family = `${cssFamily(name)},${cssFamily(owner)}`;
-  if (!subset) {
-    const entry = urlFace(name, source);
+  const register = (entry: FontFace) => {
     entry.display = "swap";
     document.fonts.add(entry);
+    // A disposed face can reject after a new pick or page has landed.
+    void entry.loaded.catch(() => {
+      if (document.fonts.has(entry)) onFailure();
+    });
+  };
+  if (!subset) {
+    const entry = urlFace(name, source);
+    register(entry);
     return { family, dispose: () => document.fonts.delete(entry) };
   }
 
@@ -123,9 +130,8 @@ function bindPreview(
       const url = new URL(source.url);
       url.searchParams.set("chars", codes.join("."));
       const entry = urlFace(name, { ...source, url: url.href });
-      entry.display = "swap";
       entry.unicodeRange = codes.map(code => `U+${code}`).join(",");
-      document.fonts.add(entry);
+      register(entry);
       entries.push(entry);
     }
     parts.set(surface, { entries, chars });
@@ -155,6 +161,7 @@ let previewId = 0;
 
 export function bindPreviewFaces(
   selections: Array<{ family: string; face: PreviewFace }>,
+  onFailure: (binding: PreviewBinding) => void,
 ): Map<PreviewFace, PreviewBinding> {
   const bindings = new Map<PreviewFace, PreviewBinding>();
   const active = new Map<string, PreviewBinding>();
@@ -168,9 +175,16 @@ export function bindPreviewFaces(
     if (!source) continue;
     const url = new URL(source.url);
     url.searchParams.set("graft", face.graft);
+    if (face.target_em !== undefined) {
+      url.searchParams.set("em", String(face.target_em));
+      url.searchParams.set("scale", String(face.scale));
+    }
     let binding = active.get(url.href);
     if (!binding) {
-      binding = bindPreview(family, { ...source, url: url.href }, !!face.subset);
+      const created = bindPreview(
+        family, { ...source, url: url.href }, !!face.subset, () => onFailure(created),
+      );
+      binding = created;
       active.set(url.href, binding);
     }
     bindings.set(face, binding);

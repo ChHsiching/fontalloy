@@ -334,66 +334,105 @@ test.describe("preview and output use the same picked faces", () => {
     await expect.poll(() => loadedFor("5900")).toBe(true);
   });
 
-  test("the grid and popup keep the ink in place when the saved TTF opens alone", async ({ page }) => {
-    test.setTimeout(60_000);
+  for (const mode of ["grid", "auto"]) {
+    test(`${mode} keeps grid and popup ink in place when the saved TTF opens alone`, async ({ page }) => {
+      test.setTimeout(60_000);
+      const donor = await generateKaiDonor(root);
+      await upload(page, "en", service.baseFont);
+      await upload(page, "cjk", donor);
+      const row = page.locator(".settings-rows [data-setting='baseline']");
+      await pointerClick(page, row.locator(".kit-csel"));
+      await pointerClick(page, row.locator(`.kit-cso[data-value='${mode}']`));
+
+      // Read actual painted ink. Checking the size of the enclosing box
+      // misses a shifted baseline or an incorrect advance inside the box.
+      const capture = async () => {
+        const locate = page.locator(".kit-modebar [data-role='goto']");
+        await locate.fill("中");
+        await locate.press("Enter");
+        const cell = page.locator('.charmap-grid [data-cp="U+4E2D"][data-winner="donor-0"]');
+        await pointerClick(page, cell);
+        const popup = page.locator("[data-role='char-glyph']");
+        await expect(popup).toHaveText("中");
+        await page.mouse.move(0, 0);
+        await waitForFontsReady(page);
+        // The output scale must already be in the contours. Changing CSS
+        // font size rounds to a different ppem even at an identical advance.
+        for (const glyph of [cell.locator(".ch"), popup.locator(".ch")]) {
+          expect(await glyph.evaluate(el => getComputedStyle(el).fontSize ===
+            getComputedStyle(el.parentElement!).fontSize)).toBe(true);
+        }
+        const ink = async (target: typeof cell) => {
+          const png = await target.screenshot({ animations: "disabled" });
+          return page.evaluate(async (encoded) => {
+            const bytes = Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
+            const image = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
+            const { width: w, height: h } = image;
+            const ctx = new OffscreenCanvas(w, h).getContext("2d")!;
+            ctx.drawImage(image, 0, 0);
+            image.close();
+            const pixels = ctx.getImageData(0, 0, w, h).data;
+            let mass = 0, left = 0, top = 0;
+            // Ignore the selection border and the cell's rounded corners.
+            for (let y = 6; y < h - 6; y++) for (let x = 6; x < w - 6; x++) {
+              const darkness = 1 - pixels[4 * (y * w + x) + 1]! / 255;
+              if (darkness < 0.15) continue;
+              mass += darkness;
+              left += darkness * (x - w / 2);
+              top += darkness * (y - h / 2);
+            }
+            return { x: left / mass, y: top / mass, mass };
+          }, png.toString("base64"));
+        };
+        const samples = { cell: await ink(cell), popup: await ink(popup) };
+        await page.keyboard.press("Escape");
+        return samples;
+      };
+
+      const goto = page.locator(".kit-modebar [data-role='goto']");
+      await goto.fill("中");
+      await goto.press("Enter");
+      await expect.poll(() => page.evaluate(() =>
+        [...document.fonts].some(face => face.status === "loaded" &&
+          face.unicodeRange.split(/,\s*/).includes("U+4E2D")),
+      ), { timeout: 12_000 }).toBe(true);
+      const preview = await capture();
+      await build(page, "ttf");
+      await page.reload();
+      await upload(page, "cjk", saved[0]!);
+      const reopened = await capture();
+      for (const view of ["cell", "popup"] as const) {
+        const a = preview[view], b = reopened[view];
+        expect(a.mass, view).toBeGreaterThan(20);
+        expect(Math.abs(a.x - b.x), view + " horizontal shift").toBeLessThan(1);
+        expect(Math.abs(a.y - b.y), view + " vertical shift").toBeLessThan(1);
+        expect(Math.abs(a.mass / b.mass - 1), view + " ink area").toBeLessThan(0.05);
+      }
+    });
+  }
+
+  test("a failed paired preview warns until the output can be rendered again", async ({ page }) => {
     const donor = await generateKaiDonor(root);
     await upload(page, "en", service.baseFont);
     await upload(page, "cjk", donor);
     const row = page.locator(".settings-rows [data-setting='baseline']");
+    const goto = page.locator(".kit-modebar [data-role='goto']");
+    await goto.fill("中");
+    await goto.press("Enter");
+    const ink = page.locator('.kit-cell[data-cp="U+4E2D"] .ch');
+    await page.route(url => url.searchParams.has("scale"), route => route.abort("connectionrefused"));
     await pointerClick(page, row.locator(".kit-csel"));
     await pointerClick(page, row.locator(".kit-cso[data-value='grid']"));
-
-    // Read actual painted ink. Checking the size of the enclosing box
-    // misses a shifted baseline or an incorrect advance inside the box.
-    const capture = async () => {
-      const locate = page.locator(".kit-modebar [data-role='goto']");
-      await locate.fill("中");
-      await locate.press("Enter");
-      const cell = page.locator('.charmap-grid [data-cp="U+4E2D"][data-winner="donor-0"]');
-      await pointerClick(page, cell);
-      const popup = page.locator("[data-role='char-glyph']");
-      await expect(popup).toHaveText("中");
-      await page.mouse.move(0, 0);
-      await waitForFontsReady(page);
-      const ink = async (target: typeof cell) => {
-        const png = await target.screenshot({ animations: "disabled" });
-        return page.evaluate(async (encoded) => {
-          const bytes = Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
-          const image = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
-          const { width: w, height: h } = image;
-          const ctx = new OffscreenCanvas(w, h).getContext("2d")!;
-          ctx.drawImage(image, 0, 0);
-          image.close();
-          const pixels = ctx.getImageData(0, 0, w, h).data;
-          let mass = 0, left = 0, top = 0;
-          // Ignore the selection border and the cell's rounded corners.
-          for (let y = 6; y < h - 6; y++) for (let x = 6; x < w - 6; x++) {
-            const darkness = 1 - pixels[4 * (y * w + x) + 1]! / 255;
-            if (darkness < 0.15) continue;
-            mass += darkness;
-            left += darkness * (x - w / 2);
-            top += darkness * (y - h / 2);
-          }
-          return { x: left / mass, y: top / mass, mass };
-        }, png.toString("base64"));
-      };
-      const samples = { cell: await ink(cell), popup: await ink(popup) };
-      await page.keyboard.press("Escape");
-      return samples;
-    };
-
-    const preview = await capture();
-    await build(page, "ttf");
-    await page.reload();
-    await upload(page, "cjk", saved[0]!);
-    const reopened = await capture();
-    for (const view of ["cell", "popup"] as const) {
-      const a = preview[view], b = reopened[view];
-      expect(a.mass, view).toBeGreaterThan(20);
-      expect(Math.abs(a.x - b.x), view + " horizontal shift").toBeLessThan(1);
-      expect(Math.abs(a.y - b.y), view + " vertical shift").toBeLessThan(1);
-      expect(Math.abs(a.mass / b.mass - 1), view + " ink area").toBeLessThan(0.1);
-    }
+    const warning = page.locator(".statsbar").getByText(/预览.*可能与成品不同/);
+    await expect(warning).toBeVisible({ timeout: 12_000 });
+    await expect(ink).toHaveCSS("font-family", /AlloyKai/);
+    await expect(ink).not.toHaveCSS("font-family", /Preview/);
+    expect(await ink.evaluate(el => getComputedStyle(el).fontSize !==
+      getComputedStyle(el.parentElement!).fontSize)).toBe(true);
+    await pointerClick(page, row.locator(".kit-csel"));
+    await pointerClick(page, row.locator(".kit-cso[data-value='plain']"));
+    await expect(warning).toBeHidden();
+    await expect(ink).toHaveCSS("font-family", /Preview/);
   });
 
   test("the live terminal agrees with the advances of the saved font", async ({ page }) => {

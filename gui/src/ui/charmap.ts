@@ -1004,7 +1004,7 @@ export function mountCharmap(root: HTMLElement): void {
     // Catalog progress and output edits must not repaint a thousand cells.
     const inputs = [
       categoryId, safePage, livePageSize, showCodepoints, selection, selectedCodepoint,
-      base, donor, missing, liveDocument(),
+      base, donor, missing, liveDocument(), precedenceVersion(),
     ];
     if (inputs.some((input, i) => input !== lastGridInputs[i])) {
       lastGridInputs = inputs;

@@ -131,6 +131,7 @@ export function mountStatsbar(root: HTMLElement): StatusBar {
   // the bar's own counters and the 覆盖 label never get crushed or
   // reflowed by it.
   const errEl = document.createElement("span");
+  errEl.setAttribute("role", "alert");
   errEl.className = "kit-c";
   errEl.style.color = "var(--dgr)";
   errEl.style.display = "none";
@@ -147,8 +148,9 @@ export function mountStatsbar(root: HTMLElement): StatusBar {
     bar.render(computeStats(store.get(), picks));
     const error =
       picks.base !== null ? precedenceError() : null;
-    if (error !== null) {
-      const full = `优先级解析失败：${error}`;
+    if (error !== null || precedenceStore.get().previewFallback) {
+      const full = error !== null ? `优先级解析失败：${error}`
+        : "预览加载失败，部分字形可能与成品不同。请重新选择字体。";
       errEl.textContent = full;
       errEl.title = full;
       // inline-block, not bare inline: maxWidth + text-overflow only

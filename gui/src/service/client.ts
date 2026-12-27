@@ -154,9 +154,10 @@ export interface PreviewFace {
   weight: number;
   italic: boolean;
   scale: number;
-  /** Raster settings for the paired preview. CFF uses page subsets. */
+  /** CFF and normalized previews request only the visible characters. */
   graft?: string;
   subset?: boolean;
+  target_em?: number;
   intervals: Array<[number, number]>;
   placeholder_intervals: Array<[number, number]>;
 }
