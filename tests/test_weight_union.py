@@ -116,6 +116,22 @@ def _faces_by_slot(path: Path) -> dict[tuple[int, bool], TTFont]:
     }
 
 
+def test_progress_tracks_each_slot_before_finishing_the_collection(
+    tmp_path, union_base, extending_donor
+):
+    recipe = _recipe(
+        tmp_path,
+        f"base: {union_base.name}\ndonors: [{extending_donor.name}]\noutput: {{format: ttc}}\n",
+    )
+    events = []
+    build(recipe, tmp_path / "out.ttc", progress=lambda stage, facts: events.append((stage, facts)))
+    stages = [stage for stage, facts in events if stage in ("grafting", "rewriting")]
+    assert stages == ["grafting"] * 4 + ["rewriting"]
+    slots = [facts for stage, facts in events if stage == "grafting"]
+    assert [facts["slot"] for facts in slots] == [1, 2, 3, 4]
+    assert all(facts["slots"] == 4 and facts["codepoints"] > 0 for facts in slots)
+
+
 @pytest.mark.parametrize("mode,expected", [("base", {400, 700}), ("donor", {300, 400, 600})])
 def test_weight_mode_selects_one_side(
     tmp_path, union_base, extending_donor, mode, expected

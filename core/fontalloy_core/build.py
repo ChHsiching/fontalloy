@@ -504,10 +504,9 @@ def _build_staged(
         # Stage: graft the donor glyphs into each slot's base container
         # and rebuild the cmap (ADR-0001), each glyph normalized onto
         # that slot's base face metrics (ADR-0003, issue #8: upem
-        # unified by s0 = U/u, the auto school's scale k by default —
-        # the grid term capped by the optical ratio — with the bare
-        # schools as the recipe's knobs, UAX #11 advances, usWin grown
-        # only to prevent clipping). A donor face may serve several
+        # unified by s0 = U/u, original advances by default, optional
+        # harmonization and UAX #11 advances, usWin grown only to
+        # prevent clipping). A donor face may serve several
         # slots; grafting takes private glyph copies, so each slot's
         # graft and normalization plan are independent.
         #
@@ -516,20 +515,19 @@ def _build_staged(
         # started from (a variable base's instance, not the file's
         # default) — and the plans' k/s0 per donor are kept for the
         # report's normalization records.
-        _stage(
-            "grafting",
-            {
-                "slots": len(slots),
-                "codepoints": sum(
-                    len(resolution.effective_table) for resolution in resolutions
-                ),
-            },
-        )
+        graft_facts = {
+            "slots": len(slots),
+            "codepoints": sum(len(r.effective_table) for r in resolutions),
+        }
+        _stage("grafting", {**graft_facts, "slot": 1} if len(slots) > 1 else graft_facts)
         base_snapshots = [_face_snapshot(slot.base.font) for slot in slots]
         completed: list[TTFont] = []
         slot_normalization: list[tuple[DonorNormalizationRecord, ...]] = []
         measured_donors: dict[TTFont, DonorMetrics] = {}
-        for slot, resolution in zip(slots, resolutions):
+        for index, (slot, resolution) in enumerate(zip(slots, resolutions), start=1):
+            if index > 1:
+                _check_cancelled()
+                _facts({**graft_facts, "slot": index})
             donor_fonts = {
                 match.donor_id: match.face.font for match in slot.donors
             }
@@ -551,7 +549,11 @@ def _build_staged(
             # rewritten font. Each slot's container carries its own
             # subfamily, so the slots become the output family's
             # weight/style variants.
-            _stage("rewriting", {"faces": len(slots)})
+            # Compact completed faces as we go. The collection is still
+            # grafting until the final slot reaches its identity rewrite.
+            _check_cancelled()
+            if index == len(slots):
+                _stage("rewriting", {"faces": len(slots)})
             apply_output_identity(
                 slot.base.font, OutputNaming(recipe.output.family)
             )

@@ -183,7 +183,7 @@ const STAGES: ReadonlyArray<readonly [string, string, string]> = [
   ["loading", "读取字体", "打开英文与中文字体，读取字重、样式和字符范围。"],
   ["planning", "规划字重", "确定成品要生成哪些字重与样式，每个档位用哪款字体出字。"],
   ["resolving", "解析规则", "把规则展开成一张对照表：每个码位最终由哪款字体提供。"],
-  ["grafting", "移植字形", "中文字形缩放到英文字体尺寸后并入成品，重建码位对照表。"],
+  ["grafting", "移植字形", "按所选规则和尺寸合入字形，重建码位对照表。"],
   ["rewriting", "改写名称表", "给成品写入自己的字体名和样式名，并校正字体的尺寸标记。"],
   ["saving", "保存输出", "按选定格式 ttf、ttc 或 woff2 把成品字体写入磁盘。"],
   ["reporting", "生成报告", "重新打开写好的文件核对一遍，生成这份验证报告。"],
@@ -348,7 +348,10 @@ function stageFactLines(
     const value = facts[key];
     if (value === undefined) continue;
     const render = renders[key]!;
-    lines.push(`${render.label} ${render.format(value)}`);
+    const progress = stage === "grafting" && key === "slots" && facts.slot != null
+      ? `${facts.slot} / ${value}`
+      : render.format(value);
+    lines.push(`${render.label} ${progress}`);
     if (lines.length === 2) break;
   }
   return lines;
