@@ -2099,6 +2099,9 @@
 .kit-code [data-cp],
 .kit-doc [data-cp] {
   line-height: 1;
+  /* Match fractional grid advances. Hinting can otherwise round a 7.8px
+     Latin cell to 8px while its double-width neighbor stays at 15.6px. */
+  text-rendering: geometricPrecision;
 }
 
 .kit-sc [data-fallback],

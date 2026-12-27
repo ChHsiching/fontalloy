@@ -132,12 +132,13 @@ test.describe("preview and output use the same picked faces", () => {
     await pointerClick(page, page.locator(".kit-modebar .kit-mseg button[data-value='scene']"));
     const terminal = page.locator(".kit-sc[data-scene='terminal']");
     const han = terminal.locator('span[data-cp="U+4E2D"][data-winner="donor-0"]').first();
-    const latin = terminal.locator('span[data-cp="U+0052"][data-winner="base"]').first();
-    const widths = async () => {
-      const a = await latin.boundingBox({ timeout: 4_000 });
-      const b = await han.boundingBox({ timeout: 4_000 });
-      return b!.width / a!.width;
-    };
+    // Sample one render. Changing normalization can temporarily remove both
+    // winners while the worker measures the newly selected grid.
+    const widths = () => terminal.evaluate((root) => {
+      const a = root.querySelector('span[data-cp="U+0052"][data-winner="base"]');
+      const b = root.querySelector('span[data-cp="U+4E2D"][data-winner="donor-0"]');
+      return a && b ? b.getBoundingClientRect().width / a.getBoundingClientRect().width : NaN;
+    });
     const choose = async (key: string, option: string) => {
       const row = page.locator(`.settings-rows [data-setting='${key}']`);
       await pointerClick(page, row.locator(".kit-csel"));
@@ -149,19 +150,44 @@ test.describe("preview and output use the same picked faces", () => {
     const original = await widths();
     await choose("baseline", "grid");
     await expect(widthNote).toBeHidden();
-    await expect.poll(widths, { timeout: 12_000 }).toBeCloseTo(2, 1);
+    await expect.poll(widths, { timeout: 12_000 }).toBeCloseTo(2, 2);
     await choose("cjkWidth", "1.5");
-    await expect.poll(widths, { timeout: 12_000 }).toBeCloseTo(1.5, 1);
+    await expect.poll(widths, { timeout: 12_000 }).toBeCloseTo(1.5, 2);
     await build(page, "ttf");
-    const actual = await page.evaluate(async (encoded) => {
+    const comparisons = await terminal.evaluate(async (root, encoded) => {
       const bytes = Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0));
       const face = await new FontFace("SavedGrid", bytes).load();
       document.fonts.add(face);
-      const ctx = document.createElement("canvas").getContext("2d")!;
-      ctx.font = '100px "SavedGrid"';
-      return ctx.measureText("中").width / ctx.measureText("R").width;
+      // Compare real layout at body sizes. A 100px canvas hides the integer
+      // advance rounding that matters at 13px on Linux.
+      const probe = document.createElement("div");
+      probe.style.cssText = "position:fixed;top:0;left:0;visibility:hidden";
+      root.querySelector(".kit-term")!.append(probe);
+      try {
+        return [13, 13.5, 16, 23, 48].flatMap((size) =>
+          ["U+0052", "U+4E2D"].map((cp) => {
+            const sample = root.querySelector(`span[data-cp="${cp}"][data-winner]`)!;
+            const preview = sample.cloneNode(true) as HTMLElement;
+            const output = document.createElement("span");
+            output.dataset.cp = cp;
+            output.textContent = sample.textContent;
+            output.style.fontFamily = "SavedGrid";
+            probe.style.fontSize = `${size}px`;
+            probe.replaceChildren(preview, output);
+            return {
+              cp, size, preview: preview.getBoundingClientRect().width,
+              output: output.getBoundingClientRect().width,
+            };
+          }),
+        );
+      } finally {
+        probe.remove();
+      }
     }, (await readFile(saved[0]!)).toString("base64"));
-    expect(actual).toBeCloseTo(await widths(), 1);
+    for (const { cp, size, preview, output } of comparisons) {
+      expect(output, `${cp} at ${size}px`).toBeCloseTo(size * (cp === "U+0052" ? 0.6 : 0.9), 1);
+      expect(preview, `${cp} at ${size}px`).toBeCloseTo(output, 1);
+    }
     await choose("baseline", "plain");
     await expect(widthNote).toBeVisible();
     await expect.poll(widths, { timeout: 12_000 }).toBeCloseTo(original, 1);
