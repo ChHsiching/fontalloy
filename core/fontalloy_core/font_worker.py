@@ -2,9 +2,9 @@
 scans run (spec #25 aftermath, the 8 GB incident).
 
 Invoked as ``python -m fontalloy_core.font_worker <job.json>`` by
-:func:`fontalloy_core.quota.run_worker`; the parent applies the hard
-memory quota (a Windows Job Object's commit limit, or RLIMIT_AS on
-POSIX) around this process. The job travels as a JSON file — paths
+:func:`fontalloy_core.quota.run_worker`. A Windows Job Object or the
+POSIX address-space limit applies before the worker reads the job.
+The job travels as a JSON file — paths
 and family names carry spaces and non-ASCII — and results flow back
 the same way, through the result files the job names, so nothing
 large ever crosses a pipe.
@@ -44,16 +44,18 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from fontalloy_core.quota import EXIT_QUOTA
+from fontalloy_core.quota import EXIT_QUOTA, limit_darwin_worker, quota_mb
 
 
 def main(argv: list[str]) -> int:
     if len(argv) != 1:
         print("usage: python -m fontalloy_core.font_worker <job.json>", file=sys.stderr)
         return 2
-    job = json.loads(Path(argv[0]).read_text(encoding="utf-8"))
-    command = job.get("command")
     try:
+        if sys.platform == "darwin":
+            limit_darwin_worker(quota_mb())
+        job = json.loads(Path(argv[0]).read_text(encoding="utf-8"))
+        command = job.get("command")
         if command == "family-documents":
             _family_documents(job)
         elif command == "scan-font-dirs":

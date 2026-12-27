@@ -15,6 +15,9 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from fontalloy_core import quota
 
@@ -22,6 +25,38 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 ENTRY = REPO_ROOT / "gui" / "scripts" / "sidecar_entry.py"
 
 FAKE_EXECUTABLE = "/fake/fontalloy-or-python"
+
+
+def test_worker_setup_failure_becomes_a_verdict(monkeypatch):
+    def fail(*args):
+        raise subprocess.SubprocessError("Exception occurred in preexec_fn.")
+
+    monkeypatch.setattr(quota, "_spawn_and_wait", fail)
+    with pytest.raises(quota.WorkerError, match="preexec_fn"):
+        quota.run_worker({"command": "scan-local-files", "paths": []})
+
+
+def test_macos_budget_counts_resident_bytes_and_keeps_a_tighter_limit(monkeypatch):
+    mib = 1024**2
+    mapped = 400 * 1024 * mib
+    calls = []
+    api = SimpleNamespace(
+        RLIMIT_AS=5,
+        RLIM_INFINITY=-1,
+        getrlimit=lambda key: (-1, -1),
+        setrlimit=lambda key, limits: calls.append((key, limits)),
+    )
+    monkeypatch.setitem(sys.modules, "resource", api)
+    monkeypatch.setattr(quota, "_darwin_memory_use", lambda: (mapped, 64 * mib))
+    quota.limit_darwin_worker(256)
+    assert calls == [(5, (mapped + 192 * mib,) * 2)]
+    tighter = mapped + 90 * mib
+    api.getrlimit = lambda key: (tighter, tighter)
+    quota.limit_darwin_worker(256)
+    assert calls[-1] == (5, (tighter, tighter))
+    with pytest.raises(MemoryError):
+        quota.limit_darwin_worker(32)
+    assert len(calls) == 2
 
 
 def _capture_spawn(monkeypatch, *, frozen: bool) -> list[list[str]]:

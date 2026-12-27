@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -191,9 +192,27 @@ with tempfile.TemporaryDirectory(prefix="sidecar-smoke-") as tmp:
     )
     assert proc.returncode == 0, (proc.returncode, proc.stderr[-2000:])
     verdict = json.loads(out.read_text(encoding="utf-8"))
-    assert verdict["files"][str(fonts / "base.ttf")], verdict
+    scanned = verdict["files"][str(fonts / "base.ttf")]
+    assert not scanned["error"] and scanned["scans"], verdict
     print(f"SMOKE 2 OK: sentinel worker scanned {(fonts / 'base.ttf').name} "
-          f"({len(verdict['files'][str(fonts / 'base.ttf')])} faces)")
+          f"({len(scanned['scans'])} faces)")
+
+    if sys.platform == "darwin":
+        # The macOS worker installs its own hard cap after exec. A successful
+        # scan above alone cannot distinguish that from an unbounded worker.
+        blocked = subprocess.run(
+            [str(BINARY), "--fontalloy-worker", str(job)],
+            env={
+                **os.environ,
+                "FONTALLOY_WORKER_MAX_RSS_MB": "256",
+                "FONTALLOY_TEST_SCAN_ALLOCATE_MB": "512",
+            },
+            capture_output=True,
+            timeout=60,
+        )
+        assert blocked.returncode == 42, (blocked.returncode, blocked.stderr[-2000:])
+        assert b"memory quota exceeded" in blocked.stderr, blocked.stderr[-2000:]
+        print("SMOKE QUOTA OK: macOS rejected a 512 MiB scan under a 256 MiB cap")
 
     # -- 3. the catalog document through the frozen worker ----------------
     origin_dir = root / "origin"

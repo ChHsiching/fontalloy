@@ -26,8 +26,8 @@ dependencies — stdlib only, nothing new to install):
   outlive the parent that owns the job handle. This is the same
   containment mechanism the Windows shell uses for UWP apps — the OS
   refuses the mapping, whatever the child's code does.
-- **POSIX**: ``resource.setrlimit(RLIMIT_AS)`` in the child through
-  ``preexec_fn`` — the classic address-space cap; allocations past it
+- **POSIX**: ``resource.setrlimit(RLIMIT_AS)`` in the child, before
+  exec on Linux and at worker entry on macOS. Allocations past it
   fail (``MemoryError`` from CPython, ``ENOMEM`` from the allocator)
   with the same worker-side conversion.
 
@@ -157,13 +157,65 @@ def run_worker(
             argv = [sys.executable, WORKER_SENTINEL, handle.name]
         else:
             argv = [sys.executable, "-m", WORKER_MODULE, handle.name]
-        outcome = _spawn_and_wait(argv, limit_mb, timeout)
+        try:
+            outcome = _spawn_and_wait(argv, limit_mb, timeout)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise WorkerError(f"could not run the font worker: {exc}") from exc
     finally:
         try:
             os.unlink(handle.name)
         except OSError:
             pass
     return outcome
+
+
+def _darwin_memory_use() -> tuple[int, int]:
+    """Return this worker's mapped and resident bytes from Darwin's libproc."""
+    import ctypes
+
+    # sys/proc_info.h: PROC_PIDTASKINFO and struct proc_taskinfo.
+    class TaskInfo(ctypes.Structure):
+        _fields_ = [
+            ("virtual_size", ctypes.c_uint64),
+            ("resident_size", ctypes.c_uint64),
+            ("times", ctypes.c_uint64 * 4),
+            ("counters", ctypes.c_int32 * 12),
+        ]
+
+    info = TaskInfo()
+    pidinfo = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True).proc_pidinfo
+    pidinfo.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int,
+    ]
+    pidinfo.restype = ctypes.c_int
+    size = ctypes.sizeof(info)
+    if pidinfo(os.getpid(), 4, 0, ctypes.byref(info), size) != size:
+        raise OSError(ctypes.get_errno(), "cannot determine the macOS worker address space")
+    if not 0 < info.resident_size <= info.virtual_size:
+        raise WorkerError("invalid macOS worker memory counters")
+    return info.virtual_size, info.resident_size
+
+
+def limit_darwin_worker(limit_mb: int) -> None:
+    """Cap new mappings before the worker opens any job or font.
+
+    XNU rejects limits below the current VM map. On Apple Silicon even
+    an idle interpreter maps hundreds of GiB. Account for the existing
+    mappings after exec, charge resident bytes against the budget, and
+    never relax an inherited cap. Failure must abort the worker.
+    """
+    import resource
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+    mapped, resident = _darwin_memory_use()
+    remaining = limit_mb * 1024 * 1024 - resident
+    if remaining <= 0:
+        raise MemoryError
+    limit = mapped + remaining
+    for inherited in (soft, hard):
+        if inherited != resource.RLIM_INFINITY:
+            limit = min(limit, inherited)
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
 
 
 def _spawn_and_wait(
@@ -174,13 +226,14 @@ def _spawn_and_wait(
     if os.name == "nt":
         return _spawn_and_wait_windows(argv, limit_mb, deadline_timeout)
     popen_kwargs: dict[str, Any] = {}
-    import resource
+    if sys.platform != "darwin":
+        import resource
 
-    def _limit() -> None:  # runs in the child, before exec
-        byte_limit = limit_mb * 1024 * 1024
-        resource.setrlimit(resource.RLIMIT_AS, (byte_limit, byte_limit))
+        def _limit() -> None:  # runs in the child, before exec
+            byte_limit = limit_mb * 1024 * 1024
+            resource.setrlimit(resource.RLIMIT_AS, (byte_limit, byte_limit))
 
-    popen_kwargs["preexec_fn"] = _limit  # noqa: PLW1509
+        popen_kwargs["preexec_fn"] = _limit  # noqa: PLW1509
     process = subprocess.Popen(
         argv,
         stdout=subprocess.PIPE,
