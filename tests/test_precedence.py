@@ -15,6 +15,34 @@ from pathlib import Path
 import pytest
 
 from fontalloy_core import RecipeError, build
+from fontalloy_core.precedence import BUILTIN_NAMED_SETS, SET, PrecedenceRule
+
+
+def test_named_sets_keep_inclusive_boundaries_without_a_linear_scan():
+    class CountedIntervals:
+        reads = 0
+
+        def __init__(self, intervals):
+            self.intervals = intervals
+
+        def __len__(self):
+            return len(self.intervals)
+
+        def __getitem__(self, index):
+            self.reads += 1
+            return self.intervals[index]
+
+    for intervals in BUILTIN_NAMED_SETS.values():
+        assert all(a[1] < b[0] for a, b in zip(intervals, intervals[1:]))
+    intervals = BUILTIN_NAMED_SETS["zh_cn"]
+    indexed = CountedIntervals(intervals)
+    rule = PrecedenceRule(SET, set_name="zh_cn")
+    expected = {cp for start, end in intervals for cp in range(start, end + 1)}
+    for start, end in intervals:
+        for cp in (start - 1, start, end, end + 1):
+            indexed.reads = 0
+            assert rule.covers(cp, {"zh_cn": indexed}) == (cp in expected)
+            assert indexed.reads <= len(intervals).bit_length() + 1
 
 
 def _recipe(tmp_path: Path, text: str) -> Path:
