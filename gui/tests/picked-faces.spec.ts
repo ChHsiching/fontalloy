@@ -411,6 +411,55 @@ test.describe("preview and output use the same picked faces", () => {
     });
   }
 
+  test("a visible build panel leaves character details readable and clickable", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    // Both inputs must cover the clicked glyph so the other side is actionable.
+    const other = await mkdtemp(resolve(root, "second-"));
+    const a = await generateFonts(root, { donorGlyphs: 480, donorName: "First Han" });
+    const b = await generateFonts(other, { donorGlyphs: 480, donorName: "Second Han" });
+    await upload(page, "en", a.donor);
+    await upload(page, "cjk", b.donor);
+    await pointerClick(page, page.locator(".kit-cat-g[data-group='cjk']"));
+    await pointerClick(page, page.locator(".kit-cat-s[data-block='cjk-unified']"));
+    await build(page, "ttf");
+    const panel = page.locator(".build-panel");
+    await expect(panel).toBeVisible();
+    // The default placement below this cell would cover the task panel.
+    // Pick by geometry so a different number of columns also exercises it.
+    const cells = page.locator('.charmap-grid [data-winner="base"]');
+    for (const expanded of [false, true]) {
+      if (expanded) {
+        await pointerClick(page, panel.locator(".report-details > summary"));
+        await expect(panel).toHaveClass(/is-report-open/);
+      }
+      const cp = await cells.evaluateAll((els, expanded) => {
+        const task = document.querySelector(".build-panel")!.getBoundingClientRect();
+        return els.find(el => {
+          const r = el.getBoundingClientRect();
+          if (!el.contains(document.elementFromPoint(r.x + 15, r.y + 15))) return false;
+          return expanded
+            ? r.right < task.left && r.right > task.left - 100 && r.top > task.top + 40
+            : r.left > task.left && r.bottom < task.top && r.bottom > task.top - 130
+              && r.bottom < innerHeight - 255;
+        })?.getAttribute("data-cp");
+      }, expanded);
+      expect(cp).toBeTruthy();
+      const cell = page.locator(`.charmap-grid [data-cp="${cp}"]`);
+      await pointerClick(page, cell);
+      const popup = page.locator("[data-char-popup]");
+      await expect(popup.locator('[data-role="char-code"]')).toHaveText(cp!);
+      await expect.poll(() => popup.evaluate(el => {
+        const box = el.getBoundingClientRect();
+        const task = document.querySelector(".build-panel")!.getBoundingClientRect();
+        return box.bottom <= task.top || box.right <= task.left;
+      })).toBe(true);
+      await pointerClick(page, popup.locator('[data-role="char-donor"]'));
+      await expect(popup).toBeHidden();
+      await expect(cell).toHaveAttribute("data-winner", "donor-0");
+      await expect(panel).toBeVisible();
+    }
+  });
+
   test("a failed paired preview warns until the output can be rendered again", async ({ page }) => {
     const donor = await generateKaiDonor(root);
     await upload(page, "en", service.baseFont);

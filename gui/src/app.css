@@ -833,11 +833,10 @@ body > .kit-msgs {
   );
 }
 
-/* The panel's ?-popovers (mounted on <body> by the kit) stack ABOVE
-   their own panel — the popups would otherwise paint under the panel's
-   z-index 880. Stays below the app notices (900) and the first-run
-   catalog screen (950). */
-.build-help-pop {
+/* The task panel can grow after a popover opens. Keep body-mounted
+   details usable even when space is tight, below the app notices (900)
+   and the first-run catalog screen (950). */
+body > .kit-pop {
   z-index: 890;
 }
 

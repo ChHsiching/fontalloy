@@ -31,7 +31,7 @@
  * - **One ? per section heading.** The ? anchors sit optically centered
  *   with their heading (flex + align-items: center — the inline
  *   baseline rides high); their popovers stack ABOVE the panel
- *   (`.build-help-pop`, z-index 890 vs the panel's 880) so the panel
+ *   (`body > .kit-pop`, z-index 890 vs the panel's 880) so the panel
  *   can never cover its own help.
  * - **No raw JSON.** The report renders as the human glossary only,
  *   collapsed behind a 查看报告 disclosure so a completed row stays
@@ -577,9 +577,7 @@ const SECTION_HELP: Record<string, SectionHelp> = {
 /**
  * The section heading's ?-anchor: title `X 是什么`, body the note plus
  * the compact sub-item tables (and the notation legend first, where the
- * section carries one). The popup carries `.build-help-pop` so it
- * stacks ABOVE this panel (the popups live on <body>, where the
- * panel's own z-index 880 would otherwise cover them).
+ * section carries one).
  */
 function helpAnchor(
   label: string,
@@ -602,7 +600,6 @@ function helpAnchor(
       return wrap;
     },
   });
-  help.popup.classList.add("build-help-pop");
   helpAnchors.push(help);
   return help.anchor;
 }
@@ -1371,6 +1368,7 @@ const reportAnchors = new WeakMap<HTMLElement, HelpPopover[]>();
 export function mountBuildPanel(): void {
   const panel = document.createElement("section");
   panel.className = "build-panel";
+  panel.dataset.kitDock = "";
   panel.dataset.testid = "build-panel";
   panel.setAttribute("aria-label", "合成任务");
   panel.hidden = true;

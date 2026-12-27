@@ -79,6 +79,7 @@ export function mountCliPanel(): void {
   if (panel !== null) return;
   const root = document.createElement("section");
   root.className = "cli-panel";
+  root.dataset.kitDock = "";
   root.dataset.testid = "cli-panel";
   root.setAttribute("aria-label", "离线合成 CLI 方案");
   root.hidden = true;
