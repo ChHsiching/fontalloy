@@ -270,6 +270,41 @@ test.describe("action bar rule wiring", () => {
     });
   }
 
+  test("the CJK page number stays readable and editable down to the desktop minimum", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await openWithFonts(page, makeLocalFixtures());
+    await pointerClick(page, page.locator(".kit-cat-g[data-group='cjk']"));
+    await pointerClick(page, page.locator(".kit-cat-s[data-block='cjk-unified']").first());
+    const row = page.locator(".kit-toolrow");
+    const label = row.locator("[data-pager-label]");
+    const editor = row.locator("[data-pager-input]");
+    const range = row.locator("[data-role='range-specify']");
+    for (const [width, height, target] of [
+      [1280, 800, 12],
+      [960, 600, 10],
+      [1200, 800, 15],
+      [1440, 900, 11],
+    ]) {
+      await page.setViewportSize({ width, height });
+      await expect(label).toBeVisible();
+      await expect.poll(
+        () => label.evaluate((el) => el.scrollWidth - el.clientWidth),
+        { message: `Page label clipped at ${width}px`, timeout: 2000 },
+      ).toBeLessThanOrEqual(1);
+      await pointerClick(page, label);
+      await expect(editor).toBeFocused();
+      await expect(range).toBeInViewport({ ratio: 1 });
+      expect(await row.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+      await editor.fill(String(target));
+      await editor.press("Enter");
+      await expect(label).toHaveText(new RegExp(`^第 ${target}/\\d+ 页$`));
+      expect(await label.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+      await expect(range).toBeInViewport({ ratio: 1 });
+    }
+  });
+
   test("the group segment assigns every block of the group in one undo step", async ({
     page,
   }) => {

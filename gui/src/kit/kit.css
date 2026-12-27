@@ -1708,49 +1708,31 @@
 
 /* ============ action bar (toolrow) ============ */
 
-/*
- * One-row discipline: real block labels (CJK 统一表意文字, CJK 兼容表意
- * 文字) run far wider than the prototype's short draft labels, and the
- * prototype's flex-wrap:wrap then orphans 按编码指定 onto a second row at
- * 1440px. The row never wraps; the fixed clusters are pinned (their text
- * must not re-wrap internally), and the pressure is absorbed by the
- * compressible ones — the pager cluster and the 永 locate box shrink
- * (min-width floors + ellipsis on the page label) exactly like the
- * prototype's single-row chrome at its own widths.
- */
-.kit-toolrow {
+/* Keep paging and editing together. At narrow widths this entire group
+ * moves below the source controls so the page number stays clickable. */
+.kit-toolrow,
+.kit-grid-tools {
   display: flex;
   gap: 6px;
   align-items: center;
+  white-space: nowrap;
+}
+
+.kit-toolrow {
   padding: 6px 14px;
   border-bottom: 1px solid var(--ln);
   flex: none;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
+}
+
+.kit-grid-tools {
+  flex: 1 0 auto;
 }
 
 .kit-toolrow .kit-grow {
   flex: 1;
 }
 
-/* Fixed clusters: labels, segments, buttons, dividers, legend. */
-.kit-toolrow > .kit-lab,
-.kit-toolrow > .kit-mseg,
-.kit-toolrow > .kit-btn,
-.kit-toolrow > .kit-div,
-.kit-toolrow > .kit-legend,
-.kit-toolrow > .kit-cnt {
-  flex: none;
-}
-
-.kit-toolrow > .kit-lab {
-  white-space: nowrap;
-}
-
-.kit-toolrow > .kit-legend {
-  white-space: nowrap;
-}
-
-/* Compressible: the locate box shrinks below its resting width. */
 .kit-toolrow input {
   background: var(--sf);
   border: 1px solid var(--ln2);
@@ -1758,7 +1740,23 @@
   padding: 0 10px;
   min-height: 28px;
   font-size: 12px;
-  min-width: 84px;
+  width: 120px;
+}
+
+@media (max-width: 1399px) {
+  .kit-toolrow,
+  .kit-grid-tools {
+    gap: 4px;
+  }
+
+  .kit-toolrow .kit-assign button,
+  .kit-toolrow .kit-btn.sm {
+    padding-inline: 7px;
+  }
+
+  .kit-toolrow input[data-role="locate"] {
+    width: 92px;
+  }
 }
 
 .kit-toolrow input::placeholder {
@@ -1795,29 +1793,15 @@
   background: var(--ac);
 }
 
-/* Compressible: the pager cluster keeps one line but yields width.
- * Round 6: the arrows are inline-SVG chevrons in flex-centered
- * buttons (the ‹ › TEXT glyphs hugged the baseline and read low next
- * to the CJK label — the same optical class as the ? button). */
 .kit-pgc {
   display: inline-flex;
   align-items: center;
   gap: 2px;
   color: var(--ink3);
   font-size: 11px;
-  min-width: 0;
-  flex: 0 1 auto;
-  white-space: nowrap;
+  flex: none;
 }
 
-.kit-pgc .kit-num {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-/* Click-editable page label (jump-to-page): reads as the same text,
- * but shows it is clickable. */
 .kit-pgc .kit-num:not([hidden]) {
   border-radius: 4px;
   padding: 1px 4px;
