@@ -744,6 +744,54 @@ class TestFastPath:
         assert snapshots and snapshots[0]["warm"]
         assert all(item["state"] == "done" for item in snapshots[0]["families"])
 
+    @pytest.mark.parametrize("scope", ["full", "on-demand"])
+    def test_origin_change_repairs_missing_bytes_on_first_launch(
+        self, scope, site, catalog_dir, monkeypatch
+    ):
+        """A warm listing is immediate. Only missing bytes need the refreshed origin."""
+        assert self._launch(site, catalog_dir, verify_hashes=False)["state"] == "ready"
+        missing = site.spec("FakeCode")
+        (catalog_dir / missing.archive).unlink()
+        (catalog_dir / (missing.archive + ".complete")).unlink()
+        cached = catalog_dir / "catalog-release.json"
+        doc = json.loads(cached.read_text(encoding="utf-8"))
+        doc["origins"][0]["base_url"] = (site.origin_dir / "retired").as_uri()
+        cached.write_text(json.dumps(doc), encoding="utf-8")
+
+        service = CatalogSync(site.release_origin, catalog_dir, scope_mode=scope)
+        started = threading.Event()
+        resume = threading.Event()
+        fetch = service._download_document
+
+        def delayed(url, temp):
+            started.set()
+            assert resume.wait(10)
+            fetch(url, temp)
+
+        monkeypatch.setattr(service, "_download_document", delayed)
+        service.start()
+        try:
+            assert started.wait(10)
+            status = service.status_document()
+            assert status["document"] == "loaded"
+            states = {r["family"]: r["state"] for r in status["families"]}
+            assert states["FakeMono"] == "done"
+            intact = next((catalog_dir / "FakeMono").glob("*.ttf"))
+            assert service.verify_source(intact)[0] == "FakeMono"
+            if scope == "on-demand":
+                assert service.request_family_fetch(missing.family) == 202
+        finally:
+            resume.set()
+        service._thread.join(30)
+        queue = service._queue_thread
+        if queue is not None:
+            queue.join(30)
+        status = service.status_document()
+        assert status["state"] == "ready", status
+        assert all(item["state"] == "done" for item in status["families"]), status
+        expected = (site.origin_dir / missing.archive).read_bytes()
+        assert (catalog_dir / missing.archive).read_bytes() == expected
+
     def test_a_same_content_relaunch_hashes_nothing(
         self, tmp_path, catalog_dir, hash_counter
     ):

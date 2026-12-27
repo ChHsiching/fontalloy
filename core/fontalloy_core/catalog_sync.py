@@ -258,10 +258,6 @@ class CatalogSync:
         # the honest not-warm answer rather than a missing key.
         self._document_phase = FETCHING
         self._warm = False
-        #: The cached release document the streamed preset ran against
-        #: (None until :meth:`_preset_from_cache` parses one) — the run's
-        #: authoritative catalog until the background fresh fetch lands.
-        self._cached_release: CatalogRelease | None = None
         # The fetched-layout materializer's last progress snapshot
         # (reported through :meth:`report_materializer` by the serve's
         # materializer thread). None until a report lands; the key is
@@ -284,7 +280,11 @@ class CatalogSync:
         self._release: CatalogRelease | None = None
         self._sources: dict[Path, tuple[ReleaseFamily, str]] = {}
         self._repairs: set[str] = set()
-        self._queue: dict[str, tuple[CatalogRelease, ReleaseFamily, bool]] = {}
+        # A cached listing is usable before its download origins have refreshed.
+        # Keep only user intent in the queue until the current release is known.
+        self._origins_ready = threading.Event()
+        self._origins_ready.set()
+        self._queue: dict[str, bool] = {}
         self._current: tuple[str, threading.Event] | None = None
         self._queue_thread: threading.Thread | None = None
         self._stop_full = threading.Event()
@@ -447,7 +447,7 @@ class CatalogSync:
                 self._repairs.add(family)
             else:
                 self._repairs.discard(family)
-            self._queue[family] = (release, target, repair)
+            self._queue[family] = repair
             self._families[family] = _FamilyProgress(family, QUEUED)
             if self._queue_thread is None:
                 self._queue_thread = threading.Thread(
@@ -469,12 +469,20 @@ class CatalogSync:
 
     def _drain_queue(self) -> None:
         while True:
+            self._origins_ready.wait()
             with self._lock:
+                if not self._origins_ready.is_set():
+                    continue
                 if not self._queue:
                     self._queue_thread = None
                     return
                 family = next(iter(self._queue))
-                release, target, repair = self._queue.pop(family)
+                repair = self._queue.pop(family)
+                release = self._release
+                assert release is not None
+                target = next((f for f in release.families if f.family == family), None)
+                if target is None:  # Removed by the refresh.
+                    continue
                 cancel = threading.Event()
                 self._current = (family, cancel)
             try:
@@ -517,6 +525,7 @@ class CatalogSync:
             if self._state == BOOTSTRAPPING and self._thread is not None and self._thread.is_alive():
                 return
             self._verify_hashes = verify_hashes
+            self._origins_ready.clear()
             self._state = BOOTSTRAPPING
             if verify_hashes:
                 self._repairs.clear()
@@ -537,20 +546,16 @@ class CatalogSync:
             with self._lock:
                 self._state = UNAVAILABLE
                 self._error = f"catalog sync crashed: {exc!r}"
+                self._origins_ready.set()
 
     def _run_pass(self) -> None:
         """One full sync pass: document, then every family, then the
         terminal state. Any error lands ``unavailable`` with its string
         — a failing family never aborts the others.
 
-        ADR-0011 (trust at launch): when the CACHED release document
-        exists it IS the catalog for this launch — the streamed preset
-        (:meth:`_preset_from_cache`) lists and verifies families
-        immediately, and the fresh document revalidates on a background
-        thread; only a real change re-walks. The fresh-fetch wait sat on
-        every second launch's critical path for nothing (the r31v2 ~80 s
-        motionless-bar window). A true first run (no cache) fetches
-        first, exactly as before.
+        ADR-0011: publish cached families immediately on this background
+        thread. Refresh metadata before starting downloads. The origins
+        can move independently of the tag and the archive hashes.
         """
         assert self._origin is not None and self._dir is not None
         with self._lock:
@@ -563,67 +568,30 @@ class CatalogSync:
             # scope — the status document carries scope=null for the
             # first-run choice screen.
             self._scope_event.wait()
-        self._preset_from_cache()
+        try:
+            cached = load_catalog_release(self._dir / METADATA_NAME)
+        except (FontAlloyError, OSError):
+            cached = None
+        if cached is not None:
+            self._publish_listing(cached)
+
+        try:
+            release = self._load_release()  # Falls back to the cache offline.
+        except FontAlloyError as exc:
+            with self._lock:
+                self._state = UNAVAILABLE
+                self._error = str(exc)
+                self._origins_ready.set()
+            return
+        if cached is None or cached.tag != release.tag or cached.families != release.families:
+            self._publish_listing(release)
         with self._lock:
-            cached_release = self._cached_release
-        fetcher: threading.Thread | None = None
-        fresh_box: list[CatalogRelease | None] = []
-        if cached_release is not None:
-            with self._lock:
-                self._document_phase = LOADED
-
-            def _refetch() -> None:
-                try:
-                    fresh_box.append(self._load_release())
-                except FontAlloyError:
-                    fresh_box.append(None)  # offline: the cache carries the run
-
-            fetcher = threading.Thread(
-                target=_refetch, name="fontalloy-catalog-doc-fetch", daemon=True
-            )
-            fetcher.start()
-            release = cached_release
-        else:
-            try:
-                release = self._load_release()
-            except FontAlloyError as exc:
-                # The phase stays ``fetching``: no document was ever
-                # parsed this run, so the family list is not
-                # authoritative. The unavailable state is what the
-                # frontends key on anyway.
-                with self._lock:
-                    self._state = UNAVAILABLE
-                    self._error = str(exc)
+            self._release = release
+            self._origins_ready.set()
+            if self._scope == SCOPE_ON_DEMAND:
+                self._state = READY
                 return
-            with self._lock:
-                self._document_phase = LOADED
-                self._preset(release)
-        # The cached listing is already usable. Keep serving it while
-        # fetching metadata, including in on-demand mode. Otherwise the
-        # disk document could advance past the in-memory download pins.
-        walk = self._scope == SCOPE_FULL
-        failures = self._walk(release, verify_hashes) if walk else []
-        if fetcher is not None:
-            fetcher.join()
-            fresh = fresh_box[0] if fresh_box else None
-            if fresh is not None and not self._same_release(cached_release, fresh):
-                self._preset_from_cache()
-                release = fresh
-                walk = False
-                failures = []
-            elif fresh is not None:
-                # An origins-only update may point at a new mirror.
-                with self._lock:
-                    self._release = fresh
-        if not walk:
-            with self._lock:
-                if self._scope == SCOPE_ON_DEMAND:
-                    self._state = READY
-                    self._error = None
-                    return
-            # Full was selected while the cached listing was in use,
-            # or the new release changed the set of pinned families.
-            failures = self._walk(release, verify_hashes)
+        failures = self._walk(release, verify_hashes)
         with self._lock:
             if failures:
                 self._state = UNAVAILABLE
@@ -676,32 +644,9 @@ class CatalogSync:
 
     # -- the preset + warm classification --------------------------------
 
-    def _preset(self, release: CatalogRelease) -> None:
-        """Fill the family list from a release document, every family
-        pending. Caller holds the lock (or is the sync thread before
-        any family walks)."""
+    def _publish_listing(self, release: CatalogRelease) -> None:
+        """Publish marker claims before any stat walk or archive download."""
         assert self._dir is not None
-        self._release = release
-        self._tag = release.tag
-        self._sources = {
-            self._dir.absolute() / Path(family.zip).stem / face.file: (family, face.sha256)
-            for family in release.families for face in family.files
-        }
-        self._families = {
-            family.family: _FamilyProgress(family=family.family)
-            for family in release.families
-        }
-
-    def _preset_from_cache(self) -> None:
-        """Publish the whole listing from markers before the background stat sweep."""
-        assert self._dir is not None
-        try:
-            release = load_catalog_release(self._dir / METADATA_NAME)
-        except (FontAlloyError, OSError):
-            with self._lock:
-                self._warm = False
-                self._cached_release = None
-            return
         done = set()
         for family in release.families:
             marker = self._dir / (family.zip + COMPLETE_SUFFIX)
@@ -709,35 +654,21 @@ class CatalogSync:
             if claim and all(face.file in claim[1] for face in family.files):
                 done.add(family.family)
         with self._lock:
-            self._preset(release)
-            for name in done:
-                self._families[name].state = DONE
+            self._release = release
+            self._tag = release.tag
+            self._sources = {
+                self._dir.absolute() / Path(family.zip).stem / face.file: (family, face.sha256)
+                for family in release.families for face in family.files
+            }
+            self._families = {}
+            for entry in release.families:
+                name = entry.family
+                state = DONE if name in done else PENDING
+                if name in self._queue:
+                    state = QUEUED
+                self._families[name] = _FamilyProgress(name, state)
             self._warm = len(done) == len(release.families)
-            self._cached_release = release
             self._document_phase = LOADED
-
-    @staticmethod
-    def _same_release(
-        cached: CatalogRelease | None, fresh: CatalogRelease
-    ) -> bool:
-        """Whether two release documents describe the identical catalog:
-        same tag and the same per-family (family, zip, sha256, files) —
-        the identity the background re-fetch re-walks against."""
-        if cached is None or cached.tag != fresh.tag:
-            return False
-
-        def keyed(rel: CatalogRelease):
-            return [
-                (
-                    fam.family,
-                    fam.zip,
-                    fam.sha256,
-                    tuple((f.file, f.sha256) for f in fam.files),
-                )
-                for fam in rel.families
-            ]
-
-        return keyed(cached) == keyed(fresh)
 
     # -- the release document ------------------------------------------------
 
