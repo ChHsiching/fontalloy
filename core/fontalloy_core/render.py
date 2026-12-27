@@ -150,13 +150,7 @@ def render_html(report: VerificationReport) -> str:
         if not slot.borrows:
             parts.append(_slot_row_html(slot, "<em>no donors</em>"))
         for borrow in slot.borrows:
-            body = "{} from {} ({}){}".format(
-                html.escape(borrow.donor),
-                borrow.weight,
-                html.escape(borrow.via),
-                " upright" if borrow.style_fallback else "",
-            )
-            parts.append(_slot_row_html(slot, body, borrow))
+            parts.append(_slot_row_html(slot, html.escape(_borrow_text(borrow)), borrow))
     parts.append("</table>")
 
     parts.append("<h2 id='metrics'>Metric comparison</h2>")
@@ -295,7 +289,7 @@ def _weights_lines(report: VerificationReport) -> list[str]:
 def _borrow_text(borrow: BorrowRecord) -> str:
     text = f"{borrow.donor} from {borrow.weight} ({borrow.via})"
     if borrow.style_fallback:
-        text += " upright"
+        text += " italic" if borrow.italic else " upright"
     return text
 
 

@@ -26,7 +26,7 @@ import pytest
 from fontTools.ttLib import TTCollection, TTFont
 
 from conftest import BASE_CODEPOINTS, synth_font, synth_ttc
-from fontalloy_core import BuildError, RecipeError, build
+from fontalloy_core import BuildError, RecipeError, build, render_html, render_text
 
 MERGED_AT_400 = {*BASE_CODEPOINTS, 0x4E2D, 0x56FD}
 
@@ -546,7 +546,7 @@ class TestWeightOverrides:
 
 
 class TestItalicFallback:
-    """No italic in the donor: upright lands, stated, never synthesized."""
+    """A missing style uses the other style without synthesizing outlines."""
 
     @pytest.fixture
     def upright_donor(self, tmp_path: Path) -> Path:
@@ -589,6 +589,22 @@ class TestItalicFallback:
         # The borrow states the fallback: upright CJK in an italic slot.
         assert italic["borrows"][0]["style"] == "upright"
         assert italic["borrows"][0]["style_fallback"] is True
+        for render in (render_text, render_html):
+            assert "donor-0 from 400 (nearest) upright" in render(result.report)
+
+    def test_italic_only_donor_is_named_as_italic_in_every_report(self, tmp_path, base_font):
+        donor = synth_font(
+            tmp_path / "italic.ttf", family="SynthCJK", codepoints=(0x4E2D,),
+            weight=400, subfamily="Italic", italic=True,
+        )
+        recipe = _recipe(tmp_path, f"base: {base_font.name}\ndonors: [{donor.name}]\n")
+        result = build(recipe, tmp_path / "out.ttf")
+        slot = _load_report(result.report_path)["weights"][0]
+        assert slot["style"] == "upright"
+        assert slot["borrows"][0]["style"] == "italic"
+        assert slot["borrows"][0]["style_fallback"] is True
+        for render in (render_text, render_html):
+            assert "donor-0 from 400 (nearest) italic" in render(result.report)
 
     def test_nothing_is_synthesized_for_the_italic_style(
         self, tmp_path, upright_donor
