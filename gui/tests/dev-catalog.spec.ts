@@ -84,6 +84,65 @@ function shaOf(path: string): string {
 }
 
 test.describe("the dev catalog generator", () => {
+  test("cached archives match the current faces even when release names stay the same", async () => {
+    const root = join(tmpdir(), `fontalloy-devcat-revisions-${Date.now()}`);
+    const fonts = join(root, "fonts");
+    const cut = join(fonts, "MapleMono-NF-CN");
+    const manifest = join(root, "manifest.json");
+    const zips = join(root, "cache", "zips");
+    const restore = overrideEnv({
+      FONTALLOY_DEV_FONT_DIR: fonts,
+      FONTALLOY_DEV_CATALOG_CACHE: join(root, "cache"),
+      FONTALLOY_DEV_CATALOG_MANIFEST: manifest,
+      FONTALLOY_DEV_CATALOG_FETCH: "0",
+    });
+    try {
+      await mkdir(cut, { recursive: true });
+      await mkdir(join(fonts, "MapleMono-NF"));
+      await writeFile(join(fonts, "MapleMono-NF", "MapleMono-NF-Regular.ttf"), "latin");
+      await writeFile(manifest, JSON.stringify({
+        schema: "fontalloy/font-catalog@v1",
+        families: ["NF", "NF-CN"].map(variant => ({
+          family: "MapleMono", variant, file: `MapleMono-${variant}.zip`,
+          version: "test", sha256: "a".repeat(64), axes: { icons: variant },
+        })),
+      }));
+      for (const revision of ["initial", "updated", "expanded"]) {
+        // First replace a face with different bytes of the same size, then add a weight.
+        const data = revision === "initial" ? "old-face" : "new-face";
+        await writeFile(join(cut, "MapleMono-NF-CN-Regular.ttf"), data);
+        if (revision === "expanded") await writeFile(join(cut, "MapleMono-NF-CN-Bold.ttf"), "bold-face");
+        const { devCatalogPlugin } = await freshPlugin(revision);
+        let serve!: (req: unknown, res: unknown, next: () => void) => Promise<void>;
+        devCatalogPlugin().configureServer({
+          middlewares: { use: (fn) => { serve = fn as typeof serve; } },
+        });
+        const get = async (path: string) => {
+          const { req, handlerRes, captured } = fakeRequest("/dev-catalog/" + path);
+          await serve(req, handlerRes, () => {});
+          expect(captured.status).toBe(200);
+          return captured.body;
+        };
+        const release = JSON.parse((await get("catalog-release.json")).toString());
+        const family = release.families.find((f: { family: string }) => f.family === "MapleMono");
+        const url = "origins/dev/" + family.zip;
+        const [archive, other] = await Promise.all([get(url), get(url)]);
+        expect(createHash("sha256").update(archive).digest("hex"), revision).toBe(family.sha256);
+        expect(archive.equals(other)).toBe(true);
+        // Retry must be able to repair a damaged cache entry of the right size.
+        await writeFile(join(zips, family.sha256 + ".zip"), Buffer.alloc(archive.length));
+        expect((await get(url)).equals(archive)).toBe(true);
+        const entry = await get("entry/MapleMono-NF-CN.zip");
+        expect(entry.includes(data)).toBe(true);
+        expect(entry.includes("bold-face")).toBe(revision === "expanded");
+        expect(entry.includes("latin")).toBe(false);
+      }
+    } finally {
+      restore();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test("a multi-cut family serves BOTH cuts' faces — never the shadowed prototype alias", async () => {
     const fontDir = join(tmpdir(), `fontalloy-devcat-cut-${Date.now()}`);
     const cacheDir = join(tmpdir(), `fontalloy-devcat-cache-cut-${Date.now()}`);
@@ -465,6 +524,7 @@ test.describe("the dev catalog generator", () => {
       FONTALLOY_DEV_FONT_DIR: fontDir,
       FONTALLOY_DEV_CATALOG_CACHE: cacheDir,
       FONTALLOY_DEV_CATALOG_MANIFEST: manifestPath,
+      FONTALLOY_DEV_CATALOG_FETCH: "1",
     });
     try {
       const { devCatalogPlugin } = await freshPlugin("fetch1");
@@ -577,6 +637,7 @@ test.describe("the dev catalog generator", () => {
       FONTALLOY_DEV_FONT_DIR: fontDir,
       FONTALLOY_DEV_CATALOG_CACHE: cacheDir,
       FONTALLOY_DEV_CATALOG_MANIFEST: manifestPath,
+      FONTALLOY_DEV_CATALOG_FETCH: "1",
     });
     try {
       const { devCatalogPlugin } = await freshPlugin("miss");
@@ -713,6 +774,7 @@ test("upstream fetch falls through the mirror origins until one answers (round 2
   const restoreEnv = overrideEnv({
     FONTALLOY_DEV_CATALOG_CACHE: cacheDir,
     FONTALLOY_DEV_CATALOG_MANIFEST: manifestPath,
+    FONTALLOY_DEV_CATALOG_FETCH: "1",
     FONTALLOY_DEV_CATALOG_MIRRORS:
       "https://mirror-a.test/,https://mirror-b.test/",
   });
@@ -797,6 +859,7 @@ test("a 7z artifact unpacks through the repo python and serves the family (round
   const restoreEnv = overrideEnv({
     FONTALLOY_DEV_CATALOG_CACHE: cacheDir,
     FONTALLOY_DEV_CATALOG_MANIFEST: manifestPath,
+    FONTALLOY_DEV_CATALOG_FETCH: "1",
     FONTALLOY_DEV_PYTHON: py,
   });
   try {
