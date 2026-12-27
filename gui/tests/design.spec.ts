@@ -367,39 +367,18 @@ test.describe("action bar rule wiring", () => {
       const groupButton = (label: string) =>
         groupRow.locator(".kit-mseg button", { hasText: new RegExp(`^${label}$`) });
 
-      // Boot state — DERIVED from the staged pair (ticket #37: the
-      // CI-staged base carries the fullwidth braces U+FF5B/FF5D, so
-      // the 半形与全形字符 block votes base and the group's boot
-      // default is mixed — neither chip pressed). The derivation is
-      // the toolbar's own rule (effectiveGroupSide): a block votes
-      // the base when the base covers any of it, the donor when only
-      // the donor does; the group carries a side only when its voting
-      // blocks agree. The first visible cell (、U+3001) is
-      // donor-only either way: it resolves via the default with no
-      // adjusted dot.
+      // Derive the default directly from each covered character's source.
+      // A shared block may contain both base glyphs and donor-only glyphs.
       const cjkBlocks = BLOCK_GROUPS.find((group) => group.id === "cjk")!.blocks;
       const baseCps = new Set(fontTruth(real.base).codepoints);
       const donorCps = new Set(fontTruth(real.donor).codepoints);
-      const covers = (
-        cps: Set<number>,
-        block: (typeof cjkBlocks)[number],
-      ): boolean =>
-        cps.size > 0 &&
-        [...cps].some((cp) => cp >= block.start && cp <= block.end);
-      let bootSide: "base" | "donor" | "" = "";
-      for (const block of cjkBlocks) {
-        const vote = covers(baseCps, block)
-          ? "base"
-          : covers(donorCps, block)
-            ? "donor"
-            : null;
-        if (vote === null) continue; // uncovered blocks abstain
-        if (bootSide === "") bootSide = vote;
-        else if (bootSide !== vote) {
-          bootSide = "";
-          break;
+      const winners = new Set<string>();
+      for (const cp of new Set([...baseCps, ...donorCps])) {
+        if (cjkBlocks.some((b) => cp >= b.start && cp <= b.end)) {
+          winners.add(baseCps.has(cp) ? "base" : "donor");
         }
       }
+      const bootSide = winners.size === 1 ? [...winners][0] : "";
       const pressedLabel =
         bootSide === "donor" ? "全用中文" : bootSide === "base" ? "全用英文" : null;
       if (pressedLabel !== null) {

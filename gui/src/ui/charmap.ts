@@ -41,7 +41,7 @@ import {
 import { cssFamily } from "../kit/pickerPopup";
 import { fontDisplayName } from "../fonts/registry";
 import { isIconCodepoint } from "../unicode/universe";
-import { inIntervals, intersectIntervals, type CpIntervals } from "../unicode/intervalMath";
+import { inIntervals, intersectIntervals, subtractIntervals, type CpIntervals } from "../unicode/intervalMath";
 import { mountCharPopup, type CharPopupFacts } from "../kit/charPopup";
 import { mountRangePopup } from "../kit/rangePopup";
 import { mountCategoryChips, type CategoryChips } from "../kit/categoryChips";
@@ -418,27 +418,14 @@ function blockAssignment(block: UnicodeBlock): FontSide | "" {
  */
 function sweepDefaultSide(
   block: UnicodeBlock,
-  base: CpIntervals | null,
-  donor: CpIntervals | null,
+  base: CpIntervals,
+  fills: CpIntervals,
 ): FontSide | "" | null {
-  if (base === null && donor === null) return null;
-  // Interval arithmetic over the picks' run-length coverage (ticket
-  // #36), intersected with the block's CURATED ranges (round 7): a
-  // disjoint block's hull overlaps neighboring icon sub-blocks, and
-  // their codepoints must not vote here.
-  let side: FontSide | "" | null = null;
-  for (const [blockStart, blockEnd] of blockRanges(block)) {
-    const range: readonly [number, number] = [blockStart, blockEnd];
-    const hasBase =
-      base !== null && intersectIntervals([range], base).length > 0;
-    const hasDonor =
-      donor !== null && intersectIntervals([range], donor).length > 0;
-    if (!hasBase && !hasDonor) continue;
-    const current: FontSide = hasBase ? "base" : "donor";
-    if (side === null) side = current;
-    else if (side !== current) return "";
-  }
-  return side;
+  const ranges = blockRanges(block);
+  const baseWins = intersectIntervals(ranges, base).length > 0;
+  const donorWins = intersectIntervals(ranges, fills).length > 0;
+  if (baseWins && donorWins) return "";
+  return baseWins ? "base" : donorWins ? "donor" : null;
 }
 
 let defaultSidesMemo: {
@@ -452,11 +439,11 @@ function defaultSideMap(picks: PickRefs): Map<string, FontSide | "" | null> {
   if (defaultSidesMemo && defaultSidesMemo.key === key) {
     return defaultSidesMemo.sides;
   }
-  const base = picks.base?.intervals ?? null;
-  const donor = picks.donor?.intervals ?? null;
+  const base = picks.base?.intervals ?? [];
+  const fills = subtractIntervals(picks.donor?.intervals ?? [], base);
   const sides = new Map<string, FontSide | "" | null>();
   for (const block of ALL_BLOCKS) {
-    sides.set(block.id, sweepDefaultSide(block, base, donor));
+    sides.set(block.id, sweepDefaultSide(block, base, fills));
   }
   defaultSidesMemo = { key, sides };
   return sides;
@@ -476,16 +463,8 @@ function effectiveBlockSide(
   return defaultSideMap(picks).get(block.id) ?? "";
 }
 
-/**
- * The side every block of a group with a clear default carries ("" when
- * they disagree). Prototype parity for the boot frames: its per-block
- * static defaults made every group render a pressed 全部用… chip
- * whenever its blocks agreed — so a MIXED block (both fonts hold parts
- * of it; no single default side) abstains rather than vetoing the
- * whole group, exactly like a neutral block (nothing covered). Explicit
- * assignments still vote, and two blocks explicitly assigned to
- * opposite sides keep the group unpressed.
- */
+/** A mixed block rules out a common default. Empty blocks have no vote.
+ * An explicit preference still displays even where a fallback is required. */
 function effectiveGroupSide(
   blocks: readonly UnicodeBlock[],
   picks: PickRefs,
@@ -499,7 +478,8 @@ function effectiveGroupSide(
       continue;
     }
     const def = defaultSideMap(picks).get(block.id);
-    if (def === null || def === undefined || def === "") continue;
+    if (def === null || def === undefined) continue;
+    if (def === "") return "";
     if (side === "") side = def;
     else if (side !== def) return "";
   }

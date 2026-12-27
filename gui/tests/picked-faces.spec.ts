@@ -6,6 +6,7 @@ import { assertNoJsErrors, collectJsErrors, pointerClick, waitForFontsReady } fr
 import {
   generateBigTtc,
   generateFamily,
+  generateFonts,
   generateTtc,
   generateWeightedFace,
   startServeFixture,
@@ -104,6 +105,24 @@ test.describe("preview and output use the same picked faces", () => {
     expect(report.provenance).toContainEqual(expect.objectContaining({
       codepoint: 0x4e00, winner: "base", in_output: true,
     }));
+  });
+
+  test("a block with two suppliers does not claim a single default side", async ({ page }) => {
+    const subset = await generateFonts(root, { donorGlyphs: 5, donorName: "Small Han" });
+    await upload(page, "en", subset.donor);
+    await upload(page, "cjk", service.donorFont);
+    await pointerClick(page, page.locator(".kit-cat-g[data-group='cjk']"));
+    await pointerClick(page, page.locator(".kit-cat-s[data-block='cjk-unified']"));
+    const grid = page.locator(".charmap-grid");
+    await expect(grid.locator('[data-cp="U+4E00"]')).toHaveAttribute("data-winner", "base");
+    await expect(grid.locator('[data-cp="U+4E05"]')).toHaveAttribute("data-winner", "donor-0");
+    const switches = page.locator(".kit-toolrow .kit-assign button");
+    await expect(switches).toHaveCount(4);
+    await expect(switches.and(page.locator('[aria-pressed="true"]'))).toHaveCount(0);
+    const preferBase = switches.filter({ hasText: /^用英文$/ });
+    await pointerClick(page, preferBase);
+    await expect(preferBase).toHaveAttribute("aria-pressed", "true");
+    await expect(page.locator('[data-role="rule-row"][data-kind="block"]')).toHaveCount(1);
   });
 
   test("the live terminal agrees with the advances of the saved font", async ({ page }) => {
