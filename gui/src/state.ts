@@ -51,10 +51,9 @@ export function composeDisplay(
 /* ---------- synthesis settings (issue #19) ---------- */
 
 /**
- * Weight merge mode — the ratified design's three options. Maps onto the
- * recipe `weights` selection: the output's weight slots can only come
- * from the base (English) font's faces (ADR-0006); donors contribute
- * glyphs per slot by nearest match, never new slots.
+ * The default "nearest" requests the weight union (ADR-0006, issue #27).
+ * "base" and "donor" restrict the output weights to the chosen side.
+ * The core chooses actual faces, with the base defining available styles.
  */
 export type WeightMergeMode = "nearest" | "base" | "donor";
 
