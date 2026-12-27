@@ -21,6 +21,7 @@ from pathlib import Path
 
 from fontTools.ttLib import TTFont
 from fontTools.varLib.instancer import instantiateVariableFont
+from fontTools.varLib.varStore import NO_VARIATION_INDEX
 
 from fontalloy_core.errors import BuildError
 from fontalloy_core.recipe import FontRef
@@ -367,6 +368,44 @@ def _scan_face(path: Path, index: int) -> FaceInfo:
         font.close()
 
 
+def _sanitize_layout_deltas(font: TTFont) -> None:
+    """Keep static positioning when a variable layout delta has no data.
+
+    Some installed variable fonts reference missing GDEF rows from GPOS
+    pair adjustments. Instancing those indices raises a KeyError. Preserve
+    the original kerning and all valid variations, including pinned axes.
+    """
+    if "GDEF" not in font:
+        return
+    # The device-index visitor skips lazy pair lists. Decode only the two
+    # layout tables eagerly, leaving outlines and unrelated tables lazy.
+    lazy = font.lazy
+    try:
+        font.lazy = False
+        gdef = font["GDEF"].table
+        store = getattr(gdef, "VarStore", None)
+        if store is None:
+            return
+        data = store.VarData
+        for tag in ("GDEF", "GPOS"):
+            if tag not in font:
+                continue
+            layout = font[tag].table
+            indices: set[int] = set()
+            layout.collect_device_varidxes(indices)
+            invalid = set()
+            for index in indices:
+                outer, inner = divmod(index, 0x10000)
+                if outer >= len(data) or data[outer] is None or inner >= data[outer].ItemCount:
+                    invalid.add(index)
+            if invalid:
+                layout.remap_device_varidxes({
+                    i: NO_VARIATION_INDEX if i in invalid else i for i in indices
+                })
+    finally:
+        font.lazy = lazy
+
+
 def _instantiate(
     font: TTFont,
     instance: tuple[tuple[str, int | float], ...] | None,
@@ -398,6 +437,7 @@ def _instantiate(
         limits.setdefault(tag, axis.defaultValue)
 
     try:
+        _sanitize_layout_deltas(font)
         instantiateVariableFont(font, limits, inplace=True)
     except Exception as exc:
         raise BuildError(
