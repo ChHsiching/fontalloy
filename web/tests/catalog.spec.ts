@@ -36,10 +36,9 @@ import { buildServeCatalogSite } from "../../gui/tests/catalog-serve-site";
  *
  * SELF-BOOTSTRAPPING on a clean tree (the integration requirement):
  * the whole fixture chain derives from what the middleware itself
- * serves — a warmup pass first drives one bare serve's catalog sync to
- * READY (on a tree with an empty `gui/.dev-catalog-cache` this pays
- * the middleware's one-time pinned-upstream pass — the same network
- * `npm run dev` pays — plus the serve's zip sync into the shared
+ * serves. First let the fixture origin finish building the release
+ * (including its pinned downloads on a clean tree). Then drive a bare
+ * serve's catalog sync to READY (the zip sync into the shared
  * `.scratch/web-catalog`; on a warm tree it is a seconds-fast stat
  * walk), and the suite serve then mounts that synced catalog dir as
  * its OWN --font-dir (the J11 configuration, self-derived): the
@@ -70,9 +69,7 @@ async function catalogDir(): Promise<string> {
 /**
  * Drive the catalog scratch to READY with a throwaway serve: poll the
  * status machine until the sync settles. This is where a clean tree
- * pays its one-time costs (the middleware's upstream pass + the zip
- * sync) — bounded well beyond any warm run's needs, and never paid
- * again after the first.
+ * pays for the zip sync. The origin is already serving its release.
  */
 async function syncCatalogScratch(dir: string): Promise<void> {
   const warm = await startServe({
@@ -102,9 +99,8 @@ async function syncCatalogScratch(dir: string): Promise<void> {
       }
       if (Date.now() > deadline) {
         throw new Error(
-          "the catalog sync did not reach ready within 20 minutes " +
-            "(first run on a clean tree pays the middleware's upstream " +
-            "pass; check .scratch/logs and gui/.dev-catalog-cache)",
+          "the prepared release did not sync within 20 minutes. " +
+            "Check .scratch/logs and gui/.dev-catalog-cache.",
         );
       }
       await new Promise((r) => setTimeout(r, 2_000));
@@ -114,28 +110,38 @@ async function syncCatalogScratch(dir: string): Promise<void> {
   }
 }
 
-/** The suite serve, started lazily inside the first test's timeout. */
-let suiteServe: Promise<ServeHandle> | null = null;
+// Any worker can be first on a clean tree. Keep fixture setup outside the
+// UI timeouts and out of the self-contained warm-relaunch test.
+const catalogTest = test.extend<{}, { serve: ServeHandle }>({
+  serve: [async ({ playwright }, use) => {
+    // The middleware builds the release on its first GET. Download the
+    // pinned archives before starting the real consumer, whose normal
+    // HTTP timeout applies to reading an already published document.
+    const origin = await playwright.request.newContext();
+    try {
+      const release = await origin.get(`${RELEASE_ORIGIN}/catalog-release.json`, {
+        timeout: 20 * 60_000,
+      });
+      await expect(release).toBeOK();
+    } finally {
+      await origin.dispose();
+    }
 
-function theServe(): Promise<ServeHandle> {
-  suiteServe ??= (async () => {
     const dir = await catalogDir();
     await syncCatalogScratch(dir);
-    return startServe({
+    const serve = await startServe({
       allowOrigin: PREVIEW_ORIGIN,
       catalogReleaseOrigin: RELEASE_ORIGIN,
       catalogDir: dir,
-      // The synced faces double as the serve's own font dir: the scan
-      // descends one level, exactly where the sync extracts them.
+      // The scan descends one level, exactly where the sync extracts faces.
       fontDir: dir,
     });
-  })();
-  return suiteServe;
-}
-
-test.afterAll(async () => {
-  await suiteServe?.then((handle) => handle.stop()).catch(() => undefined);
-  suiteServe = null;
+    try {
+      await use(serve);
+    } finally {
+      await serve.stop();
+    }
+  }, { scope: "worker", timeout: 25 * 60_000 }],
 });
 
 /** The serve's /fonts index, waited until the wanted faces are listed. */
@@ -170,8 +176,7 @@ async function serveFacePaths(
 }
 
 /** Load the built page against the suite's catalog-carrying serve. */
-async function loadCatalogPage(page: Page): Promise<void> {
-  const serve = await theServe();
+async function loadCatalogPage(page: Page, serve: ServeHandle): Promise<void> {
   await serveFacePaths(serve, ["JetBrainsMonoNerdFont-Regular.ttf"]);
   await page.goto(`/?serve=${encodeURIComponent(serve.baseUrl)}`);
   await waitForFontsReady(page);
@@ -199,16 +204,10 @@ async function curated() {
   };
 }
 
-test("the real catalog lists real families with real meta", async ({ page }) => {
-  // This FIRST test hosts the suite's one-time bootstrap (the lazy
-  // serve start inside loadCatalogPage): a clean tree's middleware
-  // upstream pass + zip sync can run many minutes at test priority —
-  // warm trees pay seconds. Every later test runs at the suite's
-  // 240 s.
-  test.setTimeout(25 * 60_000);
+catalogTest("the real catalog lists real families with real meta", async ({ page, serve }) => {
   const errors: string[] = [];
   collectJsErrors(page, errors);
-  await loadCatalogPage(page);
+  await loadCatalogPage(page, serve);
 
   const families = await releaseFamilies(page);
   const meta = await curated();
@@ -302,12 +301,13 @@ test("the real catalog lists real families with real meta", async ({ page }) => 
   assertNoJsErrors(errors);
 });
 
-test("a catalog family verifies, becomes pickable, and self-renders", async ({
+catalogTest("a catalog family verifies, becomes pickable, and self-renders", async ({
   page,
+  serve,
 }) => {
   const errors: string[] = [];
   collectJsErrors(page, errors);
-  await loadCatalogPage(page);
+  await loadCatalogPage(page, serve);
 
   // The first family in release order verifies quickly; picking it
   // loads the REAL font (its face registers through the serve's byte
@@ -323,8 +323,9 @@ test("a catalog family verifies, becomes pickable, and self-renders", async ({
   assertNoJsErrors(errors);
 });
 
-test("the real catalog drives the live submission end to end", async ({
+catalogTest("the real catalog drives the live submission end to end", async ({
   page,
+  serve,
 }) => {
   test.setTimeout(300_000);
   const errors: string[] = [];
@@ -334,12 +335,9 @@ test("the real catalog drives the live submission end to end", async ({
     }
   });
   collectJsErrors(page, errors);
-  await loadCatalogPage(page);
+  await loadCatalogPage(page, serve);
 
-  // Both picks from real families — JetBrainsMono as the base, the
-  // Maple build as the donor (the prototype's own pair; a plain family
-  // pick serves the DEFAULT cut's faces — Maple's NF entry, 「Maple
-  // Mono NF」).
+  // The CJK slot should prefer the cut with Han coverage over NF alone.
   await pickCatalogFamily(page, "en", "JetBrainsMono Nerd Font");
   await pickCatalogFamily(page, "cjk", "Maple Mono", 240_000, "Maple Mono NF CN");
 
@@ -415,7 +413,6 @@ test("the real catalog drives the live submission end to end", async ({
   // #29: one recipe model, one wire-JSON serializer) — the same JSON
   // the old no-service panel previewed, pinned here at the POST seam
   // the serve validates. Every face must belong to the chosen cut.
-  const serve = await theServe();
   const facePaths = await serveFacePaths(serve, [
     "JetBrainsMonoNerdFont-Regular.ttf",
     "MapleMono-NF-CN-Regular.ttf",
@@ -441,15 +438,22 @@ test("the real catalog drives the live submission end to end", async ({
     normalization: unknown;
     output: unknown;
   };
-  expect(body.base).toEqual({
-    faces: [{ path: facePaths.get("JetBrainsMonoNerdFont-Regular.ttf"), face: 0 }],
-  });
-  const donorPaths = [...facePaths].filter(([file]) => file.startsWith("MapleMono-NF-CN-"));
-  expect(donorPaths).toHaveLength(16);
-  expect(body.donors).toEqual([{
-    faces: expect.arrayContaining(donorPaths.map(([, path]) => ({ path, face: 0 }))),
-  }]);
-  expect(body.donors[0]!.faces).toHaveLength(donorPaths.length);
+  // Compare both cuts to the independently scanned files. In particular,
+  // NerdFontMono and NerdFontPropo are separate cuts in the same archive.
+  const checkCut = (ref: Record<string, unknown>, prefix: string) => {
+    const faces = [...facePaths]
+      .filter(([file]) => file.startsWith(prefix) && file.endsWith(".ttf"))
+      .map(([, path]) => ({ path, face: 0 }));
+    expect(faces.length).toBeGreaterThan(0);
+    // The two pinned archives each contain 16 matching faces. An explicit
+    // development directory may supply a smaller set, e.g. Regular only.
+    if (!process.env.FONTALLOY_DEV_FONT_DIR) expect(faces).toHaveLength(16);
+    expect(ref).toEqual({ faces: expect.arrayContaining(faces) });
+    expect(ref.faces).toHaveLength(faces.length);
+  };
+  checkCut(body.base, "JetBrainsMonoNerdFont-");
+  expect(body.donors).toHaveLength(1);
+  checkCut(body.donors[0]!, "MapleMono-NF-CN-");
   // The boot-seeded zh_cn preset (the declared 文字范围 scope) first,
   // then the 日文 chip's ja preset, then the 按编码指定 rules (the range
   // and the single codepoint). Round 6: side assignments carry the
@@ -466,7 +470,7 @@ test("the real catalog drives the live submission end to end", async ({
     mode: "optical",
     width_factor: 1.5,
   });
-  // The donor contributes its sixteen slots to the default union.
+  // The selected cuts contribute their slots to the default union.
   expect(body.output).toEqual({ format: "ttc", family: "ChHsich" });
 
   // The submission reached a running build (the minutes-long merge is
