@@ -464,7 +464,7 @@ function locate(ch: string): void {
   state.page = Math.floor(block.chars.indexOf(ch) / PAGE_SIZE);
   setMode("grid");
   renderGridArea();
-  window.setTimeout(() => {
+  window.requestAnimationFrame(() => {
     const cell = grid.cellAt(ch);
     if (cell) {
       cell.style.outline = "2px solid var(--ac)";
@@ -473,7 +473,7 @@ function locate(ch: string): void {
         cell.style.outline = "";
       }, 2000);
     }
-  }, 60);
+  });
 }
 
 /* ---------- content: grid view ---------- */

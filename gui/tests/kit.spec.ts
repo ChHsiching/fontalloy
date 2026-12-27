@@ -878,11 +878,19 @@ test.describe("kit demo page", () => {
     await goto.fill("永");
     await goto.press("Enter");
     await expect(page.locator(".kit-toolrow")).toContainText("汉字区");
-    await page.waitForTimeout(120);
-    const outlined = await page.evaluate(() => {
-      const cells = [...document.querySelectorAll<HTMLElement>(".kit-cell")];
-      return cells.filter((c) => c.style.outline !== "").length;
-    });
-    expect(outlined).toBe(1);
+    // The demo scrolls and outlines the cell asynchronously. Check the
+    // actual target and visible ink, even if a frame takes longer to paint.
+    const outlined = page.locator(".kit-cell[style*='outline']");
+    await expect(outlined).toHaveCount(1);
+    await expect(outlined).toHaveAttribute("data-ch", "永");
+    await expect(outlined).toHaveCSS("outline-style", "solid");
+    await expect(outlined.locator(".ch")).toBeInViewport();
+    // A deferred row can move after the flash. Verify the resting position
+    // before pointerClick has an opportunity to scroll the cell back.
+    await expect(outlined).toHaveCount(0);
+    const cell = page.locator(".kit-cell[data-ch='永']");
+    await expect(cell).toBeInViewport({ ratio: 0.98 });
+    await pointerClick(page, cell);
+    await expect(page.locator('[data-char-popup] [data-role="char-code"]')).toHaveText("U+6C38");
   });
 });
