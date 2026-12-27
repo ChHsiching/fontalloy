@@ -374,6 +374,52 @@ def test_cff_preview_converts_only_requested_characters_on_either_side(prec_serv
     assert prec_service.get(href).data == original
 
 
+@pytest.mark.parametrize("cubic", [False, True])
+def test_normalized_preview_scales_visible_outlines_in_output_units(prec_service, tmp_path, cubic):
+    from fontalloy_core.graft import graft_effective_glyphs
+    from fontalloy_core.normalize import NormalizationOptions, plan_normalization
+    from fontalloy_core.precedence import EffectiveEntry, VIA_DEFAULT
+
+    base = synth_font(tmp_path / "base.ttf", family="Latin", codepoints=(65,),
+                      upem=2048, advance=1229)
+    if cubic:
+        donor = synth_cff_font(tmp_path / "donor.otf", family="Han", advance=880, accented=True)
+    else:
+        donor = synth_font(tmp_path / "donor.ttf", family="Han", codepoints=(0x4E2D, 0x56FD))
+    original = donor.read_bytes()
+    scanned = prec_service.post("/local-fonts", {"paths": [str(donor)]}).json()
+    href = scanned["families"][0]["cuts"][0]["faces"][0]["href"]
+    doc = prec_service.post("/precedence-resolve", {
+        "picks": {"base": str(base), "donors": [str(donor)]},
+        "preview": {"normalization": {"mode": "grid", "width_factor": 1.5}},
+    }).json()
+    face = doc["preview"]["faces"]["donor-0"]
+    assert face["subset"] and face["target_em"] == 2048
+    assert face["scale"] != 1
+    url = href + "&graft=" + face["graft"]
+    sizing = f'&em={face["target_em"]}&scale={face["scale"]}'
+    preview = prec_service.get(url + "&chars=4E2D" + sizing)
+    assert preview.status == 200
+    with TTFont(io.BytesIO(preview.data)) as derived, TTFont(base) as out, TTFont(donor) as src:
+        plan = plan_normalization(out, {"donor-0": src}, NormalizationOptions(
+            mode="grid", width_factor=1.5,
+        ))
+        entry = EffectiveEntry(0x4E2D, "donor-0", VIA_DEFAULT, "fill")
+        graft_effective_glyphs(out, {"donor-0": src}, [entry], plan)
+        assert derived["head"].unitsPerEm == out["head"].unitsPerEm
+        assert set(derived.getBestCmap()) == {0x4E2D}
+        a, b = derived.getBestCmap()[0x4E2D], out.getBestCmap()[0x4E2D]
+        assert derived["glyf"][a].coordinates == out["glyf"][b].coordinates
+        assert derived["hmtx"][a][1] == out["hmtx"][b][1]
+    other = prec_service.get(url + "&chars=4E2D&em=2048&scale=1.125")
+    assert other.status == 200 and preview.headers["ETag"] != other.headers["ETag"]
+    for bad in ("&em=1000", "&scale=1", "&em=1&scale=1", "&em=1000&scale=0",
+                "&em=16385&scale=1", "&em=1000&scale=nan", "&em=1000&scale=inf"):
+        assert prec_service.get(url + "&chars=4E2D" + bad).status == 400
+    assert prec_service.get(url + sizing).status == 400
+    assert donor.read_bytes() == original
+
+
 def test_older_catalog_documents_need_only_selected_raster_headers(tmp_path, monkeypatch):
     from fontalloy_core import quota
     from fontalloy_core.family_docs import (

@@ -46,7 +46,9 @@ class Preview:
                 "intervals": face.intervals,
                 "placeholder_intervals": face.placeholder_intervals,
             }
-            if len(self.faces) > 1 and face.cubic:
+            if key != "base" and self.grid is not None:
+                row.update(graft=profile, subset=True, target_em=self.upem)
+            elif len(self.faces) > 1 and face.cubic:
                 row.update(graft=profile, subset=True)
             elif key != "base" and (face.hinted or face.raster_profile != profile):
                 row["graft"] = profile

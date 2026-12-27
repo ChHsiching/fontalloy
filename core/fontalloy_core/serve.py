@@ -1496,21 +1496,24 @@ class _ServeHandler(BaseHTTPRequestHandler):
         self, path: Path, index: int, etag: str, query: dict[str, list[str]]
     ) -> None:
         """Only reached after the ordinary source and face checks."""
-        from fontalloy_core.preview_raster import parse_chars, parse_profile, prepare_preview
+        from fontalloy_core.preview_raster import (
+            parse_chars, parse_profile, parse_size, prepare_preview,
+        )
 
         profile = query["graft"][0]
         selection = query.get("chars", [""])[0]
         try:
             parse_profile(profile)
             chars = parse_chars(selection)
+            size = parse_size(query.get("em", [""])[0], query.get("scale", [""])[0], chars)
         except ValueError:
             self._send_error(400, "invalid preview raster settings")
             return
-        key = hashlib.sha256(f"{profile}:{selection}".encode()).hexdigest()
+        key = hashlib.sha256(f"{profile}:{selection}:{size}".encode()).hexdigest()
         with tempfile.TemporaryDirectory(prefix="fontalloy-preview-") as folder:
             target = Path(folder) / "preview.sfnt"
             try:
-                ready = prepare_preview(path, index, profile, chars, target)
+                ready = prepare_preview(path, index, profile, chars, target, size=size)
             except FontAlloyError:
                 ready = False
             if not ready:

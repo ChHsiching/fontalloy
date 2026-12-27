@@ -82,31 +82,42 @@ def parse_chars(chars: str) -> list[int]:
     return points
 
 
-def _preview_source(job: dict[str, Any]) -> TTFont:
-    if job["chars"]:
-        from fontalloy_core.load import load_face
-        from fontalloy_core.recipe import FontRef
+def parse_size(em: str, scale: str, chars: list[int]) -> tuple[int, float] | None:
+    if not em and not scale:
+        return None
+    upem, k = int(em), float(scale)
+    if not chars or not 16 <= upem <= 16384 or not 0 < k <= 65535:
+        raise ValueError
+    return upem, k
 
-        return load_face(
-            FontRef(path=Path(job["path"]), face=job["index"]), role="preview"
-        ).font
-    return TTFont(
+
+def _preview_source(job: dict[str, Any]) -> TTFont:
+    # The default TrueType outlines already live in glyf. Do not instance
+    # a whole variable CJK font every time the user turns the page.
+    font = TTFont(
         job["path"], fontNumber=job["index"], lazy=True,
-        recalcBBoxes=False, recalcTimestamp=False,
+        recalcBBoxes=bool(job["chars"]), recalcTimestamp=False,
     )
+    if not job["chars"] or "CFF2" not in font or "fvar" not in font:
+        return font
+    font.close()
+    from fontalloy_core.load import load_face
+    from fontalloy_core.recipe import FontRef
+
+    return load_face(
+        FontRef(path=Path(job["path"]), face=job["index"]), role="preview"
+    ).font
 
 
 def write_preview(job: dict[str, Any]) -> None:
-    """Worker only. Keep contours and advances in the original em.
+    """Apply the output's raster settings to the paired preview only."""
+    with _preview_source(job) as source:
+        font = source
+        if job.get("size"):
+            from fontalloy_core.graft import normalized_preview
 
-    The renderer already applies the scale and advance of the chosen
-    output slot. The graft also drops glyph instructions and bitmap
-    strikes and uses the base font's smoothing at each pixel size.
-    """
-    with _preview_source(job) as font:
-        font.flavor = None
-        font.recalcTimestamp = False
-        if job["chars"]:
+            font = normalized_preview(source, job["chars"], *job["size"])
+        elif job["chars"]:
             from fontTools.subset import Subsetter
             from fontalloy_core.graft import convert_cff_to_glyf
 
@@ -118,6 +129,8 @@ def write_preview(job: dict[str, Any]) -> None:
             convert_cff_to_glyf(font, lambda: None)
         elif "glyf" in font and has_hints(font):
             font["glyf"].removeHinting()
+        font.flavor = None
+        font.recalcTimestamp = False
         for tag in (*_STRIKES, "hdmx", "LTSH", "VDMX", "DSIG", "gasp"):
             if tag in font:
                 del font[tag]
@@ -133,11 +146,14 @@ def write_preview(job: dict[str, Any]) -> None:
 _lock = Lock()
 
 
-def prepare_preview(path: Path, index: int, profile: str, chars: list[int], out: Path) -> bool:
+def prepare_preview(
+    path: Path, index: int, profile: str, chars: list[int], out: Path,
+    *, size: tuple[int, float] | None = None,
+) -> bool:
     with _lock:
         result = run_worker({
             "command": "preview-raster",
             "path": str(path), "index": index, "profile": profile,
-            "chars": chars, "out": str(out),
+            "chars": chars, "size": size, "out": str(out),
         })
     return result.returncode == 0 and out.is_file()

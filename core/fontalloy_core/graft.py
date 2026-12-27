@@ -229,6 +229,41 @@ def _copy_glyph(
     base["hmtx"][out_name] = (advance, lsb)
 
 
+def normalized_preview(donor: TTFont, chars: Sequence[int], upem: int, k: float) -> TTFont:
+    """Graft just the requested ink. The UI lays out each advance separately.
+
+    Scaling a CSS font size changes the pixels-per-em rounding *before*
+    rasterization. A saved font instead rounds the scaled outline in the
+    base em and always rasterizes at the surrounding text size.
+    """
+    cmap = donor.getBestCmap()
+    names: dict[str, str] = {}
+    reserved = {".notdef"}
+    mapping = {}
+    for cp in chars:
+        if cp in cmap:
+            _collect_with_components(donor, "donor-0", cmap[cp], names, reserved)
+            mapping[cp] = names[cmap[cp]]
+
+    builder = FontBuilder(upem)
+    builder.setupGlyphOrder([".notdef", *names.values()])
+    builder.setupCharacterMap(mapping)
+    builder.setupGlyf({".notdef": TTGlyphPen(None).glyph()}, calcGlyphBounds=False)
+    builder.setupHorizontalMetrics({".notdef": (upem, 0)})
+    units = upem / donor["head"].unitsPerEm
+    for name, target in names.items():
+        _copy_glyph(builder.font, donor, names, name, target, units * k, None)
+    ascent = otRound(donor["hhea"].ascent * units)
+    descent = otRound(donor["hhea"].descent * units)
+    builder.setupHorizontalHeader(ascent=ascent, descent=descent)
+    builder.setupNameTable({"familyName": "FontAlloy Preview", "styleName": "Regular"})
+    builder.setupOS2(sTypoAscender=ascent, sTypoDescender=descent,
+                     usWinAscent=max(0, ascent), usWinDescent=max(0, -descent))
+    builder.setupPost(keepGlyphNames=False)
+    _grow_win_metrics(builder.font, list(names.values()))
+    return builder.font
+
+
 def _scale_glyf_glyph(glyph, scale: float) -> None:
     """Scale one TrueType glyph by ``scale`` about the origin, in place.
 
