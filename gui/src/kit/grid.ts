@@ -200,15 +200,26 @@ export function mountCharGrid(host: HTMLElement): CharGrid {
   let columns = 0;
   let onColumns: ((columns: number) => void) | undefined;
 
-  // Keep offscreen cells addressable (locate, keyboard and selection), but
-  // let the browser defer shaping and laying out their rows until needed.
+  // Chromium can pre-render the entire page with content-visibility:auto.
+  // Bound shaping to the scrollport plus three rows on either side. Keep
+  // the outer boxes addressable for locate, selection and keyboard focus.
+  const nearby = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        entry.target.classList.toggle("deferred", !entry.isIntersecting);
+      }
+    },
+    { root: wrap, rootMargin: "128px 0px" },
+  );
   const placeRows = (): void => {
+    nearby.disconnect();
     const fragment = document.createDocumentFragment();
     for (let start = 0; start < nodes.length; start += columns) {
       const row = document.createElement("div");
       row.className = "kit-grid-row";
       row.append(...nodes.slice(start, start + columns));
       fragment.append(row);
+      nearby.observe(row);
     }
     grid.replaceChildren(fragment);
   };
@@ -258,6 +269,7 @@ export function mountCharGrid(host: HTMLElement): CharGrid {
       return cell;
     });
     if (nodes.length === 0) {
+      nearby.disconnect();
       const empty = document.createElement("div");
       empty.className = "kit-gempty";
       empty.textContent = "当前筛选下没有字符";

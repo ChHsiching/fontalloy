@@ -1882,6 +1882,12 @@
   overflow-clip-margin: 4px;
 }
 
+/* Keep the square itself as a scroll target. The contents can wait
+   until their row approaches the viewport. */
+.kit-grid-row.deferred .kit-cell:not(:focus-within) {
+  content-visibility: hidden;
+}
+
 .kit-cell {
   position: relative;
   aspect-ratio: 1;

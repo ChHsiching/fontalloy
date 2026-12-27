@@ -127,6 +127,27 @@ test.describe("character map", () => {
     }
   });
 
+  test("scrolling paints deferred glyphs without losing cell geometry", async ({ page }) => {
+    const cells = page.locator(".charmap-grid .kit-cell");
+    const first = cells.first();
+    const last = cells.last();
+    // Measuring the inner rectangle forces layout even in a skipped subtree.
+    const painted = (cell: typeof cells) =>
+      cell.locator(".ch").evaluate((glyph) => glyph.checkVisibility());
+    for (const [near, far] of [[first, last], [last, first], [first, last]] as const) {
+      await near.scrollIntoViewIfNeeded();
+      await expect(near).toBeInViewport();
+      await expect.poll(() => painted(near)).toBe(true);
+      await expect.poll(() => painted(far)).toBe(false);
+      // The outer cell remains a real scroll target for locate and selection.
+      expect(await far.evaluate((el) => el.getBoundingClientRect().width)).toBeGreaterThan(0);
+    }
+    await pointerClick(page, first);
+    await expect(page.locator("[data-role='char-glyph']")).toHaveText(
+      (await first.getAttribute("data-ch"))!,
+    );
+  });
+
   test("invisible codepoints never render as blank cells", async ({ page }) => {
     // Round 5, owner item 1: the prototype's hand-curated blocks contain
     // no control/format/separator/unassigned codepoints — the browsable
