@@ -22,6 +22,8 @@
  *   STRUCTURE (sizes, weights, table lines) stays the consumer's CSS.
  */
 
+import { columns, headings, questions, title } from "./documentText";
+
 /** CSS font stack for one character (the effective merge preview). */
 export type FontResolver = (ch: string) => string;
 
@@ -29,6 +31,7 @@ export type FontResolver = (ch: string) => string;
 export type SpanAttrs = (ch: string) => Record<string, string> | undefined;
 
 export interface SceneContentProps {
+  emphasis?: Partial<Record<600 | 700, SceneContentProps>>;
   /** Resolve the font for each character; default: CJK vs base split. */
   resolveFont?: FontResolver;
   /**
@@ -91,9 +94,9 @@ export const TERMINAL_LINES_FULL: readonly TerminalLine[] = [
   { text: "❯ fontalloy --help", className: "t-p" },
   { text: "  Usage: fontalloy [command] [options]", className: "t-d" },
   { text: "  build     合成字体", className: "t-w" },
-  { text: "  preview   预览合成效果", className: "t-w" },
-  { text: "  export    导出配方文件", className: "t-w" },
-  { text: "  list      列出可用的字体", className: "t-w" },
+  { text: "  serve     启动本地服务", className: "t-w" },
+  { text: "  assets    管理字体目录", className: "t-w" },
+  { text: "  recipes   管理配方文件", className: "t-w" },
 ];
 
 export function buildTerminal(props: SceneContentProps = {}): HTMLElement {
@@ -288,6 +291,8 @@ function spanned(
 export function buildDocument(props: SceneContentProps = {}): HTMLElement {
   const doc = document.createElement("div");
   doc.className = "kit-doc";
+  const semibold = props.emphasis?.[600] ?? props;
+  const bold = props.emphasis?.[700] ?? props;
 
   const richText = (text: string): HTMLElement =>
     spanned(document.createElement("p"), text, props);
@@ -309,7 +314,7 @@ export function buildDocument(props: SceneContentProps = {}): HTMLElement {
 
   // A heading (or any single-run block) on the effective fonts.
   const heading = (tag: string, text: string): HTMLElement =>
-    spanned(document.createElement(tag), text, props);
+    spanned(document.createElement(tag), text, tag === "h2" ? bold : semibold);
 
   // A list whose items render per character; an item's optional bold
   // lead keeps its weight while its characters still resolve.
@@ -321,7 +326,7 @@ export function buildDocument(props: SceneContentProps = {}): HTMLElement {
       const li = document.createElement("li");
       if (item.lead !== undefined) {
         li.appendChild(
-          spanned(document.createElement("strong"), item.lead, props),
+          spanned(document.createElement("strong"), item.lead, bold),
         );
       }
       spanned(li, item.text, props);
@@ -340,7 +345,7 @@ export function buildDocument(props: SceneContentProps = {}): HTMLElement {
     const thead = document.createElement("thead");
     const headRow = document.createElement("tr");
     for (const cell of head) {
-      headRow.appendChild(spanned(document.createElement("th"), cell, props));
+      headRow.appendChild(spanned(document.createElement("th"), cell, semibold));
     }
     thead.appendChild(headRow);
     tableEl.appendChild(thead);
@@ -361,31 +366,31 @@ export function buildDocument(props: SceneContentProps = {}): HTMLElement {
     return doc;
   }
 
-  doc.appendChild(heading("h2", "FontAlloy 使用指南"));
+  doc.appendChild(heading("h2", title));
   doc.appendChild(
     richText(
       "把英文编程字体和优秀的中文字体合成为一个字体，让终端和编辑器里的中文不再依赖字体回退。",
     ),
   );
-  doc.appendChild(heading("h3", "快速开始"));
+  doc.appendChild(heading("h3", headings.start));
   doc.appendChild(
     list([
       { text: "在左侧选择英文字体和中文字体" },
       { text: "勾选需要补充的文字范围" },
       { text: "在字符表中微调单个字符的来源" },
-      { text: "点击「合成字体」生成并安装" },
+      { text: "点击「合成字体」，保存后打开文件检查效果" },
     ]),
   );
-  doc.appendChild(heading("h3", "命令行"));
+  doc.appendChild(heading("h3", headings.cli));
   doc.appendChild(
     codeBlock(
-      "fontalloy build --base JetBrainsMono --cjk MapleMonoCN\nfontalloy export recipe.yaml",
+      "fontalloy build --help\nfontalloy build recipe.yaml",
     ),
   );
-  doc.appendChild(heading("h3", "支持的语言"));
+  doc.appendChild(heading("h3", headings.languages));
   doc.appendChild(
     table(
-      ["语言", "字符数", "来源"],
+      columns,
       [
         ["简体中文", "6,765", "fc-lang zh_cn.orth"],
         ["繁体中文", "13,063", "fc-lang zh_tw.orth"],
@@ -400,21 +405,15 @@ export function buildDocument(props: SceneContentProps = {}): HTMLElement {
   );
   doc.appendChild(quote);
   if (props.full) {
-    doc.appendChild(heading("h3", "Nerd Font 图标"));
+    doc.appendChild(heading("h3", headings.icons));
     doc.appendChild(
-      richText("合成后的字体包含 Nerd Font 的图标字符，可在终端提示符和状态栏中使用："),
+      richText("如果源字体含有 Nerd Font 图标，成品可将它们用于终端提示符和状态栏。"),
     );
     doc.appendChild(
       codeBlock("❯ git:(main) ✔  docker: running  ⚡ 99.97%"),
     );
-    doc.appendChild(heading("h3", "常见问题"));
-    doc.appendChild(
-      list([
-        { lead: "中英文宽度不对齐？", text: " 中文默认采用 2:1 宽度比，可在设置中调整。" },
-        { lead: "某些字缺失？", text: " 两个字体都不包含这些字符，合成时会跳过并在报告中列出。" },
-        { lead: "支持 WOFF2 吗？", text: " 支持，输出格式可选 TTF 或 WOFF2。" },
-      ]),
-    );
+    doc.appendChild(heading("h3", headings.faq));
+    doc.appendChild(list(questions));
   }
   return doc;
 }

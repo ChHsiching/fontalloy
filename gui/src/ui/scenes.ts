@@ -18,6 +18,7 @@ import {
   type SceneKind,
 } from "../kit/sceneCard";
 import type { SceneContentProps } from "../kit/sceneContent";
+import type { PrecedenceDocument } from "../service/client";
 import { formatCp } from "./charmap";
 
 /**
@@ -120,6 +121,17 @@ function isCjkChar(ch: string): boolean {
 function contentProps(): SceneContentProps {
   const picks = previewPicks();
   const doc = liveDocument();
+  return {
+    ...textProps(doc, picks),
+    emphasis: Object.fromEntries(Object.entries(doc?.samples ?? {}).map(
+      ([weight, sample]) => [weight, textProps(sample, picks)],
+    )),
+  };
+}
+
+function textProps(
+  doc: PrecedenceDocument | null, picks: ReturnType<typeof previewPicks>,
+): SceneContentProps {
   return {
     customText: store.get().customPreview || undefined,
     glyphStyle: (ch) => doc && doc.preview

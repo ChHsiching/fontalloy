@@ -173,6 +173,7 @@ export interface PrecedenceRun {
 
 /** `POST /precedence-resolve` — the effective table as compressed runs. */
 export interface PrecedenceDocument {
+  samples?: Record<string, PrecedenceDocument>;
   preview?: {
     slots: number;
     weight: number;

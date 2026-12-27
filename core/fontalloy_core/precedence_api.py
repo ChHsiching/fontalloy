@@ -24,6 +24,9 @@ Request (all bodies JSON)::
   directory), path#face pins, or catalog ``{family, variant, pattern}``
   mappings resolved against the serve's manifest.
 - ``preview`` optionally selects the regular output slot for a live workspace.
+  Its optional ``samples`` maps heading weights (600 and 700) to the text to
+  resolve at those weights. Only slots distinct from the default return a
+  separate document, restricted to the requested characters.
   Its weight and normalization options follow the recipe. Without it the
   document reports the union of each family's coverage as before.
 - ``rules``/``sets`` are the recipe schema, parsed by the recipe's own
@@ -84,7 +87,7 @@ from pathlib import Path
 from typing import Any
 
 from fontalloy_core.errors import RecipeError
-from fontalloy_core.family_docs import FamilyDocuments
+from fontalloy_core.family_docs import FaceScan, FamilyDocuments
 from fontalloy_core.local_fonts import LocalFonts
 from fontalloy_core.normalize import apply_quote_dash_policy
 from fontalloy_core.preview_matrix import Preview, pick_scans, plan_preview
@@ -101,7 +104,7 @@ from fontalloy_core.precedence import (
     resolve_precedence,
     winner_selection_order,
 )
-from fontalloy_core.recipe import _parse_interval, parse_recipe
+from fontalloy_core.recipe import Recipe, _parse_interval, parse_recipe
 
 #: The request's top-level fields (mirrors the recipe field discipline).
 REQUEST_FIELDS = ("picks", "rules", "sets", "universe", "preview")
@@ -128,6 +131,8 @@ def resolve_document(
     400 response.
     """
     picks, rules_raw, sets_raw, universe, options = _parse_request(body)
+    settings = dict(options or {})
+    samples = settings.pop("samples", {})
 
     # The same validation a build submission goes through — picks,
     # rules, and sets ARE the recipe's fields, parsed by its code.
@@ -137,7 +142,7 @@ def resolve_document(
             "donors": picks.get("donors", []),
             "rules": rules_raw,
             "sets": sets_raw,
-            **(options or {}),
+            **settings,
         },
         root,
     )
@@ -150,6 +155,22 @@ def resolve_document(
 
     groups = pick_scans(recipe, scans or LocalFonts(), catalog)
     preview = plan_preview(recipe, groups) if options is not None else None
+    doc = _resolve_slot(recipe, groups, universe, preview)
+    if preview and preview.slots > 1:
+        for weight, text in samples.items():
+            variant = plan_preview(recipe, groups, requested=int(weight))
+            if (variant.weight, variant.italic) == (preview.weight, preview.italic):
+                continue
+            doc.setdefault("samples", {})[weight] = _resolve_slot(
+                recipe, groups, universe, variant, set(map(ord, text)),
+            )
+    return doc
+
+
+def _resolve_slot(
+    recipe: Recipe, groups: dict[str, list[FaceScan]], universe: tuple[Interval, ...] | None,
+    preview: Preview | None, sample: set[int] | None = None,
+) -> dict[str, Any]:
     if preview is not None:
         groups = {key: [face] for key, face in preview.faces.items()}
     coverages = {
@@ -159,6 +180,9 @@ def resolve_document(
         }
         for key, faces in groups.items()
     }
+    if sample is not None:
+        for covered in coverages.values():
+            covered.intersection_update(sample)
     named_sets = {**BUILTIN_NAMED_SETS, **recipe.named_sets}
     resolution = apply_quote_dash_policy(
         resolve_precedence(recipe.rules, coverages=coverages, named_sets=named_sets),
@@ -221,9 +245,14 @@ def _parse_request(
         )
     options = body.get("preview")
     if options is not None and (
-        not isinstance(options, dict) or set(options) - {"weight_mode", "normalization"}
+        not isinstance(options, dict) or set(options) - {"weight_mode", "normalization", "samples"}
     ):
-        raise RecipeError("preview accepts only 'weight_mode' and 'normalization'")
+        raise RecipeError("preview accepts only 'weight_mode', 'normalization' and 'samples'")
+    samples = (options or {}).get("samples", {})
+    if not isinstance(samples, dict) or set(samples) - {"600", "700"} or any(
+        not isinstance(text, str) for text in samples.values()
+    ):
+        raise RecipeError("preview.samples must map heading weights ('600' or '700') to text")
     return (
         picks,
         body.get("rules"),

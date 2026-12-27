@@ -1,4 +1,4 @@
-"""Plan the workspace's regular face from the same inputs as a build."""
+"""Plan workspace text faces from the same inputs as a build."""
 
 from __future__ import annotations
 
@@ -88,8 +88,10 @@ def pick_scans(
     return picks
 
 
-def plan_preview(recipe: Recipe, picks: dict[str, list[FaceScan]]) -> Preview:
-    """Match the regular output slot, including borrowed containers."""
+def plan_preview(
+    recipe: Recipe, picks: dict[str, list[FaceScan]], *, requested: int = 400,
+) -> Preview:
+    """Match an output slot, then apply the build's borrowing rules to it."""
     pools: dict[str, list[FaceInfo]] = {}
     lookup = {}
     for key, group in picks.items():
@@ -106,7 +108,13 @@ def plan_preview(recipe: Recipe, picks: dict[str, list[FaceScan]]) -> Preview:
         union=recipe.base.face is None and recipe.weight_mode != "base",
         donor_only=recipe.weight_mode == "donor",
     )
-    weight, italic = min(slots, key=lambda s: (s[1], abs(s[0] - 400), s[0]))
+    # Headings request an emphasized face. As when displaying the saved
+    # family, try heavier faces before falling back to a lighter one.
+    def rank(slot: tuple[int, bool]) -> tuple[bool, bool, int, int]:
+        weight, italic = slot
+        return (italic, requested > 500 and weight < requested, abs(weight - requested), weight)
+
+    weight, italic = min(slots, key=rank)
     selected = {
         key: lookup[id(nearest_info(group, weight, italic))]
         for key, group in pools.items()

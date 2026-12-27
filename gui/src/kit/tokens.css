@@ -236,6 +236,7 @@ select {
 /* ---------- scene chrome: code editor ---------- */
 
 .kit-code {
+  font-synthesis: none;
   font-size: 13px;
   line-height: 1.8;
   border-radius: 9px;

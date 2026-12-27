@@ -67,8 +67,9 @@ def build(path, family, style, weight, ranges):
     for start, end in ranges:
         for cp in range(start, end + 1):
             name = "uni%04X" % cp
-            glyphs[name] = box(40, 0, 560, 700)
-            metrics[name] = (600, 40)
+            width = 820 if weight == 700 else 600
+            glyphs[name] = box(40, 0, width - 40, 700)
+            metrics[name] = (width, 40)
             cmap[cp] = name
     b = FontBuilder(unitsPerEm=1000, isTTF=True)
     b.setupGlyphOrder(list(glyphs))
@@ -86,7 +87,8 @@ def build(path, family, style, weight, ranges):
 latin = [(${LATIN_RANGE[0]}, ${LATIN_RANGE[1]})]
 cjk = [${CJK_RANGES.map(([a, b]) => `(${a}, ${b})`).join(", ")}]
 build(out / "SceneParityMono-Regular.ttf", "Scene Parity Mono", "Regular", 400, latin)
-build(out / "SceneParityMono-Bold.ttf", "Scene Parity Mono", "Bold", 700, latin)
+# The title's first Han character exists in the base's bold face only.
+build(out / "SceneParityMono-Bold.ttf", "Scene Parity Mono", "Bold", 700, latin + [(0x4F7F, 0x4F7F)])
 build(out / "LXGWWenKai-Regular.ttf", "Scene Parity Kai", "Regular", 400, latin + cjk)
 print("ok")
 `;
@@ -360,15 +362,35 @@ test("scene parity v2: catalog picks vs synthesized output", async ({ page }) =>
         { timeout: 30_000 },
       )
       .toBe(true);
-    await page.waitForTimeout(400);
+    const title = (cp: string) => page.locator(`.kit-doc h2 span[data-cp="${cp}"]`).first();
+    const titleWidth = (cp: string) => title(cp).evaluate(async (el) => {
+      const { fontWeight, fontFamily, fontStyle } = getComputedStyle(el);
+      const font = `${fontStyle} ${fontWeight} 100px ${fontFamily}`;
+      await document.fonts.load(font, el.textContent!);
+      const ctx = document.createElement("canvas").getContext("2d")!;
+      ctx.font = font;
+      return Math.round(ctx.measureText(el.textContent!).width);
+    });
+    await expect(title("U+4F7F")).toHaveAttribute("data-winner", "base");
+    await expect(title("U+7528")).toHaveAttribute("data-winner", "donor-0");
+    expect(await titleWidth("U+4F7F")).toBe(82);
+    expect(await titleWidth("U+7528")).toBe(60);
     console.log("[parity] measuring pre");
     const pre = await measure(page);
 
-    // POST: the synthesized output in the CJK slot.
+    // Start with empty picks. The English source must not rescue any
+    // missing or incorrectly selected glyph in the saved collection.
     console.log("[parity] loading merged");
-    await loadViaPath(page, artifact, "cjk");
+    await page.reload();
+    await expect(page.locator(".catalog-screen")).toBeHidden({ timeout: 60_000 });
     await waitForFontsReady(page);
-    await page.waitForTimeout(400);
+    await loadViaPath(page, artifact, "cjk");
+    await pointerClick(page, page.locator(".kit-modebar .kit-mseg button[data-value='scene']"));
+    await expect(title("U+4F7F")).toHaveAttribute("data-winner", "donor-0");
+    await expect(title("U+0046")).toHaveAttribute("data-winner", "donor-0");
+    await waitForFontsReady(page);
+    expect(await titleWidth("U+4F7F")).toBe(82);
+    expect(await titleWidth("U+7528")).toBe(60);
     console.log("[parity] measuring post");
     const post = await measure(page);
 
@@ -396,6 +418,8 @@ test("scene parity v2: catalog picks vs synthesized output", async ({ page }) =>
     expect(pre.cjkFaces).toEqual(["400"]);
     expect(pre.latinFaces).toEqual(["400", "700"]);
     expect(post.cjkFaces).toEqual(["400", "700"]);
+    expect(post.cjkFamily).toContain("sceneparityv2");
+    expect(post.latinFamily).toEqual(post.cjkFamily);
     console.log("ASSERTIONS GREEN");
   } finally {
     await service.dispose();

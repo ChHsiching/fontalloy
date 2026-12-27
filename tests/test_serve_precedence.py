@@ -269,7 +269,9 @@ def test_preview_uses_the_output_slot_and_selected_weight_mode(prec_service, tmp
         ("union", 2, 400, "donor-0"), ("donor", 1, 700, "base")
     ]:
         result = prec_service.post(
-            "/precedence-resolve", {"picks": picks, "preview": {"weight_mode": mode}}
+            "/precedence-resolve", {"picks": picks, "preview": {
+                "weight_mode": mode, "samples": {"700": "\u4e2d"},
+            }}
         )
         assert result.status == 200, result.data
         doc = result.json()
@@ -278,6 +280,20 @@ def test_preview_uses_the_output_slot_and_selected_weight_mode(prec_service, tmp
         assert doc["preview"]["faces"]["base"]["weight"] == weight
         assert doc["preview"]["faces"]["donor-0"]["weight"] == 700
         assert lookup_run(doc["runs"], 0x4E2D)["winner"] == winner
+        heading = doc.get("samples", {}).get("700", doc)
+        assert heading["preview"]["weight"] == 700
+        assert lookup_run(heading["runs"], 0x4E2D)["winner"] == "base"
+        if mode == "union":
+            assert heading["codepoints"] == 1
+        else:
+            assert "samples" not in doc
+
+
+@pytest.mark.parametrize("samples", [{"600": 1}, {"bold": "A"}, ["A"], {"0": "A"}])
+def test_invalid_preview_samples(prec_service, prec_fonts, samples):
+    body = layered_body(prec_fonts)
+    body["preview"] = {"samples": samples}
+    assert prec_service.post("/precedence-resolve", body).status == 400
 
 
 def test_preview_matches_grid_and_punctuation_policy(prec_service, tmp_path):

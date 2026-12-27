@@ -29,6 +29,7 @@ import type { EditorRule } from "./model";
 import { applyRulesToDraft } from "./serialize";
 import { defaultDraft, fontRef, type FontSlot } from "../recipe/model";
 import { synthStore } from "../service/state";
+import { documentSamples } from "../kit/documentText";
 import type { PrecedenceDocument, PrecedenceRun } from "../service/client";
 
 /** The landed-document state the renderers subscribe to. */
@@ -107,9 +108,13 @@ export function glyphStyle(
   if (!run) return;
   const face = doc?.preview?.faces[run.winner];
   if (!face) return;
-  const style: Partial<CSSStyleDeclaration> = {};
-  if (face.weight !== 400) style.fontWeight = String(face.weight);
-  if (face.italic) style.fontStyle = "italic";
+  // Pin even regular weight. Inherited heading styles could otherwise
+  // select a source face that the output matrix excludes.
+  const style: Partial<CSSStyleDeclaration> = {
+    fontWeight: String(face.weight),
+    fontStyle: face.italic ? "italic" : "normal",
+    fontSynthesis: "none",
+  };
   if (inText && run.advance_em !== undefined) {
     style.display = "inline-block";
     style.width = `${run.advance_em / face.scale}em`;
@@ -300,17 +305,21 @@ async function resolvePreview(
   ));
   const doc = result.document;
   if (!slots.loneDonor || !doc) return result;
+  return { ...result, document: asLoneDonor(doc) };
+}
+
+function asLoneDonor(doc: PrecedenceDocument): PrecedenceDocument {
   const face = doc.preview?.faces.base;
   return {
-    ...result,
-    document: {
-      ...doc,
-      fonts: ["donor-0"],
-      runs: doc.runs.map((run) => ({ ...run, winner: "donor-0" })),
-      ...(doc.preview && face ? {
-        preview: { ...doc.preview, faces: { "donor-0": face } },
-      } : {}),
-    },
+    ...doc,
+    fonts: ["donor-0"],
+    runs: doc.runs.map((run) => ({ ...run, winner: "donor-0" })),
+    ...(doc.preview && face ? {
+      preview: { ...doc.preview, faces: { "donor-0": face } },
+    } : {}),
+    ...(doc.samples ? { samples: Object.fromEntries(
+      Object.entries(doc.samples).map(([weight, sample]) => [weight, asLoneDonor(sample)]),
+    ) } : {}),
   };
 }
 
@@ -327,7 +336,7 @@ function bodyFor(
       ...(cjk !== null ? { donors: [fontRef(cjk)] } : {}),
     },
     rules: wire.rules,
-    preview: previewOptions(cjk !== null),
+    preview: { ...previewOptions(cjk !== null), samples: documentSamples },
   };
   if (Object.keys(wire.sets).length > 0) body.sets = wire.sets;
   return body;
