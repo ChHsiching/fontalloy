@@ -841,7 +841,33 @@ function revealCursor(cp: number): void {
   window.requestAnimationFrame(() => {
     if (store.get().selectedCodepoint !== cp) return;
     const cell = activeGrid?.cellAt(String.fromCodePoint(cp));
-    if (cell?.isConnected) cell.scrollIntoView({ block: "center" });
+    if (!cell?.isConnected || !activeGrid) return;
+    const wrap = activeGrid.el;
+    wrap.style.paddingBottom = "";
+    cell.scrollIntoView({ block: "center" });
+
+    // A tall stack of import messages can cover every visible row.
+    // Keep it on the other side of the located cell when space permits.
+    const box = cell.getBoundingClientRect();
+    const frame = wrap.getBoundingClientRect();
+    wrap.dataset.cursorSide = box.left + box.right < frame.left + frame.right ? "left" : "right";
+
+    // The task panel has a fixed corner. Scroll above it or the cards
+    // beside it, leaving room for the last row to clear them as well.
+    const layers = document.querySelectorAll(".kit-msgs:not(:empty), [data-kit-dock]:not([hidden])");
+    let bottom = box.bottom;
+    for (const layer of layers) {
+      const rect = layer.getBoundingClientRect();
+      if (box.right > rect.left && box.left < rect.right && box.top < rect.bottom) {
+        bottom = Math.min(bottom, rect.top - 8);
+      }
+    }
+    const shift = Math.min(box.bottom - bottom, box.top - frame.top - 4);
+    if (shift <= 0) return;
+    if (wrap.scrollTop + shift > wrap.scrollHeight - wrap.clientHeight) {
+      wrap.style.paddingBottom = `${Math.ceil(frame.bottom - bottom)}px`;
+    }
+    wrap.scrollTop += shift;
   });
 }
 
@@ -1078,6 +1104,10 @@ export function mountCharmap(root: HTMLElement): void {
         : pageCountFor(categoryId, livePageSize);
     const safePage = Math.min(Math.max(page, 1), last);
 
+    if (selectedCodepoint === null) {
+      delete grid.el.dataset.cursorSide;
+      grid.el.style.paddingBottom = "";
+    }
     renderChips(categoryId);
     renderToolbar(categoryId, safePage, last, selection);
     // Catalog progress and output edits must not repaint a thousand cells.

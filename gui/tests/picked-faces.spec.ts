@@ -121,11 +121,19 @@ test.describe("preview and output use the same picked faces", () => {
     expect(probes).toBe(2);
   });
 
-  async function upload(page: Page, role: string, files: string | string[]) {
+  async function upload(page: Page, role: string, files: string | string[], clockPaused = false) {
     await pointerClick(page, page.locator(`[data-role="picker-${role}"] .kit-hd`));
     const popup = page.locator(`[data-picker-popup="${role}"]`);
     await expect(popup).toBeVisible();
     await page.locator("input[data-role='font-file']").setInputFiles(files);
+    if (clockPaused) {
+      // Registration yields between faces. Advance only the page clock,
+      // leaving HTTP requests and font loading on their real schedules.
+      await expect.poll(async () => {
+        await page.clock.runFor(32);
+        return popup.isHidden();
+      }, { timeout: 15_000 }).toBe(true);
+    }
     await expect(popup).toBeHidden({ timeout: 15_000 });
     await waitForFontsReady(page);
   }
@@ -747,6 +755,48 @@ test.describe("preview and output use the same picked faces", () => {
     await page.keyboard.press("Escape");
     const faces = await build(page, "ttf");
     expect(faces.map((face) => face.weight)).toEqual([700]);
+  });
+
+  test("locating a cell keeps the entire glyph clear of the import messages", async ({ page }) => {
+    await page.setViewportSize({ width: 960, height: 600 });
+    test.setTimeout(60_000);
+    // Keep the six-second countdown independent of server / CI speed.
+    const now = new Date("2026-01-01T12:00:00Z");
+    await page.clock.install({ time: now });
+    await page.clock.pauseAt(new Date(now.getTime() + 1_000));
+    await upload(page, "en", service.baseFont, true);
+    await upload(page, "cjk", service.donorFont, true);
+    const cards = page.locator(".kit-msgs [data-role='message']");
+    const locate = page.locator(".kit-modebar [data-role='goto']");
+    const checkCell = async (ch: string, code: string, count: number) => {
+      await locate.fill(ch);
+      await locate.press("Enter");
+      await page.clock.runFor(64);
+      const cell = page.locator(`.kit-cell.cur[data-cp='${code}']`);
+      await expect(cell).toBeInViewport({ ratio: 1 });
+      await expect(cards).toHaveCount(count);
+      // A center hit can slip through an 8px gap between two cards.
+      // The edges of the glyph still need to be visible.
+      await expect.poll(() => cell.evaluate((el) => {
+        const box = el.getBoundingClientRect();
+        const stack = document.querySelector(".kit-msgs")!.getBoundingClientRect();
+        return box.bottom <= stack.top || box.left >= stack.right || box.right <= stack.left;
+      }), { timeout: 1_500 }).toBe(true);
+      await pointerClick(page, cell);
+      await expect(page.locator("[data-role='char-code']")).toHaveText(code);
+      await expect(cards).toHaveCount(count);
+      await page.keyboard.press("Escape");
+    };
+    // A lands near the middle. The tilde is on the very last row.
+    await checkCell("A", "U+0041", 2);
+    await checkCell("~", "U+007E", 2);
+    await upload(page, "en", service.donorFont, true);
+    await upload(page, "cjk", service.baseFont, true);
+    await checkCell("A", "U+0041", 4);
+    await checkCell("I", "U+0049", 4);
+    await page.clock.fastForward(6_500);
+    await page.clock.runFor(320);
+    await expect(cards).toHaveCount(0);
   });
 
   test("an upright donor keeps its shape inside an italic output", async ({ page }) => {

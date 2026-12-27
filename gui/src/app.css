@@ -24,6 +24,18 @@ body > .kit-msgs {
   left: min(calc(var(--workspace-rail-width) + 14px), max(14px, 100vw - 374px));
 }
 
+/* A search result needs a clear cell, even in the smallest window
+   with four imports still on screen. Reserve the right corner for
+   an active build and keep the cards clear of the settings rail. */
+body:has(.kit-gw[data-cursor-side]):not(:has([data-kit-dock]:not([hidden]))) > .kit-msgs {
+  max-width: max(280px, calc((100vw - var(--workspace-rail-width)) / 2 - 48px));
+}
+
+body:has(.kit-gw[data-cursor-side="left"]):not(:has([data-kit-dock]:not([hidden]))) > .kit-msgs {
+  left: auto;
+  right: 14px;
+}
+
 @media (max-width: 1060px) {
   body:has(.build-panel:not([hidden])) > .kit-msgs {
     left: 14px;
