@@ -441,6 +441,25 @@ test.describe("action bar rule wiring", () => {
       await expect(cell).toHaveAttribute("data-via", "default");
       await expect(cell).not.toHaveClass(/ov/);
 
+      // The winner is known before the paired face is ready. Check the
+      // actual glyph so a fallback cannot pass on the data attributes.
+      const paintedDonor = async () => {
+        const glyph = cell.locator(".ch");
+        await expect(glyph).toHaveText("、");
+        await glyph.scrollIntoViewIfNeeded();
+        await expect.poll(() => glyph.evaluate((el) => {
+          const style = getComputedStyle(el);
+          const family = style.fontFamily.split(",")[0]!.replace(/["']/g, "");
+          return / Preview \d+$/.test(family) && [...document.fonts].some((face) =>
+            face.family.replace(/["']/g, "") === family && face.status === "loaded"
+            && face.weight === "400" && face.style === "normal",
+          );
+        }), { timeout: 60_000 }).toBe(true);
+        await waitForFontsReady(page);
+        return glyph.screenshot({ animations: "disabled" });
+      };
+      const original = await paintedDonor();
+
       // Assign 全用英文 — the rule must visibly take the group.
       await pointerClick(page, groupButton("全用英文"));
       await expect(page.locator("[data-role='rule-row'][data-kind='group']")).toHaveText(
@@ -491,10 +510,9 @@ test.describe("action bar rule wiring", () => {
         timeout: 60_000,
       });
       await expect(cell).not.toHaveClass(/ov/);
-      // Quiesce before the dispose: killing the serve while a boot-time
-      // probe (the /system-fonts scan) is still in flight would surface
-      // as a browser-level ERR_CONNECTION_RESET and trip the gate.
-      await page.waitForLoadState("networkidle");
+      // A navigation's networkidle can already have fired before undo.
+      // Keep the service alive through the restored preview's paint.
+      expect((await paintedDonor()).equals(original)).toBe(true);
     } finally {
       await catalog.dispose();
     }
