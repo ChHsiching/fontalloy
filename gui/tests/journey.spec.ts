@@ -2364,7 +2364,7 @@ test.describe("user journey", () => {
         }
       });
 
-      await step("J8.3 help popovers open with the verbatim prototype content", async () => {
+      await step("J8.3 help popovers explain the effective settings", async () => {
         // The ?-anchors carry the settings' STORE keys; the popups the
         // kit topic ids. Each topic's TITLE is its own verbatim copy
         // (settingsTopics.ts) — the baseline topic's title names the
@@ -2376,7 +2376,7 @@ test.describe("user journey", () => {
             "什么是基线对齐",
             "baseline",
             "中英文的基线对齐",
-            /中文字和英文字的底边不一定在同一个高度/,
+            /中英文共用一条基线。缩放时保留基线位置.*直接组合.*保留中文字体原有的大小和字宽.*按英文字符宽度缩放.*按中英文字形高度缩放/,
           ],
           [
             "中文字符宽度是什么",
