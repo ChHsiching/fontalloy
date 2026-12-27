@@ -881,6 +881,8 @@ class FamilyDocuments:
 
     def stop(self) -> None:
         self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
 
     def _run(self) -> None:
         """Build every family the sync lands, one pass at a time."""
@@ -1021,10 +1023,12 @@ class FamilyDocuments:
             ],
         }
         try:
-            outcome = run_worker(job)
+            outcome = run_worker(job, stop=self._stop)
         except FontAlloyError as exc:
             outcome = None
             spawn_error = str(exc)
+        if self._stop.is_set():
+            return
         missing = [
             (family, key)
             for family, key in pending

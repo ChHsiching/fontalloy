@@ -12,7 +12,7 @@
 ///    synced faces by URL; the webview never downloads anything. The
 ///    bound URL is read from the sidecar's stdout startup line and
 ///    handed to the frontend through the `serve_url` command (and a
-///    `serve-ready` event); the child is killed on app exit so no
+///    `serve-ready` event); the service stops at stdin EOF so no
 ///    orphaned service survives.
 /// 2. **Local font files with real paths** (ticket #34: paths only,
 ///    never bytes over IPC): the native open dialog (`pick_font_files`)
@@ -84,7 +84,7 @@ struct ShellState {
     /// The bound service URL, set once the startup line arrives.
     serve_url: Mutex<Option<String>>,
     serve_url_changed: Condvar,
-    /// The live sidecar child, killed on app exit.
+    /// Keep the stdin writer alive until the app closes.
     sidecar: Mutex<Option<CommandChild>>,
     /// One-shot destinations for raw uploads, keyed by save ticket.
     saves: saves::Saves,
@@ -377,9 +377,8 @@ fn spawn_sidecar(handle: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let (mut rx, child) = command
-        // The sidecar lifecycle watchdog: if the app dies without a
-        // chance to kill the process tree, the stdin pipe closes and
-        // the service stops itself gracefully (serve's STDIN_WATCH_ENV).
+        // Both a normal close and a shell crash close the stdin pipe.
+        // The service then stops its workers and cleans up its scratch files.
         .env("FONTALLOY_SERVE_STDIN_WATCH", "1")
         .spawn()?;
     let state = handle.state::<ShellState>();
@@ -479,11 +478,11 @@ pub fn run() {
         .expect("error while running tauri application")
         .run(|app, event| {
             if let RunEvent::Exit = event {
-                // Kill the sidecar so no orphaned service survives the app.
+                // Close the supervising pipe. Killing the PyInstaller launcher
+                // here would leave its extraction directory on disk and skip
+                // cleanup of the service's outstanding font jobs.
                 if let Ok(mut guard) = app.state::<ShellState>().sidecar.lock() {
-                    if let Some(child) = guard.take() {
-                        let _ = child.kill();
-                    }
+                    drop(guard.take());
                 }
             }
         });

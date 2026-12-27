@@ -272,7 +272,7 @@ class TestDocumentsNeverParseInServe:
         def refuse_allocation(**kwargs):
             raise MemoryError
 
-        def failed_worker(job):
+        def failed_worker(job, *, stop):
             assert len(job["families"]) == 2
             with pytest.raises(MemoryError):
                 font_worker._family_documents(job)

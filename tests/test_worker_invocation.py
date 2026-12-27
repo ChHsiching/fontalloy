@@ -14,6 +14,8 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import tempfile
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -62,7 +64,7 @@ def test_macos_budget_counts_resident_bytes_and_keeps_a_tighter_limit(monkeypatc
 def _capture_spawn(monkeypatch, *, frozen: bool) -> list[list[str]]:
     calls: list[list[str]] = []
 
-    def fake_spawn(argv, limit_mb, timeout):  # noqa: ANN001
+    def fake_spawn(argv, limit_mb, timeout, stop):  # noqa: ANN001
         calls.append(list(argv))
         return quota.WorkerOutcome(returncode=0, stderr_tail="")
 
@@ -126,3 +128,118 @@ def test_entry_sentinel_hidden_from_help():
     assert proc.returncode == 0, (proc.returncode, proc.stderr)
     assert quota.WORKER_SENTINEL not in proc.stdout
     assert quota.WORKER_SENTINEL not in proc.stderr
+
+
+def test_worker_stderr_tail_and_timeout():
+    outcome = quota._spawn_and_wait(
+        [sys.executable, "-c", "import sys; sys.stderr.write('X'*10000+'done'); sys.exit(5)"],
+        512, 10, None,
+    )
+    assert outcome.returncode == 5
+    assert outcome.stderr_tail == "X" * 1996 + "done"
+    with pytest.raises(quota.WorkerError, match="time budget"):
+        quota._spawn_and_wait(
+            [sys.executable, "-c", "import time; time.sleep(60)"], 512, 0.2, None
+        )
+
+
+def test_stopped_service_does_not_spawn_worker(tmp_path, monkeypatch):
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    stop = threading.Event()
+    stop.set()
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("a cancelled job spawned a worker")
+
+    monkeypatch.setattr(subprocess, "Popen", unexpected)
+    with pytest.raises(quota.WorkerError, match="cancelled"):
+        quota.run_worker({"command": "scan-local-files", "paths": []}, stop=stop)
+    assert not list(tmp_path.glob("*.json"))
+
+
+@pytest.fixture
+def slow_worker(monkeypatch):
+    # Only the child workload is replaced. Use the real quota, service
+    # thread, process handles and temporary job and result files.
+    started = threading.Event()
+    children = []
+    spawn = subprocess.Popen
+
+    def slow_scan(argv, **kwargs):
+        assert quota.WORKER_MODULE in argv
+        process = spawn([sys.executable, "-c", "import time; time.sleep(60)"], **kwargs)
+        children.append(process)
+        started.set()
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", slow_scan)
+    try:
+        yield started, children
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+
+
+def test_service_shutdown_reaps_active_local_request(tmp_path, monkeypatch, slow_worker):
+    from http.client import HTTPConnection
+
+    from fontalloy_core.serve import ServeOptions, make_serve_server
+
+    started, children = slow_worker
+    font = tmp_path / "font.ttf"
+    font.write_bytes(b"scan me")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    with make_serve_server(ServeOptions(system_font_dirs=())) as server:
+        listener = threading.Thread(target=server.handle_request)
+        listener.start()
+        client = HTTPConnection("127.0.0.1", server.state.port, timeout=10)
+        try:
+            client.request("POST", "/local-fonts", json.dumps({"paths": [str(font)]}))
+            assert started.wait(10)
+            server.state.cleanup()
+            assert len(children) == 1
+            assert children[0].poll() is not None, "local scan outlived the service"
+            assert not list(tmp_path.glob("*.json"))
+        finally:
+            client.close()
+            listener.join(timeout=5)
+            server.state.cleanup()
+
+
+@pytest.mark.parametrize("system", [True, False], ids=["system", "configured"])
+def test_service_shutdown_reaps_slow_scan_and_preserves_cache(
+    tmp_path, monkeypatch, system, slow_worker,
+):
+    from fontalloy_core.serve import ServeOptions, ServeState
+
+    (tmp_path / "font.ttf").write_bytes(b"scan me")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    state = ServeState(ServeOptions(
+        system_font_dirs=(tmp_path,) if system else (),
+        font_dirs=() if system else (tmp_path,),
+        system_cache_dir=tmp_path,
+        fonts_cache_dir=tmp_path,
+    ), port=0, recipe_root=tmp_path)
+    cache = state._system_cache_file if system else state._fonts_cache_file
+    cache.write_bytes(b"previous cache")
+    started, children = slow_worker
+    read = state.system_fonts_document if system else state.fonts_document
+    try:
+        read()
+        assert started.wait(10)
+        state.cleanup()
+        assert state.stop.is_set()
+        assert len(children) == 1
+        assert children[0].poll() is not None, "the font scan outlived the service"
+        assert cache.read_bytes() == b"previous cache"
+        assert list(tmp_path.glob("*.json")) == [cache], "temporary scan files leaked"
+        read()
+        assert len(children) == 1
+    finally:
+        state.stop.set()
+        for thread in (state._system_thread, state._fonts_thread):
+            if thread is not None:
+                thread.join(timeout=5)
+        state.cleanup()

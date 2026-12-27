@@ -38,6 +38,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -125,6 +126,7 @@ def scan_font_dirs(
     *,
     previous: FontsScanResult | None = None,
     cache_file: Path | None = None,
+    stop: threading.Event | None = None,
 ) -> FontsScanResult:
     """Scan ``dirs`` into faces, incrementally against ``previous``.
 
@@ -168,7 +170,7 @@ def scan_font_dirs(
         to_parse.append(path_str)
 
     if to_parse:
-        for path_str, rows in _parse_files(to_parse).items():
+        for path_str, rows in _parse_files(to_parse, stop).items():
             if rows is None:  # the worker could not deliver a verdict
                 skipped.append(Path(path_str))
                 continue
@@ -189,12 +191,15 @@ def scan_font_dirs(
     result = FontsScanResult(
         faces=tuple(faces), skipped=tuple(skipped), fingerprints=prints
     )
-    if cache_file is not None:
+    # A cancelled batch has no verdict. Preserve any previous cache.
+    if cache_file is not None and (stop is None or not stop.is_set()):
         save_cache(cache_file, result)
     return result
 
 
-def _parse_files(path_strs: list[str]) -> dict[str, list[list[Any]] | None]:
+def _parse_files(
+    path_strs: list[str], stop: threading.Event | None
+) -> dict[str, list[list[Any]] | None]:
     """Parse files in the quota'd worker; per file its face rows, or
     None when no verdict could be produced (a skip)."""
     from fontalloy_core.errors import FontAlloyError
@@ -211,7 +216,7 @@ def _parse_files(path_strs: list[str]) -> dict[str, list[list[Any]] | None]:
     handle.close()
     job = {"command": "scan-font-dirs", "paths": path_strs, "out": str(out)}
     try:
-        run_worker(job)
+        run_worker(job, stop=stop)
         document = json.loads(out.read_text(encoding="utf-8"))
     except (FontAlloyError, OSError, ValueError):
         return {path: None for path in path_strs}

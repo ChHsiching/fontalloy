@@ -43,6 +43,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 import time
 import urllib.parse
 from dataclasses import dataclass
@@ -401,6 +402,7 @@ def scan_system_fonts(
     *,
     previous: ScanResult | None = None,
     cache_file: Path | None = None,
+    stop: threading.Event | None = None,
 ) -> ScanResult:
     """Scan ``dirs`` into faces, incrementally against ``previous``.
 
@@ -434,7 +436,7 @@ def scan_system_fonts(
         to_parse.append(path_str)
 
     if to_parse:
-        for path_str, rows in _parse_files(to_parse).items():
+        for path_str, rows in _parse_files(to_parse, stop).items():
             for row in rows or ():
                 faces.append(
                     SystemFace(
@@ -454,12 +456,15 @@ def scan_system_fonts(
                 )
 
     result = ScanResult(faces=tuple(faces), fingerprints=prints)
-    if cache_file is not None:
+    # A cancelled batch has no verdict. Preserve any previous cache.
+    if cache_file is not None and (stop is None or not stop.is_set()):
         save_cache(cache_file, result)
     return result
 
 
-def _parse_files(path_strs: list[str]) -> dict[str, list[dict[str, Any]]]:
+def _parse_files(
+    path_strs: list[str], stop: threading.Event | None
+) -> dict[str, list[dict[str, Any]]]:
     """Parse files in the quota'd worker; per file its face rows ([]s
     for files that produced nothing, whatever the reason)."""
     import tempfile
@@ -478,7 +483,7 @@ def _parse_files(path_strs: list[str]) -> dict[str, list[dict[str, Any]]]:
     handle.close()
     job = {"command": "scan-system-files", "paths": path_strs, "out": str(out)}
     try:
-        run_worker(job)
+        run_worker(job, stop=stop)
         document = json.loads(out.read_text(encoding="utf-8"))
     except (FontAlloyError, OSError, ValueError):
         return {path: [] for path in path_strs}

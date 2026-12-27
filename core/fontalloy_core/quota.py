@@ -53,6 +53,11 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
@@ -125,10 +130,45 @@ class WorkerOutcome:
         return False
 
 
+_request_stop: ContextVar[threading.Event | None] = ContextVar("request_stop", default=None)
+
+
+class WorkerRequests:
+    """Drain in-flight preview and local scan work, excluding idle HTTP clients.
+
+    A single request can run several workers behind shared caches and
+    locks. Scope cancellation to that request without adding a service
+    object to cache keys. Include the callers' temporary file cleanup.
+    """
+
+    def __init__(self, stop: threading.Event) -> None:
+        self._stop = stop
+        self._condition = threading.Condition()
+        self._pending = 0
+
+    @contextmanager
+    def track(self) -> Iterator[None]:
+        with self._condition:
+            self._pending += 1
+        token = _request_stop.set(self._stop)
+        try:
+            yield
+        finally:
+            _request_stop.reset(token)
+            with self._condition:
+                self._pending -= 1
+                self._condition.notify_all()
+
+    def drain(self) -> None:
+        with self._condition:
+            self._condition.wait_for(lambda: self._pending == 0, timeout=5)
+
+
 def run_worker(
     job: dict[str, Any],
     *,
     timeout: float | None = None,
+    stop: threading.Event | None = None,
 ) -> WorkerOutcome:
     """Run one job in the quota'd worker child and wait for it.
 
@@ -140,6 +180,8 @@ def run_worker(
     dedicated errors below. Raises :class:`QuotaBreachError` /
     :class:`WorkerError` only for the spawn/wait itself.
     """
+    if stop is None:
+        stop = _request_stop.get()
     limit_mb = quota_mb()
     handle = tempfile.NamedTemporaryFile(
         "w", encoding="utf-8", suffix=".json", prefix="fontalloy-worker-", delete=False
@@ -158,7 +200,7 @@ def run_worker(
         else:
             argv = [sys.executable, "-m", WORKER_MODULE, handle.name]
         try:
-            outcome = _spawn_and_wait(argv, limit_mb, timeout)
+            outcome = _spawn_and_wait(argv, limit_mb, timeout, stop)
         except (OSError, subprocess.SubprocessError) as exc:
             raise WorkerError(f"could not run the font worker: {exc}") from exc
     finally:
@@ -219,14 +261,14 @@ def limit_darwin_worker(limit_mb: int) -> None:
 
 
 def _spawn_and_wait(
-    argv: list[str], limit_mb: int, timeout: float | None
+    argv: list[str], limit_mb: int, timeout: float | None, stop: threading.Event | None
 ) -> WorkerOutcome:
-    """Spawn the child under the quota and wait for it (platform split)."""
-    deadline_timeout = DEFAULT_TIMEOUT_SECONDS if timeout is None else timeout
-    if os.name == "nt":
-        return _spawn_and_wait_windows(argv, limit_mb, deadline_timeout)
+    """Reap the child on shutdown, quota setup failure or timeout."""
+    if stop is not None and stop.is_set():
+        raise WorkerError("worker cancelled during shutdown")
+    budget = DEFAULT_TIMEOUT_SECONDS if timeout is None else timeout
     popen_kwargs: dict[str, Any] = {}
-    if sys.platform != "darwin":
+    if os.name != "nt" and sys.platform != "darwin":
         import resource
 
         def _limit() -> None:  # runs in the child, before exec
@@ -234,72 +276,48 @@ def _spawn_and_wait(
             resource.setrlimit(resource.RLIMIT_AS, (byte_limit, byte_limit))
 
         popen_kwargs["preexec_fn"] = _limit  # noqa: PLW1509
-    process = subprocess.Popen(
-        argv,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        **popen_kwargs,
-    )
-    try:
-        _stdout, stderr = process.communicate(timeout=deadline_timeout)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.communicate()
-        raise WorkerError(
-            f"worker exceeded its {deadline_timeout:.0f}s time budget and "
-            "was killed (the quota holds memory, not time)"
-        ) from None
-    tail = (stderr or b"").decode("utf-8", errors="replace")[-2000:]
-    return WorkerOutcome(returncode=process.returncode, stderr_tail=tail)
 
-
-def _spawn_and_wait_windows(
-    argv: list[str], limit_mb: int, deadline_timeout: float
-) -> WorkerOutcome:
-    """The Windows split — no piped stdio anywhere.
-
-    The r31v4 root cause: the frozen worker's embedded interpreter
-    probes its standard streams while it initializes, and against a
-    PIPE pair drained by ``communicate()`` that probe wedged for real —
-    a whole-catalog batch sat ninety minutes at zero CPU inside
-    fflush/SetFilePointerEx over the stderr pipe while communicate's
-    reader-thread joins outlived its own timeout, so neither side ever
-    noticed. Here the worker's chatter goes to a TEMP FILE (the
-    classification only ever reads its tail), stdin is null, and the
-    wait is ``wait(timeout)`` — a plain handle wait whose deadline
-    always fires. Results already travel as files, never pipes.
-    """
+    # A frozen Windows worker can wedge while probing piped stdio.
+    # Results already use files. Keep diagnostics on disk and use the
+    # same bounded process wait on all platforms, with no reader threads.
     with tempfile.TemporaryFile() as chatter:
         process = subprocess.Popen(
             argv,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=chatter,
+            **popen_kwargs,
         )
-        job_handle: Any = None
-        timed_out = False
+        job_handle = None
         try:
-            job_handle = _windows_job_for(
-                process.pid, limit_mb * 1024 * 1024
-            )
-            try:
-                process.wait(timeout=deadline_timeout)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                process.kill()
-                process.wait()
+            if os.name == "nt":
+                job_handle = _windows_job_for(process.pid, limit_mb * 1024 * 1024)
+            deadline = time.monotonic() + budget
+            while True:
+                if stop is not None and stop.is_set():
+                    raise WorkerError("worker cancelled during shutdown")
+                remaining = max(0.0, deadline - time.monotonic())
+                try:
+                    process.wait(timeout=remaining if stop is None else min(remaining, 0.2))
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        raise WorkerError(
+                            f"worker exceeded its {budget:.0f}s time budget and was killed "
+                            "(the quota holds memory, not time)"
+                        ) from None
+        except BaseException:
+            process.kill()
+            process.wait()
+            raise
         finally:
             if job_handle is not None:
                 import ctypes
 
                 ctypes.windll.kernel32.CloseHandle(job_handle)  # type: ignore[attr-defined]
-        chatter.seek(0)
+        size = chatter.seek(0, os.SEEK_END)
+        chatter.seek(max(0, size - 8000))
         tail = chatter.read().decode("utf-8", errors="replace")[-2000:]
-    if timed_out:
-        raise WorkerError(
-            f"worker exceeded its {deadline_timeout:.0f}s time budget and "
-            "was killed (the quota holds memory, not time)"
-        ) from None
     return WorkerOutcome(returncode=process.returncode, stderr_tail=tail)
 
 

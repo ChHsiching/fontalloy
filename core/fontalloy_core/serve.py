@@ -108,6 +108,7 @@ from fontalloy_core.load import aggregate_families
 from fontalloy_core.local_fonts import FONT_SUFFIXES, LocalFonts, extract_face
 from fontalloy_core.precedence_api import resolve_document
 from fontalloy_core.preview_raster import PreviewBases
+from fontalloy_core.quota import WorkerRequests
 from fontalloy_core.recipe import Recipe, parse_recipe
 from fontalloy_core.stars import StarsCache
 from fontalloy_core.systemfonts import (
@@ -317,6 +318,7 @@ class ServeState:
         self.recipe_root = recipe_root
         self.lock = threading.Lock()
         self.stop = threading.Event()
+        self.worker_requests = WorkerRequests(self.stop)
         self.jobs: dict[str, BuildJob] = {}
         self._queue: queue.Queue[BuildJob] = queue.Queue()
         self.catalog: Catalog | None = self._load_catalog(options.manifest)
@@ -598,10 +600,16 @@ class ServeState:
         self._remove_dir(build_dir)
 
     def cleanup(self) -> None:
-        """Remove every scratch directory the service created."""
+        """Stop background scans before removing the service's scratch files."""
+        self.stop.set()
         with self.lock:
+            scans = (self._system_thread, self._fonts_thread)
             dirs = list(self._created_dirs)
             self._created_dirs.clear()
+        self.worker_requests.drain()
+        for scan in scans:
+            if scan is not None:
+                scan.join(timeout=5)
         for path in dirs:
             self._remove_dir(path)
         if self._owns_root:
@@ -699,7 +707,7 @@ class ServeState:
 
     def _ensure_system_scan_started(self) -> None:
         """Start the scan thread at most once, at the first touch."""
-        if self._system_thread is None and self._system_dirs:
+        if not self.stop.is_set() and self._system_thread is None and self._system_dirs:
             self._system_thread = threading.Thread(
                 target=self._scan_system_fonts, name="system-fonts", daemon=True
             )
@@ -716,7 +724,10 @@ class ServeState:
             self._system_dirs,
             previous=previous,
             cache_file=self._system_cache_file,
+            stop=self.stop,
         )
+        if self.stop.is_set():
+            return
         with self.lock:
             self._system_result = result
             self._system_ready = True
@@ -731,8 +742,8 @@ class ServeState:
         coverage — the semantics the frontend used to compute
         page-side) and every face carries its byte-source ``href``.
         """
-        self._ensure_system_scan_started()
         with self.lock:
+            self._ensure_system_scan_started()
             ready = self._system_ready
             result = self._system_result
         faces = result.faces if result else ()
@@ -808,7 +819,7 @@ class ServeState:
 
     def _ensure_fonts_scan_started(self) -> None:
         """Start the scan thread at most once, at the first touch."""
-        if self._fonts_thread is None and self.options.font_dirs:
+        if not self.stop.is_set() and self._fonts_thread is None and self.options.font_dirs:
             self._fonts_wake = threading.Event()
             self._fonts_wake.set()  # the first scan runs immediately
             self._fonts_thread = threading.Thread(
@@ -837,7 +848,10 @@ class ServeState:
             self.options.font_dirs,
             previous=previous,
             cache_file=self._fonts_cache_file,
+            stop=self.stop,
         )
+        if self.stop.is_set():
+            return
         with self.lock:
             self._fonts_result = result
             self._fonts_ready = True
@@ -870,8 +884,8 @@ class ServeState:
         frontend storage layer, dead since 8849488 and removed from
         real catalogs in the r31v3 cleanup.)
         """
-        self._ensure_fonts_scan_started()
         with self.lock:
+            self._ensure_fonts_scan_started()
             ready = self._fonts_ready
             result = self._fonts_result
         if result is not None and fingerprints_of(self.options.font_dirs) != (
@@ -1308,7 +1322,8 @@ class _ServeHandler(BaseHTTPRequestHandler):
             self._send_error(400, f"submission is not valid JSON: {exc}")
             return
         try:
-            document = self.state.precedence_resolve(data)
+            with self.state.worker_requests.track():
+                document = self.state.precedence_resolve(data)
         except FontAlloyError as exc:
             self._send_error(400, str(exc))
             return
@@ -1366,7 +1381,8 @@ class _ServeHandler(BaseHTTPRequestHandler):
             self._send_error(400, f"submission is not valid JSON: {exc}")
             return
         try:
-            document = self.state.local_fonts.scan_document(data)
+            with self.state.worker_requests.track():
+                document = self.state.local_fonts.scan_document(data)
         except FontAlloyError as exc:
             self._send_error(400, str(exc))
             return
@@ -1433,9 +1449,8 @@ class _ServeHandler(BaseHTTPRequestHandler):
             self._send_error(500, f"the upload could not be stored: {exc}")
             return
         try:
-            document = self.state.local_fonts.scan_document(
-                {"paths": [str(target)]}
-            )
+            with self.state.worker_requests.track():
+                document = self.state.local_fonts.scan_document({"paths": [str(target)]})
         except FontAlloyError as exc:
             self._remove_quietly(target)
             self._send_error(400, str(exc))
@@ -1533,7 +1548,10 @@ class _ServeHandler(BaseHTTPRequestHandler):
             self._send_error(400, "invalid preview raster settings")
             return
         key = hashlib.sha256(f"{graft}:{selection}:{size}".encode()).hexdigest()
-        with tempfile.TemporaryDirectory(prefix="fontalloy-preview-") as folder:
+        with (
+            self.state.worker_requests.track(),
+            tempfile.TemporaryDirectory(prefix="fontalloy-preview-") as folder,
+        ):
             target = Path(folder) / "preview.sfnt"
             try:
                 ready = prepare_preview(path, index, profile, chars, target, size=size, base=base)
