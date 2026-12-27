@@ -82,7 +82,7 @@ function computeStats(state: AppState, picks: PickRefs): LiveStats {
   }
 
   const hasPick = picks.base !== null || picks.donor !== null;
-  const missing = hasPick ? missingCodepoints() : [];
+  const missing = hasPick ? missingCodepoints().count : 0;
   const doc = hasPick ? liveDocument() : null;
 
   let en = 0;
@@ -110,9 +110,9 @@ function computeStats(state: AppState, picks: PickRefs): LiveStats {
       adjusted = countIntervals(intersectIntervals(universe, changed));
     }
   }
-  const total = hasPick ? en + cjk + missing.length : 0;
+  const total = hasPick ? en + cjk + missing : 0;
   const pct = total > 0 ? ((100 * (en + cjk)) / total).toFixed(2) : "0.00";
-  const stats = { total, en, cjk, adjusted, missing: missing.length, coveragePct: pct };
+  const stats = { total, en, cjk, adjusted, missing, coveragePct: pct };
   statsMemo = { signature, stats };
   return stats;
 }

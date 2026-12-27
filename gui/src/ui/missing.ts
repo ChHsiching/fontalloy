@@ -19,15 +19,15 @@
  *
  * Ticket #36: the coverage is the serve's run-length interval data on
  * the picks' records — interval subtraction over the universe, never a
- * page-side cmap parse. The paged view materializes the gap runs once
- * per picks change (memoized).
+ * page-side cmap parse. Only the visible page needs individual codepoints.
  */
 
 import type { LoadedFont } from "../state";
 import { previewPicks } from "../precedence/document";
 import { BROWSE_UNIVERSE } from "../unicode/universe";
 import {
-  materializeIntervals,
+  countIntervals,
+  type CpIntervals,
   subtractIntervals,
   unionIntervals,
 } from "../unicode/intervalMath";
@@ -41,32 +41,31 @@ export {
 /** The synthetic category id of the missing view (not a unicode block). */
 export const MISSING_CATEGORY_ID = "missing";
 
-/** The memoized missing list (recomputed when the picks change). */
+type Gaps = { intervals: CpIntervals; count: number };
 let memo: {
   base: LoadedFont["intervals"] | undefined;
   donor: LoadedFont["intervals"] | undefined;
-  missing: number[];
+  missing: Gaps;
 } | null = null;
 
 /**
  * Every visible codepoint of the browsable universe that NO picked
  * font covers (ascending; empty until at least one pick exists).
  */
-export function missingCodepoints(): number[] {
+export function missingCodepoints(): Gaps {
   const picks = previewPicks();
   const base = picks.base?.intervals;
   const donor = picks.donor?.intervals;
   if (memo && memo.base === base && memo.donor === donor) return memo.missing;
 
-  let missing: number[] = [];
+  let intervals: CpIntervals = [];
   if (picks.base !== null || picks.donor !== null) {
     // The covered side: whatever is picked (one or both), as merged
     // interval runs; the gap is the universe minus that union.
     const covered = unionOf([picks.base, picks.donor]);
-    missing = materializeIntervals(
-      subtractIntervals(BROWSE_UNIVERSE, covered),
-    );
+    intervals = subtractIntervals(BROWSE_UNIVERSE, covered);
   }
+  const missing = { intervals, count: countIntervals(intervals) };
   memo = { base, donor, missing };
   return missing;
 }

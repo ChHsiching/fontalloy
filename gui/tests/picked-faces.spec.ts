@@ -126,6 +126,37 @@ test.describe("preview and output use the same picked faces", () => {
     }>;
   }
 
+  test("changing fonts updates the same visible cells without stale winners or labels", async ({ page }) => {
+    const animations = await page.evaluateHandle(() => {
+      const cells = new Set<EventTarget>();
+      document.addEventListener("transitionrun", (e) => {
+        if (e.target instanceof Element && e.target.matches(".kit-cell")) cells.add(e.target);
+      });
+      return cells;
+    });
+    const cell = page.locator('.kit-grid [data-cp="U+0052"]');
+    const original = await cell.elementHandle();
+    await upload(page, "en", service.baseFont);
+    await expect(cell).toHaveAttribute("data-winner", "base");
+    const glyph = cell.locator(".ch");
+    await expect(glyph).toHaveText("R");
+
+    await upload(page, "en", service.donorFont);
+    await expect(cell).toHaveAttribute("aria-disabled", "true");
+    await expect(cell).not.toHaveAttribute("data-winner", /.+/);
+    await expect(cell.locator(".cp")).toHaveText("0052");
+    expect(await glyph.evaluate((el) => el.style.fontWeight)).toBe("");
+
+    await upload(page, "en", service.baseFont);
+    await expect(cell).toHaveAttribute("data-winner", "base");
+    await expect(cell).not.toHaveAttribute("aria-disabled", "true");
+    await expect(cell.locator(".cp")).toHaveCount(0);
+    expect(await cell.evaluate((el, first) => el === first, original)).toBe(true);
+    // A pointer can cross a cell. A font change must not animate the whole page.
+    expect(await animations.evaluate((cells) => cells.size)).toBeLessThan(10);
+    await animations.dispose();
+  });
+
   test("choosing a language before the English font keeps the same precedence", async ({ page }) => {
     await upload(page, "cjk", service.donorFont);
     await pointerClick(page, page.locator('[data-role="lang-chip"][data-preset="zh_tw"]'));

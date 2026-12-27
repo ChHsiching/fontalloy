@@ -6,7 +6,7 @@ import {
   pointerClick,
   waitForFontsReady,
 } from "./helpers";
-import { browseUniverseSize, ICON_UNIVERSE } from "../src/unicode/universe";
+import { BROWSE_UNIVERSE, browseUniverseSize, ICON_UNIVERSE } from "../src/unicode/universe";
 
 /**
  * Round 5 — the missing-glyph scope made AUTOMATIC (owner item 4): the
@@ -220,9 +220,18 @@ test.describe("missing glyph scope", () => {
     expect(pageSize).toBeGreaterThan(0);
     expect(pageSize).toBeLessThanOrEqual(1024);
     await expect(page.locator(".kit-grid .kit-cell.miss")).toHaveCount(pageSize);
-    await expect(page.locator("[data-pager-label]")).toContainText(
-      `/${Math.ceil(missing / pageSize)} 页`,
-    );
+    const pages = Math.ceil(missing / pageSize);
+    const label = page.locator("[data-pager-label]");
+    await expect(label).toHaveText(`第 1/${pages} 页`);
+    await pointerClick(page, label);
+    const editor = page.locator("[data-pager-input]");
+    await editor.fill(String(pages));
+    await editor.press("Enter");
+    await expect(label).toHaveText(`第 ${pages}/${pages} 页`);
+    const tail = page.locator(".kit-grid .kit-cell.miss");
+    await expect(tail).toHaveCount(missing - (pages - 1) * pageSize);
+    const last = BROWSE_UNIVERSE.at(-1)![1];
+    await expect(tail.last()).toHaveAttribute("data-cp", "U+" + last.toString(16).toUpperCase());
   });
 
   test("a pending resolution does not tell the user a covered A is missing", async ({ page }) => {

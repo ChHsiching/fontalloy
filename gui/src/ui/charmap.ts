@@ -41,7 +41,7 @@ import {
 import { cssFamily } from "../kit/pickerPopup";
 import { fontDisplayName } from "../fonts/registry";
 import { isIconCodepoint } from "../unicode/universe";
-import { inIntervals, intersectIntervals, subtractIntervals, type CpIntervals } from "../unicode/intervalMath";
+import { inIntervals, intersectIntervals, intervalPage, subtractIntervals, type CpIntervals } from "../unicode/intervalMath";
 import { mountCharPopup, type CharPopupFacts } from "../kit/charPopup";
 import { mountRangePopup } from "../kit/rangePopup";
 import { mountCategoryChips, type CategoryChips } from "../kit/categoryChips";
@@ -875,11 +875,8 @@ export function mountCharmap(root: HTMLElement): void {
    * pointer-down toggles the cell into the selection (the drag paints
    * in the toggled direction — additive when the cell was unselected,
    * subtractive otherwise); shift extends from the anchor instead.
-   * Missing cells never join a selection. Outside the mode a plain
-   * pointer-down sets the cursor and opens the char popup AT the cell —
-   * a synchronous store patch re-renders the grid (replacing the cell
-   * node) before the compatibility click lands, so the popup opens at
-   * pointer-down time, not click time. */
+   * Outside this mode a plain pointer-down sets the cursor and opens
+   * the character popup at the original pointer target. */
   let painting = false;
 
   const cellCodepoint = (target: EventTarget | null): number | null => {
@@ -912,9 +909,7 @@ export function mountCharmap(root: HTMLElement): void {
     // makes the browser drop the held-button state; in 多选 mode the
     // prototype does preventDefault and we follow it there.
     if (!multiMode) {
-      // Position the popup against the LIVE cell first — the store
-      // patch below re-renders the grid synchronously and would detach
-      // the node (its rect then reads as zero).
+      // Anchor the popup before changing the selection.
       charPopup.openAt(cellEl, charFacts(cp));
       store.set({ selectedCodepoint: cp });
       return;
@@ -982,6 +977,7 @@ export function mountCharmap(root: HTMLElement): void {
    *  jump to its category page and set the cursor. */
   const locate = locateQuery;
 
+  let lastGridInputs: unknown[] = [];
   const render = (): void => {
     if (!root.isConnected) {
       painting = false;
@@ -999,20 +995,21 @@ export function mountCharmap(root: HTMLElement): void {
     const missing = missingCodepoints();
     const last =
       categoryId === MISSING_CATEGORY_ID
-        ? Math.max(1, Math.ceil(missing.length / livePageSize))
+        ? Math.max(1, Math.ceil(missing.count / livePageSize))
         : pageCountFor(categoryId, livePageSize);
     const safePage = Math.min(Math.max(page, 1), last);
 
     renderChips(categoryId);
     renderToolbar(categoryId, safePage, last, selection);
-    renderGrid(
-      categoryId,
-      safePage,
-      selectedCodepoint,
-      selection,
-      fonts,
-      missing,
-    );
+    // Catalog progress and output edits must not repaint a thousand cells.
+    const inputs = [
+      categoryId, safePage, livePageSize, showCodepoints, selection, selectedCodepoint,
+      fonts, store.get().selected, missing, liveDocument(),
+    ];
+    if (inputs.some((input, i) => input !== lastGridInputs[i])) {
+      lastGridInputs = inputs;
+      renderGrid(categoryId, safePage, selectedCodepoint, selection, missing);
+    }
     // An OPEN popup refreshes with the re-render: its verdicts read
     // the precedence document, which lands async — the popup must not
     // keep the no-document facts a click-before-landing froze.
@@ -1048,12 +1045,12 @@ export function mountCharmap(root: HTMLElement): void {
         // codepoints no pick covers — computed from the coverages
         // alone, no preset involved (round 5, owner item 4; single pick
         // added round 19).
-        ...(missing.length > 0
+        ...(missing.count > 0
           ? [
               {
                 id: MISSING_CATEGORY_ID,
                 label: "缺失",
-                count: missing.length,
+                count: missing.count,
                 icon: "warn" as IconName,
                 danger: true,
               },
@@ -1235,23 +1232,17 @@ export function mountCharmap(root: HTMLElement): void {
     page: number,
     selectedCodepoint: number | null,
     selection: readonly number[],
-    fonts: ReturnType<typeof store.get>["fonts"],
-    missing: readonly number[] = missingCodepoints(),
+    missing: ReturnType<typeof missingCodepoints>,
   ): void {
     const size =
       categoryId === MISSING_CATEGORY_ID
-        ? missing.length
+        ? missing.count
         : categorySize(categoryId);
     const first = (page - 1) * livePageSize;
     const count = Math.min(livePageSize, size - first);
     const picks = previewPicks();
-    // Round 20 (owner item 1): ONE pick already judges — the grid may
-    // not wait for the pair to mark the gaps (the round-19 plain
-    // preview rendered an icon-less pick's unmapped NF cells as fallback
-    // tofu, exactly the misleading frame the owner rejected). `plain`
-    // stays for the no-pick state — and for the no-document state: a
-    // lone CJK pick (the request's `picks.base` is mandatory) or an
-    // absent serve has no coloring to show yet (ticket #35).
+    // A single pick already judges coverage. Until the resolver answers,
+    // keep cells neutral, with no verdict about missing ink or winners.
     const judged = picks.base !== null || picks.donor !== null;
     const doc = judged ? liveDocument() : null;
     const selectionSet = new Set(selection);
@@ -1267,76 +1258,22 @@ export function mountCharmap(root: HTMLElement): void {
       }
       return null;
     };
-    // The plain preview stack for cells outside the effective preview
-    // (the picked pair first, then the system tail) — the same stack the
-    // pre-repair grid set as --font-preview.
-    const enFamily = fonts.find(
-      (f) => f.cssFamily === store.get().selected.en,
-    )?.cssFamily ?? null;
-    const cjkFamily = fonts.find(
-      (f) => f.cssFamily === store.get().selected.cjk,
-    )?.cssFamily ?? null;
-    const plainStack = [
-      enFamily ? cssFamily(enFamily) : "",
-      cjkFamily ? cssFamily(cjkFamily) : "",
-      '"Segoe UI"',
-      '"Microsoft YaHei"',
-      "monospace",
-    ]
-      .filter(Boolean)
-      .join(",");
+    const reference = '"Segoe UI","Microsoft YaHei",monospace';
+    const pendingStack = [
+      ...[picks.base, picks.donor].flatMap((font) => font ? [cssFamily(font.cssFamily)] : []),
+      reference,
+    ].join(",");
 
     const cells: GridCellData[] = [];
-    // The page's codepoints, assembled BEFORE any cell is built and
-    // pinned ascending (repair round 3, f16): the audit's f16 pair
-    // read the placeholder run (the donor's E000..E00A segment, its
-    // labels then riding the cell's own face — the f9 defect) as a
-    // hoisted "F000..F00A" block grabbing the row head ahead of the
-    // E300..E3E3 run. The upstream enumerations already walk ascending
-    // (a block's curated intervals, the missing view's gap runs); this
-    // sort ENFORCES that contract at the one place cells are ordered,
-    // so no segment — placeholder, icon, or a future interval
-    // declaration — can ever land out of codepoint order. Sorting
-    // already-ascending data is the identity: no behavior change on
-    // the correct path, a hard floor under every other one.
-    const pageCps = Array.from({ length: count }, (_, i) =>
-      categoryId === MISSING_CATEGORY_ID
-        ? missing[first + i]!
-        : nthCodepoint(categoryId, first + i),
-    ).sort((a, b) => a - b);
-    for (let i = 0; i < count; i++) {
-      // The missing view pages its own list: every cell is a dashed
-      // danger cell (no picked font covers it, by construction), the
-      // placeholder glyph and no-fallback rules included.
-      if (categoryId === MISSING_CATEGORY_ID) {
-        const cp = pageCps[i]!;
-        const placeholderFamily = placeholderFamilyOf(cp);
-        cells.push({
-          ch: String.fromCodePoint(cp),
-          state: "none",
-          ...(placeholderFamily !== null ? { placeholderFamily } : {}),
-          ...(placeholderFamily === null && isIconCodepoint(cp)
-            ? { noFallbackGlyph: true }
-            : {}),
-          selected: selectionSet.has(cp),
-          cursor: cp === selectedCodepoint,
-          cp: formatCp(cp),
-        });
-        continue;
-      }
-      const cp = pageCps[i]!;
+    const pageCps = categoryId === MISSING_CATEGORY_ID
+      ? intervalPage(missing.intervals, first, count)
+      : Array.from({ length: count }, (_, i) => nthCodepoint(categoryId, first + i))
+          .sort((a, b) => a - b);
+    const missingView = categoryId === MISSING_CATEGORY_ID;
+    for (const cp of pageCps) {
       const ch = String.fromCodePoint(cp);
-      // The effective merged result: the landed document's run for the
-      // cell, exposed and rendered in the winner's own face (the grid
-      // never lies — issue #18; what it shows is what the build
-      // resolves — ticket #35).
-      const entry = doc !== null ? lookupEntry(doc, cp) : null;
-      const winnerFont = entry ? refFont(entry.winner, picks) : null;
-      if (entry === null && judged && doc !== null) {
-        // Missing, two ways (round 20): a pick maps the codepoint to a
-        // suspected placeholder glyph → the font's own glyph rides the
-        // missing frame; nothing maps it inside the 图标 ranges → no
-        // glyph at all, the codepoint row is the only content.
+      const entry = doc && !missingView ? lookupEntry(doc, cp) : null;
+      if (missingView || (entry === null && doc !== null)) {
         const placeholderFamily = placeholderFamilyOf(cp);
         cells.push({
           ch,
@@ -1351,6 +1288,7 @@ export function mountCharmap(root: HTMLElement): void {
         });
         continue;
       }
+      const winnerFont = entry ? refFont(entry.winner, picks) : null;
       cells.push({
         ch,
         state: entry
@@ -1367,7 +1305,7 @@ export function mountCharmap(root: HTMLElement): void {
         glyphStyle: glyphStyle(doc, entry),
         fontFamily: winnerFont
           ? `${cssFamily(winnerFont.cssFamily)}, sans-serif`
-          : plainStack,
+          : judged && !inIntervals(missing.intervals, cp) ? pendingStack : reference,
         cp: formatCp(cp),
         attrs: entry
           ? { winner: entry.winner, via: entry.via, kind: entry.kind }
@@ -1381,7 +1319,6 @@ export function mountCharmap(root: HTMLElement): void {
       onColumns: onGridColumns,
     });
   }
-
 }
 
 export function formatCp(cp: number): string {

@@ -1872,6 +1872,16 @@
   grid-template-columns: repeat(auto-fill, minmax(var(--cell, 40px), 1fr));
 }
 
+.kit-grid-row {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: inherit;
+  column-gap: inherit;
+  content-visibility: auto;
+  contain-intrinsic-block-size: var(--row-height, 40px);
+  overflow-clip-margin: 4px;
+}
+
 .kit-cell {
   position: relative;
   aspect-ratio: 1;
@@ -1885,14 +1895,17 @@
   user-select: none;
   min-width: 0;
   overflow: hidden;
-  transition: border-color 100ms ease-out, background-color 100ms ease-out,
-    transform 150ms var(--spring);
+  /* A font change can flip every cell between covered and missing at
+     once. Animate colors only on the cell the pointer is interacting with. */
+  transition: transform 150ms var(--spring);
 }
 
 /* Hover stays neutral; the accent belongs to the selected state only. */
 .kit-cell:hover {
   border-color: var(--ln2);
   background: var(--sf2);
+  transition: border-color 100ms ease-out, background-color 100ms ease-out,
+    transform 150ms var(--spring);
 }
 
 @media (hover: hover) {
@@ -1936,8 +1949,34 @@
 }
 
 .kit-cell.miss {
+  font-family: "Microsoft YaHei", serif;
   border-style: dashed;
   border-color: var(--dgr);
+}
+
+.kit-cell.miss.sel {
+  border-color: var(--ac);
+  box-shadow: 0 0 0 2px var(--ac);
+}
+
+.kit-cell.miss.sel.cur {
+  box-shadow: 0 0 0 2px var(--ac),
+    inset 0 0 0 2px var(--sf), inset 0 0 0 3px var(--ac);
+}
+
+/* A crossed box distinguishes unmapped icons from the font's own placeholder. */
+.kit-cell[data-nofallback]::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 34%;
+  transform: translate(-50%, -50%);
+  width: 12px;
+  height: 12px;
+  border: 1.5px dashed var(--dgr);
+  border-radius: 3px;
+  background: linear-gradient(to top right, transparent 44%, var(--dgr) 44% 56%, transparent 56%);
+  pointer-events: none;
 }
 
 .kit-cell.miss .ch {
@@ -1954,6 +1993,8 @@
 }
 
 .kit-cell .cp {
+  /* A picked icon or placeholder face may lack the hexadecimal digits. */
+  font-family: system-ui, "Segoe UI", "Microsoft YaHei", sans-serif;
   font-size: 8.5px;
   color: var(--ink3);
   font-variant-numeric: tabular-nums;

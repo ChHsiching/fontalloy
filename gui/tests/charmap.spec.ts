@@ -96,6 +96,37 @@ test.describe("character map", () => {
     await expect(pagerText).toHaveText(`第 ${pages}/${pages} 页`);
   });
 
+  test("resizing preserves square rows and locate brings offscreen glyphs into view", async ({ page }) => {
+    const cells = page.locator(".charmap-grid .kit-cell");
+    const locate = page.locator(".kit-modebar [data-role='goto']");
+    for (const [width, height] of [[1440, 900], [960, 600], [1280, 800]]) {
+      await page.setViewportSize({ width, height });
+      await expect.poll(async () => {
+        const { columns, pageSize } = await gridGeometry(page);
+        return pageSize === Math.floor(1024 / columns) * columns &&
+          await cells.first().evaluate((cell, columns) => {
+            const items = document.querySelectorAll(".charmap-grid .kit-cell");
+            const first = cell.getBoundingClientRect();
+            const right = items[columns - 1]!.getBoundingClientRect();
+            const next = items[columns]!.getBoundingClientRect();
+            return first.width >= 40 && first.width < 45 &&
+              Math.abs(first.height - first.width) < 1 &&
+              first.top === right.top && right.left > first.left &&
+              first.left === next.left && next.top > first.bottom;
+          }, columns);
+      }).toBe(true);
+      await locate.fill("永");
+      await locate.press("Enter");
+      const cell = page.locator('.charmap-grid [data-cp="U+6C38"]');
+      await expect(cell).toHaveClass(/cur/);
+      await expect(cell).toBeInViewport({ ratio: 0.98 });
+      await pointerClick(page, cell);
+      await expect(page.locator("[data-char-popup]")).toContainText("U+6C38");
+      await page.keyboard.press("Escape");
+      await pointerClick(page, page.locator(".kit-cat-g[data-group='all']"));
+    }
+  });
+
   test("invisible codepoints never render as blank cells", async ({ page }) => {
     // Round 5, owner item 1: the prototype's hand-curated blocks contain
     // no control/format/separator/unassigned codepoints — the browsable
