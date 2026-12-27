@@ -1872,6 +1872,11 @@
   grid-template-columns: repeat(auto-fill, minmax(var(--cell, 40px), 1fr));
 }
 
+/* Unassigned cells inherit the reference stack without a per-cell style. */
+.charmap-grid .kit-grid {
+  font-family: "Segoe UI", "Microsoft YaHei", monospace;
+}
+
 .kit-grid-row {
   grid-column: 1 / -1;
   display: grid;

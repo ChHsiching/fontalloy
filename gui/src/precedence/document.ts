@@ -99,6 +99,10 @@ export function previewPicks(): PickRefs {
   return { ...picks, base: supply(picks.base, "base"), donor: supply(picks.donor, "donor-0") };
 }
 
+// Cells share the same immutable face settings across selection changes.
+// Text advances, by contrast, are per run.
+const cellStyles = new WeakMap<object, Partial<CSSStyleDeclaration>>();
+
 /** A donor's ink scales relative to its em. Its advance uses the base em. */
 export function glyphStyle(
   doc: PrecedenceDocument | null,
@@ -108,6 +112,10 @@ export function glyphStyle(
   if (!run) return;
   const face = doc?.preview?.faces[run.winner];
   if (!face) return;
+  if (!inText) {
+    const cached = cellStyles.get(face);
+    if (cached) return cached;
+  }
   // Pin even regular weight. Inherited heading styles could otherwise
   // select a source face that the output matrix excludes.
   const style: Partial<CSSStyleDeclaration> = {
@@ -123,6 +131,7 @@ export function glyphStyle(
   } else if (!inText && face.scale !== 1) {
     style.scale = String(face.scale);
   }
+  if (!inText) cellStyles.set(face, style);
   return style;
 }
 

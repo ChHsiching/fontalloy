@@ -990,8 +990,8 @@ export function mountCharmap(root: HTMLElement): void {
       page,
       selectedCodepoint,
       selection,
-      fonts,
     } = store.get();
+    const { base, donor } = pickRefs();
     const missing = missingCodepoints();
     const last =
       categoryId === MISSING_CATEGORY_ID
@@ -1004,7 +1004,7 @@ export function mountCharmap(root: HTMLElement): void {
     // Catalog progress and output edits must not repaint a thousand cells.
     const inputs = [
       categoryId, safePage, livePageSize, showCodepoints, selection, selectedCodepoint,
-      fonts, store.get().selected, missing, liveDocument(),
+      base, donor, missing, liveDocument(),
     ];
     if (inputs.some((input, i) => input !== lastGridInputs[i])) {
       lastGridInputs = inputs;
@@ -1258,10 +1258,9 @@ export function mountCharmap(root: HTMLElement): void {
       }
       return null;
     };
-    const reference = '"Segoe UI","Microsoft YaHei",monospace';
     const pendingStack = [
       ...[picks.base, picks.donor].flatMap((font) => font ? [cssFamily(font.cssFamily)] : []),
-      reference,
+      '"Segoe UI","Microsoft YaHei",monospace',
     ].join(",");
 
     const cells: GridCellData[] = [];
@@ -1305,7 +1304,7 @@ export function mountCharmap(root: HTMLElement): void {
         glyphStyle: glyphStyle(doc, entry),
         fontFamily: winnerFont
           ? `${cssFamily(winnerFont.cssFamily)}, sans-serif`
-          : judged && !inIntervals(missing.intervals, cp) ? pendingStack : reference,
+          : judged && !inIntervals(missing.intervals, cp) ? pendingStack : undefined,
         cp: formatCp(cp),
         attrs: entry
           ? { winner: entry.winner, via: entry.via, kind: entry.kind }

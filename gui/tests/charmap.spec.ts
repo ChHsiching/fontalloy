@@ -127,6 +127,29 @@ test.describe("character map", () => {
     }
   });
 
+  test("opening one character leaves the other cells untouched", async ({ page }) => {
+    const grid = page.locator(".charmap-grid .kit-grid");
+    const first = grid.locator(".kit-cell").first();
+    const changes = await grid.evaluateHandle((host) => {
+      const touched = new Set<Element>();
+      const observer = new MutationObserver((records) => {
+        for (const record of records) {
+          const cell = (record.target as Element).closest(".kit-cell");
+          if (cell) touched.add(cell);
+        }
+      });
+      observer.observe(host, { attributes: true, childList: true, subtree: true });
+      return { touched, observer };
+    });
+    await pointerClick(page, first);
+    await expect(first).toHaveClass(/cur/);
+    expect(await changes.evaluate(({ observer, touched }) => {
+      observer.disconnect();
+      return touched.size;
+    })).toBe(1);
+    await changes.dispose();
+  });
+
   test("scrolling paints deferred glyphs without losing cell geometry", async ({ page }) => {
     const cells = page.locator(".charmap-grid .kit-cell");
     const first = cells.first();

@@ -120,33 +120,41 @@ function paintCell(
       if (!data.attrs || !(key in data.attrs)) delete cell.dataset[key];
     }
   }
-  if (previous?.glyphStyle) glyph.removeAttribute("style");
+  if (previous?.glyphStyle && previous.glyphStyle !== data.glyphStyle) glyph.removeAttribute("style");
   if (data.attrs) {
     for (const [key, value] of Object.entries(data.attrs)) {
-      cell.dataset[key] = value;
+      if (previous?.attrs?.[key] !== value) cell.dataset[key] = value;
     }
   }
   const missing = data.state === "none";
   const showCp = showCodepoint || missing;
   const noFallback = missing && !data.placeholderFamily && data.noFallbackGlyph;
-  cell.className =
+  const classes =
     "kit-cell" +
     (data.adjusted ? " ov" : "") +
     (missing ? " miss" : "") +
     (showCp ? " hascp" : "") +
     (data.selected ? " sel" : "") +
     (data.cursor ? " cur" : "");
-  if (missing) cell.setAttribute("aria-disabled", "true");
-  else cell.removeAttribute("aria-disabled");
-  if (noFallback) cell.dataset.nofallback = "true";
-  else if (cell.hasAttribute("data-nofallback")) delete cell.dataset.nofallback;
+  if (cell.className !== classes) cell.className = classes;
+  if (missing !== (previous?.state === "none")) {
+    if (missing) cell.setAttribute("aria-disabled", "true");
+    else cell.removeAttribute("aria-disabled");
+  }
+  if (noFallback) {
+    if (!cell.hasAttribute("data-nofallback")) cell.dataset.nofallback = "true";
+  } else if (cell.hasAttribute("data-nofallback")) delete cell.dataset.nofallback;
 
   // The font's own placeholder still renders. Unmapped icon cells
   // intentionally have no fallback text. Other misses show a reference.
-  cell.style.fontFamily = (missing ? data.placeholderFamily : data.fontFamily) ?? "";
+  const family = missing ? data.placeholderFamily : data.fontFamily;
+  const oldFamily = previous?.state === "none" ? previous.placeholderFamily : previous?.fontFamily;
+  if (family !== oldFamily) cell.style.fontFamily = family ?? "";
   const ch = noFallback ? "" : data.ch;
   if (glyph.textContent !== ch) glyph.textContent = ch;
-  if (data.glyphStyle) Object.assign(glyph.style, data.glyphStyle);
+  if (data.glyphStyle && previous?.glyphStyle !== data.glyphStyle) {
+    Object.assign(glyph.style, data.glyphStyle);
+  }
 
   // A missing glyph always carries its codepoint, even outside code mode.
   const label = glyph.nextElementSibling;
