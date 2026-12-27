@@ -21,6 +21,7 @@ import {
   cancelCatalogFamily,
   fetchCatalogFamily,
   previewCssFamily,
+  retryCatalog,
   setCatalogScope,
   starsFor,
   subscribeStars,
@@ -181,7 +182,7 @@ function catalogNote(catalog: CatalogState): string | null {
       const names = failed.slice(0, 2).map((f) => f.family).join("、");
       return `${names}${failed.length > 2 ? "等" : ""} 下载失败（${failed.length}/${catalog.progress.length}）。请检查网络连接后重试。`;
     }
-    return "字体目录下载失败，请检查网络连接。仍可加载本地字体。";
+    return "暂时无法连接字体目录，仍可加载本地字体。";
   }
   if (catalog.status === "bootstrapping") {
     const done = catalog.progress.filter((f) => f.state === "done").length;
@@ -426,6 +427,7 @@ function rowChips(
   cuts: readonly DocCut[],
   selectedCutId: string | null,
   docOf: (family: string) => CatalogFamilyDoc | undefined,
+  downloadable: boolean,
 ): PickerChip[] {
   return cuts.map((cut) => {
     const doc = docOf(cut.family);
@@ -437,7 +439,7 @@ function rowChips(
       id: cut.id,
       label,
       on: selectedCutId === cut.id,
-      disabled: !synced && store.get().catalog.scope !== "on-demand",
+      disabled: !synced && !downloadable,
       tag: synced ? undefined : (readinessTag(doc) ?? "未收录"),
     };
   });
@@ -766,22 +768,19 @@ export function mountPicker(
       (display) => !display.families.some((f) => EXCLUDED_FAMILIES.has(f)),
     );
     const covered = new Set(manifestDisplays.flatMap((d) => d.families));
-    /**
-     * The families the serve's catalog actually CARRIES: the families
-     * the status document's per-family progress names (populated the
-     * moment the release document loaded) plus every family whose
-     * readiness already says done. Manifest-only families (readiness
-     * `absent`) never list, and a catalog whose release document never
-     * loaded (progress empty, everything pending) carries nothing —
-     * the footer's verbatim error is the whole story then, exactly
-     * like the empty catalog of before.
-     */
+    // The bundled previews work before the release index arrives.
+    // A preview by itself does not mean the font can be downloaded.
+    const missingIndex = catalog.progress.length === 0;
+    const canRetry = missingIndex && catalog.status === "unavailable" &&
+      synthStore.get().service.client !== null;
+    const canDownload = !missingIndex && catalog.scope === "on-demand";
     const progressed = new Set(catalog.progress.map((entry) => entry.family));
     const carried = new Set(
       catalog.documents
         .filter(
           (doc) =>
             progressed.has(doc.family) ||
+            (missingIndex && doc.preview != null && doc.readiness === "pending") ||
             doc.readiness === "done" ||
             doc.readiness === "failed",
         )
@@ -901,7 +900,7 @@ export function mountPicker(
         ) {
           meta = { ...meta, trait: display.id };
         }
-        const chips = rowChips(cuts, selectedCutId, docOf);
+        const chips = rowChips(cuts, selectedCutId, docOf, canDownload);
         /**
          * Round 21/22: the row's search index covers EVERY cut's own
          * name — the serve document's scanned name-table display, else
@@ -934,7 +933,7 @@ export function mountPicker(
         // ADR-0010 on-demand: an unfetched family's row stays clickable
         // (the click downloads it); its tag reads 未下载, not 等待同步 —
         // nothing is syncing, the bytes are simply not here yet.
-        const onDemand = catalog.scope === "on-demand";
+        const onDemand = canDownload;
         // Self-rendering (ticket #30): the row renders in its OWN
         // preview-subset family (the active cut's, else the primary
         // member's) — a lazy URL FontFace, never a registered binary:
@@ -967,7 +966,8 @@ export function mountPicker(
               rowNoteDoc !== undefined &&
               (rowNoteDoc.readiness === "failed" ||
                 rowNoteDoc.readiness === "absent"),
-            note: !anyDone && rowNoteDoc ? progressText(rowNoteDoc) : undefined,
+            note: canRetry && !anyDone ? "暂不可下载"
+              : !anyDone && rowNoteDoc ? progressText(rowNoteDoc) : undefined,
             chips: chips.length > 1 ? chips : undefined,
             keywords: [
               display.id,
@@ -1099,7 +1099,20 @@ export function mountPicker(
       },
       // Owner item 4: while the catalog runs on-demand, the footer
       // carries the one-click way back to 全部下载 — no settings dig.
-      ...(catalog.scope === "on-demand"
+      ...(canRetry
+        ? {
+            scopeAction: {
+              label: "重试连接字体目录",
+              onClick: () => {
+                error = null;
+                void retryCatalog().catch(() => {
+                  error = "暂时无法连接字体目录，请稍后重试。";
+                  rerender();
+                });
+              },
+            },
+          }
+        : catalog.scope === "on-demand"
         ? {
             scopeAction: {
               label: "下载全部字体",

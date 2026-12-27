@@ -67,7 +67,7 @@ test("the picker states its catalog loading window", async ({ page }) => {
       popup.locator(".kit-fp", { hasText: "内置目录准备中…" }),
     ).toBeHidden({ timeout: 15_000 });
     const note = popup.locator("[data-picker-note]");
-    await expect(note).toContainText("字体目录下载失败，请检查网络连接");
+    await expect(note).toContainText("暂时无法连接字体目录");
     await expect(note).toContainText("仍可加载本地字体");
     await expect(note).not.toContainText("404");
 

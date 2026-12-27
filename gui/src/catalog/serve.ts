@@ -10,7 +10,7 @@
  *   bootstrapping → ready | unavailable + error string; the first-run
  *   progress screen, the picker loading row, and the picker footer are
  *   all driven by it, and when the catalog is unavailable the footer
- *   shows the serve's error string VERBATIM;
+ *   offers a retry without exposing transport details;
  * - `GET /catalog/families` — the family documents (issue #38): the
  *   display names from the REAL name tables, the cuts, per-family
  *   readiness. The picker's rows render from these;
@@ -310,6 +310,13 @@ export async function fetchCatalogFamily(family: string): Promise<void> {
   void runCatalogPoll(client.baseUrl);
 }
 
+export async function retryCatalog(): Promise<void> {
+  const client = synthStore.get().service.client;
+  if (!client) throw new Error("no service connection");
+  await client.retryCatalog();
+  void runCatalogPoll(client.baseUrl);
+}
+
 let pollGeneration = 0;
 
 export async function cancelCatalogFamily(family: string): Promise<void> {
@@ -460,11 +467,10 @@ async function runCatalogPoll(base: string): Promise<void> {
 
 /* ---------- the pick path (ticket #32: URL FontFaces only) ---------- */
 
-/** The cut a pick resolves to: the variant's own, else the default. */
+/** Only an unspecified cut may resolve to the default. */
 function cutOf(doc: CatalogFamilyDoc, variant: string | null): CatalogFamilyDoc["cuts"][number] | null {
-  const exact =
-    variant !== null ? doc.cuts.find((cut) => cut.variant === variant) : null;
-  return exact ?? doc.cuts.find((cut) => cut.def) ?? doc.cuts[0] ?? null;
+  if (variant !== null) return doc.cuts.find((cut) => cut.variant === variant) ?? null;
+  return doc.cuts.find((cut) => cut.def) ?? doc.cuts[0] ?? null;
 }
 
 /**

@@ -395,6 +395,10 @@ export class ServeClient {
     return this.getJson<CatalogDocument>("/catalog");
   }
 
+  retryCatalog(): Promise<unknown> {
+    return this.requestJson("/catalog/sync", { method: "POST" });
+  }
+
   /**
    * The first-run/settings scope choice (ADR-0010): "full" re-arms the
    * full sync server-side; "on-demand" presets the listing only. The

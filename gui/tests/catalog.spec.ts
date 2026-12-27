@@ -1,5 +1,8 @@
 import { test, expect, type Page } from "@playwright/test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { cp, mkdtemp, readFile, rm } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { createServer, type Server } from "node:http";
@@ -13,6 +16,7 @@ import {
 import { generateNamedFace, generateWeightedFace, scanMeta, spawnServeOverFonts } from "./serve";
 import {
   buildServeCatalogSite,
+  buildFetchedLayoutSite,
   type ServeCatalogSite,
   type SiteFamilySpec,
 } from "./catalog-serve-site";
@@ -900,6 +904,52 @@ test.describe("the serve-backed catalog", () => {
       await expect(enPopup(page).locator(".kit-fp")).toHaveCount(1);
     } finally {
       await dispose();
+    }
+  });
+
+  test("offline browsing uses the bundled previews and a retry enables the same row", async ({ page }) => {
+    const site = await buildFetchedLayoutSite([{
+      family: "Offline",
+      faces: [{ file: "Offline-Regular.ttf", fontPath: FONT_A }],
+      entries: [{ variant: "", file: "Offline.zip", faces: ["Offline-Regular.ttf"] }],
+    }]);
+    const origin = resolve(site.root, "delayed-origin");
+    let dispose: (() => Promise<void>) | undefined;
+    try {
+      await promisify(execFile)(process.env.FONTALLOY_PYTHON ?? "python", [
+        fileURLToPath(new URL("../../scripts/build-preview-pack.py", import.meta.url)),
+        "--manifest", site.manifestPath, "--fonts-dir", site.fontsDir,
+        "--out", resolve(site.root, "catalog-previews.zip"),
+      ]);
+      const service = await spawnServeOverFonts(site.fontsDir, [
+        "--catalog-release-origin", pathToFileURL(origin).href,
+        "--catalog-dir", site.catalogDir, "--catalog-scope", "on-demand",
+        "--manifest", site.manifestPath,
+      ]);
+      dispose = service.dispose;
+      const url = await service.url;
+      const name = await parsedDisplayName(url, FONT_A);
+      await openOnServe(page, url);
+      await sweepDone(page);
+      await pointerClick(page, page.locator('[data-role="picker-en"] .kit-hd'));
+      const row = catalogRow(page, name);
+      await expect(row).toBeVisible();
+      await expect(row).toHaveAttribute("aria-disabled", "true");
+      await expect(row).toContainText("暂不可下载");
+      await expect.poll(() => page.evaluate(() =>
+        [...document.fonts].find((face) => face.family.includes("fa-cat-Offline"))?.status
+      )).toBe("loaded");
+      await expect(pickerNote(page)).toContainText("仍可加载本地字体");
+      await cp(fileURLToPath(site.originUri), origin, { recursive: true });
+      await pointerClick(page, enPopup(page).getByRole("button", { name: "重试连接字体目录" }));
+      await expect(row).not.toHaveAttribute("aria-disabled", "true");
+      await expect(row).toContainText("未下载");
+      await pointerClick(page, row);
+      await expect(page.locator("[data-role='font-pair'] [data-pair='base']"))
+        .toHaveText(name, { timeout: 30_000 });
+    } finally {
+      await dispose?.();
+      await rm(site.root, { recursive: true, force: true });
     }
   });
 
