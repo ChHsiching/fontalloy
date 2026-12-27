@@ -53,6 +53,8 @@ export interface CharPopupFacts {
   classification?: string;
   /** The 来自 X line / the missing-glyph copy. */
   from: string;
+  /** Preview weight and style, including any different source face. */
+  face?: string;
   /**
    * Ineffective-assignment reason (round 7): when a rule declares a
    * side whose font lacks this codepoint (absence never overrides), a
@@ -120,6 +122,10 @@ export function mountCharPopup(): CharPopup {
   from.className = "kit-pop-from";
   from.dataset.role = "char-from";
 
+  const face = document.createElement("div");
+  face.className = "kit-pop-from";
+  face.dataset.role = "char-face";
+
   const note = document.createElement("div");
   note.className = "kit-pop-note";
   note.dataset.role = "char-note";
@@ -152,7 +158,7 @@ export function mountCharPopup(): CharPopup {
   reset.dataset.role = "char-reset";
   reset.textContent = "恢复默认";
 
-  popup.append(glyph, code, from, note, btns, reset);
+  popup.append(glyph, code, from, face, note, btns, reset);
   document.body.appendChild(popup);
 
   let anchorCell: HTMLElement | null = null;
@@ -174,6 +180,8 @@ export function mountCharPopup(): CharPopup {
     classification.textContent = next.classification ?? "";
     classification.style.display = next.classification ? "" : "none";
     from.textContent = next.from;
+    face.textContent = next.face ?? "";
+    face.style.display = next.face ? "" : "none";
     note.textContent = next.note ?? "";
     // Show = an EXPLICIT inline "block". Clearing the inline style
     // ("") would fall back to the sheet's `display:none` default

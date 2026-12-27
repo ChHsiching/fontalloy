@@ -570,6 +570,10 @@ function placeholderFamilyOf(cp: number, picks: PickRefs): string | null {
   return null;
 }
 
+function faceLabel(face: { weight: number; italic: boolean }): string {
+  return `${face.weight} ${face.italic ? "斜体" : "常规"}`;
+}
+
 /**
  * The character popup facts (the kit's CharPopup renders them
  * verbatim): the 44px glyph in the winning font, the `U+XXXX` code,
@@ -621,6 +625,18 @@ function charFacts(cp: number): CharPopupFacts {
     };
   }
   const winnerFont = refFont(entry.winner, picks);
+  // The output slot can borrow another weight or style (ADR-0006).
+  // Read both from the resolved preview, including for a lone TTC.
+  const preview = doc.preview;
+  const source = preview?.faces[entry.winner];
+  let face: string | undefined;
+  if (preview && source) {
+    const target = faceLabel(preview);
+    const actual = faceLabel(source);
+    face = target === actual
+      ? `预览字重 ${target}`
+      : `预览字重 ${target}，借用 ${actual}字形`;
+  }
   // The ineffective-assignment reason (round 7, owner item 1): a rule
   // DECLARED a side whose font lacks this codepoint — absence never
   // overrides, so the winner is the font that actually covers it. The
@@ -683,6 +699,7 @@ function charFacts(cp: number): CharPopupFacts {
     // Round 9 (owner item 2): the 来自 line reads the font's OWN name
     // table, verbatim — never the metadata family id.
     from: `来自 ${winnerFont ? fontDisplayName(winnerFont) : ""}`,
+    face,
     ...(classification !== undefined ? { classification } : {}),
     note,
     showBase,

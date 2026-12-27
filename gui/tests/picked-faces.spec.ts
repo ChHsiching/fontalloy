@@ -735,8 +735,53 @@ test.describe("preview and output use the same picked faces", () => {
     const row = page.locator(".settings-rows [data-setting='weightMode']");
     await pointerClick(page, row.locator(".kit-csel"));
     await pointerClick(page, row.locator(".kit-cso[data-value='donor']"));
+    const cell = page.locator(".kit-cell[data-cp='U+0041']");
+    await expect(cell).toHaveAttribute("data-winner", "base");
+    await pointerClick(page, cell);
+    const detail = page.locator("[data-char-popup]");
+    await expect(detail.locator("[data-role='char-face']")).toHaveText(
+      "预览字重 700 常规，借用 400 常规字形",
+    );
+    // The base has no 700 outline. The 700 output keeps its 400 ink.
+    await expect(detail.locator("[data-role='char-glyph'] .ch")).toHaveCSS("font-weight", "400");
+    await page.keyboard.press("Escape");
     const faces = await build(page, "ttf");
     expect(faces.map((face) => face.weight)).toEqual([700]);
+  });
+
+  test("an upright donor keeps its shape inside an italic output", async ({ page }) => {
+    test.setTimeout(60_000);
+    const [, , italic] = await generateFamily(root);
+    await upload(page, "en", italic!);
+    await upload(page, "cjk", service.donorFont);
+
+    const inspect = async (reopened: boolean) => {
+      const locate = page.locator(".kit-modebar [data-role='goto']");
+      await locate.fill("中");
+      await locate.press("Enter");
+      const cell = page.locator(".kit-cell[data-cp='U+4E2D'][data-winner='donor-0']");
+      await pointerClick(page, cell);
+      const detail = page.locator("[data-role='char-glyph']");
+      await expect(detail).toHaveText("中");
+      await expect(page.locator("[data-role='char-face']")).toHaveText(
+        reopened ? "预览字重 400 斜体" : "预览字重 400 斜体，借用 400 常规字形",
+      );
+      await waitForFontsReady(page);
+      for (const glyph of [cell.locator(".ch"), detail.locator(".ch")]) {
+        await expect(glyph).toHaveCSS("font-style", reopened ? "italic" : "normal");
+        await expect(glyph).toHaveCSS("font-synthesis", "none");
+      }
+      const ink = await detail.screenshot({ animations: "disabled" });
+      await page.keyboard.press("Escape");
+      return ink;
+    };
+
+    const preview = await inspect(false);
+    const faces = await build(page, "ttf");
+    expect(faces).toMatchObject([{ weight: 400, italic: true, coverage: { cjk: true } }]);
+    await page.reload();
+    await upload(page, "cjk", saved[0]!);
+    expect((await inspect(true)).equals(preview)).toBe(true);
   });
 
   test("different files with the same family name stay independent across slots", async ({ page }) => {
@@ -789,6 +834,19 @@ test.describe("preview and output use the same picked faces", () => {
 
   test("a single-family TTC keeps all its weights and styles", async ({ page }) => {
     await upload(page, "en", await generateBigTtc(root));
+    // Index zero is Thin. Check which face is actually shown on its own.
+    const cell = page.locator(".kit-cell[data-cp='U+0041']");
+    await expect(cell).toHaveAttribute("data-winner", "base");
+    await pointerClick(page, cell);
+    const face = page.locator("[data-role='char-face']");
+    await expect(face).toBeVisible();
+    await expect(face).toHaveText("预览字重 400 常规");
+    await expect(page.locator("[data-role='char-glyph'] .ch")).toHaveCSS("font-weight", "400");
+    await page.keyboard.press("Escape");
+    await pointerClick(page, page.locator(".kit-cell[data-cp='U+0021']"));
+    await expect(page.locator("[data-role='char-from']")).toContainText("不含该字形");
+    await expect(face).toBeHidden();
+    await page.keyboard.press("Escape");
     await upload(page, "cjk", service.donorFont);
     const faces = await build(page, "ttc");
     expect(faces).toHaveLength(16);
