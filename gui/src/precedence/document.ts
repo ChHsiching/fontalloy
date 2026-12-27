@@ -24,13 +24,14 @@
  */
 
 import { store, createStore, type LoadedFont } from "../state";
-import { pickRefs, type PickRefs } from "./picks";
+import { pickRefs, refFont, type PickRefs } from "./picks";
 import type { EditorRule } from "./model";
 import { applyRulesToDraft } from "./serialize";
 import { defaultDraft, fontRef, type FontSlot } from "../recipe/model";
 import { synthStore } from "../service/state";
 import { documentSamples } from "../kit/documentText";
-import type { PrecedenceDocument, PrecedenceRun } from "../service/client";
+import { bindPreviewFaces, type PreviewBinding, type PreviewSurface } from "../fonts/registry";
+import type { PrecedenceDocument, PrecedenceRun, PreviewFace } from "../service/client";
 
 /** The landed-document state the renderers subscribe to. */
 interface PrecedenceState {
@@ -62,8 +63,26 @@ export const precedenceStore = createStore<PrecedenceState>({
   error: null,
 });
 
+let bindings = new Map<PreviewFace, PreviewBinding>();
+
 /** Apply a state change with the version bump consumers key on. */
 function apply(patch: Partial<PrecedenceState>): void {
+  if ("document" in patch) {
+    for (const binding of new Set(bindings.values())) binding.dispose();
+    const docs = [patch.document, ...Object.values(patch.document?.samples ?? {})];
+    const picks = pickRefs();
+    const selections = [];
+    for (const doc of docs) {
+      for (const [key, face] of Object.entries(doc?.preview?.faces ?? {})) {
+        const font = refFont(key, picks);
+        if (font && face.graft) {
+          faceStyles.delete(face);
+          selections.push({ family: font.cssFamily, face });
+        }
+      }
+    }
+    bindings = bindPreviewFaces(selections);
+  }
   precedenceStore.set({
     ...patch,
     version: precedenceStore.get().version + 1,
@@ -108,10 +127,14 @@ const faceStyles = new WeakMap<object, Map<number | undefined, GlyphStyle>>();
 export function glyphStyle(
   doc: PrecedenceDocument | null,
   run: PrecedenceRun | null,
+  cp: number,
+  surface: PreviewSurface,
 ): GlyphStyle | undefined {
   if (!run) return;
   const face = doc?.preview?.faces[run.winner];
   if (!face) return;
+  const binding = bindings.get(face);
+  binding?.include?.(cp, surface);
   const styles = faceStyles.get(face) ?? new Map<number | undefined, GlyphStyle>();
   const cached = styles.get(run.advance_em);
   if (cached) return cached;
@@ -122,6 +145,7 @@ export function glyphStyle(
     fontStyle: face.italic ? "italic" : "normal",
     fontSynthesis: "none",
   };
+  if (binding) style.fontFamily = binding.family;
   if (run.advance_em !== undefined) {
     style.display = "inline-block";
     style.width = `${run.advance_em / face.scale}em`;

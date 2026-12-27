@@ -79,7 +79,7 @@ function fullscreenProps(kind: SceneKind): Parameters<FullscreenScene["render"]>
     kind,
     caption: CAPTIONS[kind],
     themeId: kind === "document" ? "" : themeState[kind],
-    content: contentProps(),
+    content: contentProps(kind),
     onThemeChange: (id: string): void => {
       if (kind !== "document") themeState[kind] = id;
       renderCards?.();
@@ -118,25 +118,27 @@ function isCjkChar(ch: string): boolean {
 
 /** The content props resolving every character through the landed
  *  precedence document (the same one the grid reads). */
-function contentProps(): SceneContentProps {
+function contentProps(kind: SceneKind): SceneContentProps {
   const picks = previewPicks();
   const doc = liveDocument();
   return {
-    ...textProps(doc, picks),
+    ...textProps(doc, picks, kind),
     emphasis: Object.fromEntries(Object.entries(doc?.samples ?? {}).map(
-      ([weight, sample]) => [weight, textProps(sample, picks)],
+      ([weight, sample]) => [weight, textProps(sample, picks, kind)],
     )),
   };
 }
 
 function textProps(
-  doc: PrecedenceDocument | null, picks: ReturnType<typeof previewPicks>,
+  doc: PrecedenceDocument | null, picks: ReturnType<typeof previewPicks>, kind: SceneKind,
 ): SceneContentProps {
   return {
     customText: store.get().customPreview || undefined,
-    glyphStyle: (ch) => doc && doc.preview
-      ? glyphStyle(doc, lookupEntry(doc, ch.codePointAt(0)!))
-      : undefined,
+    glyphStyle: (ch) => {
+      if (!doc?.preview) return;
+      const cp = ch.codePointAt(0)!;
+      return glyphStyle(doc, lookupEntry(doc, cp), cp, kind);
+    },
     resolveFont: (ch) => {
       const cp = ch.codePointAt(0)!;
       const entry = doc !== null ? lookupEntry(doc, cp) : null;
@@ -187,7 +189,7 @@ export function mountScenes(root: HTMLElement, fullscreenHost: HTMLElement): voi
       if (kind !== "document") themeState[kind] = id;
     },
     onExpand: (k: SceneKind): void => openFullscreen(k),
-    content: contentProps(),
+    content: contentProps(kind),
   });
 
   const cards = new Map<SceneKind, SceneCard>();

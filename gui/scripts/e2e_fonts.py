@@ -27,7 +27,7 @@ from typing import BinaryIO
 from fontTools.fontBuilder import FontBuilder
 from fontTools.pens.t2CharStringPen import T2CharStringPen
 from fontTools.pens.ttGlyphPen import TTGlyphPen
-from fontTools.ttLib import TTCollection, TTFont
+from fontTools.ttLib import TTCollection, TTFont, newTable
 from fontTools.ttLib.tables.TupleVariation import TupleVariation
 
 #: Fixed head timestamps (2026-01-01 UTC): deterministic, no wall clock.
@@ -502,6 +502,12 @@ def synth_kai_donor(outdir: Path, *, family: str, stem: str) -> Path:
         # each source's line box instead of sharing the output baseline.
         ascent=1050,
     )
+    # Like older Windows CJK faces, this has a different smoothing
+    # policy at grid sizes than the Latin fixture.
+    with TTFont(path) as font:
+        font["gasp"] = newTable("gasp")
+        font["gasp"].gaspRange = {9: 2, 24: 1, 65535: 3}
+        font.save(path)
     return path
 
 

@@ -1,6 +1,8 @@
 import { store, type LoadedFont } from "../state";
 import { readConfig } from "../platform/config";
 import { cssFamily } from "../kit/pickerPopup";
+import type { SceneKind } from "../kit/sceneCard";
+import type { PreviewFace } from "../service/client";
 
 /**
  * The user-facing name of a registered font (round 9, owner item 2):
@@ -34,6 +36,15 @@ export interface CatalogFaceUrl {
   style: "normal" | "italic";
 }
 
+const sources = new WeakMap<FontFace, CatalogFaceUrl>();
+
+function urlFace(family: string, source: CatalogFaceUrl): FontFace {
+  return new FontFace(family, `url(${JSON.stringify(source.url)})`, {
+    weight: String(source.weight),
+    style: source.style,
+  });
+}
+
 /**
  * Register a family's faces as URL FontFaces (ticket #32, the MEMORY
  * RED LINE): one FontFace per (weight, style) slot winner, each
@@ -52,13 +63,119 @@ export function registerCatalogUrlFaces(
   faces: readonly CatalogFaceUrl[],
 ): void {
   for (const face of faces) {
-    document.fonts.add(
-      new FontFace(cssFamily, `url(${JSON.stringify(face.url)})`, {
-        weight: String(face.weight),
-        style: face.style,
-      }),
-    );
+    const entry = urlFace(cssFamily, face);
+    sources.set(entry, face);
+    document.fonts.add(entry);
   }
+}
+
+export type PreviewSurface = "grid" | SceneKind;
+
+export interface PreviewBinding {
+  family: string;
+  include?: (cp: number, surface: PreviewSurface) => void;
+  dispose(): void;
+}
+
+// The picker and a font opened alone always use the original face. The
+// paired view can fall back to it while the derived URL is loading.
+function bindPreview(
+  owner: string, source: CatalogFaceUrl, subset: boolean,
+): PreviewBinding {
+  const name = availableCssFamily(`${owner} Preview ${++previewId}`);
+  const family = `${cssFamily(name)},${cssFamily(owner)}`;
+  if (!subset) {
+    const entry = urlFace(name, source);
+    entry.display = "swap";
+    document.fonts.add(entry);
+    return { family, dispose: () => document.fonts.delete(entry) };
+  }
+
+  // Collect one synchronous render per page or scene. The browser
+  // requests only ranges it displays, even for very long pasted text.
+  interface Part {
+    entries: FontFace[];
+    chars: Set<number>;
+    latest?: Set<number>;
+  }
+  const parts = new Map<PreviewSurface, Part>();
+  const pending = new Map<PreviewSurface, Set<number>>();
+  const flush = async (surface: PreviewSurface) => {
+    const chars = pending.get(surface);
+    pending.delete(surface);
+    if (!chars) return;
+    const prior = parts.get(surface);
+    if (prior) {
+      prior.latest = chars;
+      if ([...chars].every(cp => prior.chars.has(cp))) return;
+      // Coalesce rapid typing or paging while a conversion is running.
+      const loading = prior.entries.filter(entry => entry.status === "loading");
+      if (loading.length) {
+        await Promise.allSettled(loading.map(entry => entry.loaded));
+        if (parts.get(surface) !== prior || prior.latest !== chars) return;
+      }
+      for (const entry of prior.entries) document.fonts.delete(entry);
+    }
+    const sorted = [...chars].sort((a, b) => a - b);
+    const entries = [];
+    for (let i = 0; i < sorted.length; i += 2048) {
+      const codes = sorted.slice(i, i + 2048).map(cp => cp.toString(16).toUpperCase());
+      const url = new URL(source.url);
+      url.searchParams.set("chars", codes.join("."));
+      const entry = urlFace(name, { ...source, url: url.href });
+      entry.display = "swap";
+      entry.unicodeRange = codes.map(code => `U+${code}`).join(",");
+      document.fonts.add(entry);
+      entries.push(entry);
+    }
+    parts.set(surface, { entries, chars });
+  };
+  return {
+    family,
+    include(cp, surface) {
+      let batch = pending.get(surface);
+      if (!batch) {
+        batch = new Set();
+        pending.set(surface, batch);
+        queueMicrotask(() => void flush(surface));
+      }
+      batch.add(cp);
+    },
+    dispose() {
+      pending.clear();
+      for (const { entries } of parts.values()) {
+        for (const entry of entries) document.fonts.delete(entry);
+      }
+      parts.clear();
+    },
+  };
+}
+
+let previewId = 0;
+
+export function bindPreviewFaces(
+  selections: Array<{ family: string; face: PreviewFace }>,
+): Map<PreviewFace, PreviewBinding> {
+  const bindings = new Map<PreviewFace, PreviewBinding>();
+  const active = new Map<string, PreviewBinding>();
+  for (const { family, face } of selections) {
+    if (!face.graft) continue;
+    const style = face.italic ? "italic" : "normal";
+    const match = [...document.fonts].find(entry =>
+      reportedFamily(entry) === family && entry.weight === String(face.weight) && entry.style === style,
+    );
+    const source = match && sources.get(match);
+    if (!source) continue;
+    const url = new URL(source.url);
+    url.searchParams.set("graft", face.graft);
+    let binding = active.get(url.href);
+    if (!binding) {
+      binding = bindPreview(family, { ...source, url: url.href }, !!face.subset);
+      active.set(url.href, binding);
+    }
+    bindings.set(face, binding);
+  }
+  return bindings;
 }
 
 /**

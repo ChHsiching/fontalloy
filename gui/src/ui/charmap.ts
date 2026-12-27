@@ -649,7 +649,7 @@ function charFacts(cp: number): CharPopupFacts {
 
   return {
     glyph: ch,
-    glyphStyle: glyphStyle(doc, entry),
+    glyphStyle: glyphStyle(doc, entry, cp, "grid"),
     glyphFamily: winnerFont
       ? `${cssFamily(winnerFont.cssFamily)},${winnerTail}`
       : undefined,
@@ -1301,7 +1301,7 @@ export function mountCharmap(root: HTMLElement): void {
         adjusted: entry?.adjusted ?? false,
         selected: selectionSet.has(cp),
         cursor: cp === selectedCodepoint,
-        glyphStyle: glyphStyle(doc, entry),
+        glyphStyle: glyphStyle(doc, entry, cp, "grid"),
         fontFamily: winnerFont
           ? `${cssFamily(winnerFont.cssFamily)}, sans-serif`
           : judged && !inIntervals(missing.intervals, cp) ? pendingStack : undefined,

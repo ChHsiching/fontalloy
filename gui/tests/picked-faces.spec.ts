@@ -250,6 +250,90 @@ test.describe("preview and output use the same picked faces", () => {
     expect([gridSizing, detailSizing]).toEqual(["none", "none"]);
   });
 
+  test("only paired glyphs use the graft's smoothing and unload releases the preview", async ({ page }) => {
+    const donor = await generateKaiDonor(root);
+    await upload(page, "cjk", donor);
+    const locate = page.locator(".kit-modebar [data-role='goto']");
+    await locate.fill("中");
+    await locate.press("Enter");
+    const cell = page.locator('.charmap-grid [data-cp="U+4E2D"][data-winner="donor-0"]');
+    const ink = cell.locator(".ch");
+    await expect(ink).toHaveCSS("font-family", /AlloyKai/);
+    const original = await ink.evaluate(el => getComputedStyle(el).fontFamily);
+    const previews: string[] = [];
+    page.on("response", res => {
+      if (res.ok() && new URL(res.url()).searchParams.has("graft")) previews.push(res.url());
+    });
+    await upload(page, "en", service.baseFont);
+    await locate.fill("中");
+    await locate.press("Enter");
+    await expect.poll(() => previews.length).toBe(1);
+    await waitForFontsReady(page);
+    const alias = await ink.evaluate(el => getComputedStyle(el).fontFamily.split(",")[0]!);
+    expect(alias).not.toBe(original.split(",")[0]);
+    const loaded = () => page.evaluate(name => [...document.fonts].filter(
+      face => face.family === name && face.status === "loaded",
+    ).length, alias);
+    await expect.poll(loaded).toBe(1);
+    await pointerClick(page, cell);
+    const detail = page.locator('[data-role="char-glyph"] span');
+    await expect(detail).toHaveText("中");
+    expect(await detail.evaluate(el => getComputedStyle(el).fontFamily.split(",")[0])).toBe(alias);
+    await page.keyboard.press("Escape");
+    await upload(page, "cjk", service.donorFont);
+    await expect.poll(loaded).toBe(0);
+    await expect(ink).not.toHaveCSS("font-family", /AlloyKai/);
+  });
+
+  test("CFF pages and edited scene text keep the latest converted glyphs", async ({ page }) => {
+    test.setTimeout(60_000);
+    const { base, donor } = await generateFonts(root, { cffDonor: true, donorGlyphs: 3200 });
+    await upload(page, "en", base);
+    await upload(page, "cjk", donor);
+    const goto = page.locator(".kit-modebar [data-role='goto']");
+    const jump = async (code: string) => {
+      await goto.fill("U+" + code);
+      await goto.press("Enter");
+      await expect(page.locator(`.charmap-grid [data-cp="U+${code}"]`))
+        .toHaveAttribute("data-winner", "donor-0");
+    };
+    const requests: string[][] = [];
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    await page.route(/\/local-fonts\/face\?/, async route => {
+      const chars = new URL(route.request().url()).searchParams.get("chars");
+      if (chars) {
+        requests.push(chars.split("."));
+        if (requests.length === 1) await hold;
+      }
+      await route.continue();
+    });
+    try {
+      await jump("4E2D");
+      await expect.poll(() => requests.length).toBe(1);
+      await jump("5301");
+      await jump("5900");
+    } finally {
+      release();
+    }
+    const loadedFor = (hex: string) => page.evaluate(code =>
+      [...document.fonts].some(face => face.status === "loaded" &&
+        face.unicodeRange.split(/,\s*/).includes("U+" + code)),
+      hex);
+    await expect.poll(() => loadedFor("5900"), { timeout: 12_000 }).toBe(true);
+    expect(await loadedFor("4E2D")).toBe(false);
+    expect(requests).toHaveLength(2);
+    expect(requests[1]).not.toContain("5301");
+    await pointerClick(page, page.locator(".kit-modebar button[data-value='scene']"));
+    const text = page.locator("[data-role='preview-text']");
+    await text.fill("A" + String.fromCodePoint(0x5302));
+    await text.fill("A" + String.fromCodePoint(0x5303));
+    await expect.poll(() => loadedFor("5303"), { timeout: 12_000 }).toBe(true);
+    expect(requests.every(chars => chars.length <= 1024)).toBe(true);
+    await pointerClick(page, page.locator(".kit-modebar button[data-value='charmap']"));
+    await expect.poll(() => loadedFor("5900")).toBe(true);
+  });
+
   test("the grid and popup keep the ink in place when the saved TTF opens alone", async ({ page }) => {
     test.setTimeout(60_000);
     const donor = await generateKaiDonor(root);
