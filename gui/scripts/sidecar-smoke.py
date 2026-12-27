@@ -16,6 +16,7 @@ Three rounds against the binary the GUI actually bundles:
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import subprocess
 import sys
@@ -27,6 +28,8 @@ import zipfile
 from functools import partial
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 from pathlib import Path
+
+from fontTools.ttLib import TTFont
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # scripts/
 from e2e_fonts import synth_font  # noqa: E402
@@ -110,13 +113,29 @@ with tempfile.TemporaryDirectory(prefix="sidecar-smoke-") as tmp:
             preview = urllib.request.urlopen(base + sample["preview"]).read()
             assert preview[:4] in (b"\x00\x01\x00\x00", b"OTTO")
             print(f"SMOKE OFFLINE OK: {len(families)} name previews without a catalog download")
-        body = json.dumps(
-            {
-                "base": str(fonts / "base.ttf"),
-                "donors": [{"path": str(fonts / "donor.ttf")}],
-                "output": {"format": "ttf", "family": "ChHsich"},
-            }
-        ).encode()
+        picks = {
+            "base": str(fonts / "base.ttf"),
+            "donors": [{"path": str(fonts / "donor.ttf")}],
+        }
+        # Exercise the measurement worker in its packaged process. A
+        # regular merge can succeed even if the frozen preview path fails.
+        grid = {"mode": "grid", "width_factor": 1.5}
+        preview_request = urllib.request.Request(
+            f"{base}/precedence-resolve",
+            data=json.dumps({
+                "picks": picks,
+                "preview": {"normalization": grid, "samples": {"700": "A\u4e2d"}},
+            }).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        resolved = json.load(urllib.request.urlopen(preview_request, timeout=60))
+        han = next(r for r in resolved["runs"] if r["start"] <= 0x4E2D <= r["end"])
+        assert han["winner"] == "donor-0"
+        assert resolved["preview"]["weight"] == 400
+        body = json.dumps({
+            **picks, "normalization": grid,
+            "output": {"format": "ttf", "family": "ChHsich"},
+        }).encode()
         req = urllib.request.Request(
             f"{base}/builds", data=body, headers={"Content-Type": "application/json"}
         )
@@ -134,6 +153,17 @@ with tempfile.TemporaryDirectory(prefix="sidecar-smoke-") as tmp:
             urllib.request.urlopen(f"{base}/builds/{submitted['id']}/report")
         )
         assert font_bytes[:4] == b"\x00\x01\x00\x00", font_bytes[:4]
+        with TTFont(io.BytesIO(font_bytes)) as saved:
+            cmap = saved.getBestCmap()
+            latin = saved["hmtx"][cmap[0x41]][0]
+            advance = saved["hmtx"][cmap[0x4E2D]][0]
+            assert saved["OS/2"].usWeightClass == 400
+            assert advance == 1.5 * latin
+            assert han["advance_em"] == advance / saved["head"].unitsPerEm
+            glyph = saved["glyf"][cmap[0x4E2D]]
+            assert glyph.yMin == 0
+            assert glyph.yMax == round(300 * resolved["preview"]["faces"]["donor-0"]["scale"])
+            print("SMOKE PREVIEW OK: frozen worker and saved outlines agree on scale and advance")
         assert report["summary"] == {
             "codepoints_total": 28,
             "from_base": 26,
