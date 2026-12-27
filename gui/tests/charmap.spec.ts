@@ -221,12 +221,21 @@ test.describe("character map", () => {
     const first = cells.first();
     const last = cells.last();
     await expect(last).toHaveCSS("border-top-width", "0px");
-    const cp = (await last.getAttribute("data-cp"))!.slice(2);
     await pointerClick(page, toggle);
     await expect(first.locator(".cp")).toBeVisible();
     await expect(last).toHaveClass(/hascp/);
     // Changing coverage or toggling labels must not populate the entire page.
     await expect(last.locator(".cp")).toHaveCount(0);
+
+    // Fresh cells should follow the same rule as an in-place update.
+    await pointerClick(page, page.locator(".kit-cat-g[data-group='cjk']"));
+    await pointerClick(page, page.locator(".kit-cat-s[data-block='cjk-unified']"));
+    await expect(first).toHaveAttribute("data-cp", "U+4E00");
+    await expect(first.locator(".cp")).toHaveText("4E00");
+    await expect(last).toHaveCSS("border-top-width", "0px");
+    await expect(last).toHaveClass(/hascp/);
+    await expect(last.locator(".cp")).toHaveCount(0);
+    const cp = (await last.getAttribute("data-cp"))!.slice(2);
     await last.scrollIntoViewIfNeeded();
     await expect(last.locator(".cp")).toHaveText(cp);
     await expect(last.locator(".cp")).toBeVisible();

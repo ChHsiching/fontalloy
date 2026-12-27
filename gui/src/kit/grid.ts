@@ -90,6 +90,13 @@ export function formatCodepoint(ch: string): string {
 }
 
 export function gridCell(props: GridCellProps): HTMLElement {
+  const cell = createCell(props);
+  if (cell.classList.contains("hascp")) ensureLabel(cell);
+  return cell;
+}
+
+// Mounted grids attach codepoint labels when the row enters the scroll margin.
+function createCell(props: GridCellProps): HTMLElement {
   const { data } = props;
   const cell = document.createElement(
     props.interactive ? "button" : "span",
@@ -175,7 +182,7 @@ function paintCell(
   // Update the codepoint and coverage on every cell. Defer attaching
   // hundreds of missing-glyph labels until their rows can display them.
   if (!showCp) glyph.nextElementSibling?.remove();
-  else if (!cell.parentElement?.classList.contains("deferred")) ensureLabel(cell);
+  else if (cell.parentElement && !cell.parentElement.classList.contains("deferred")) ensureLabel(cell);
 }
 
 export interface CharGridProps {
@@ -238,7 +245,7 @@ export function mountCharGrid(host: HTMLElement): CharGrid {
     const fragment = document.createDocumentFragment();
     for (let start = 0; start < nodes.length; start += columns) {
       const row = document.createElement("div");
-      row.className = "kit-grid-row";
+      row.className = "kit-grid-row deferred";
       row.append(...nodes.slice(start, start + columns));
       fragment.append(row);
       nearby.observe(row);
@@ -281,7 +288,7 @@ export function mountCharGrid(host: HTMLElement): CharGrid {
     }
     cells.clear();
     nodes = props.cells.map((data) => {
-      const cell = gridCell({
+      const cell = createCell({
         data,
         showCodepoint: props.showCodepoints,
         interactive: Boolean(props.onCellClick),
