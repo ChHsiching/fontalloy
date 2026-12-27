@@ -351,6 +351,40 @@ test.describe("preview and output use the same picked faces", () => {
     await expect(ink).not.toHaveCSS("font-family", /AlloyKai/);
   });
 
+  test("a fresh WebKit wrapper for a loaded face preserves its paired preview", async ({ page }) => {
+    const donor = await generateKaiDonor(root);
+    await upload(page, "cjk", donor);
+    // WebKitGTK can recreate a JS wrapper while the native face remains
+    // loaded. Model that identity change just for the donor. The font
+    // set, real requests and actual glyph rendering stay untouched.
+    await page.evaluate(() => {
+      const fonts = document.fonts;
+      const entries = fonts[Symbol.iterator].bind(fonts);
+      Object.defineProperty(fonts, Symbol.iterator, {
+        configurable: true,
+        *value() {
+          for (const face of entries()) {
+            yield face.family.includes("AlloyKai")
+              ? new Proxy(face, { get: (f, k) => Reflect.get(f, k, f) })
+              : face;
+          }
+        },
+      });
+    });
+    try {
+      await upload(page, "en", service.baseFont);
+      await pointerClick(page, page.locator(".kit-modebar button[data-value='scene']"));
+      const han = page.locator('.kit-term [data-cp="U+4E2D"][data-winner="donor-0"]').first();
+      await expect(han).toHaveCSS("font-family", /AlloyKai Preview /);
+      await expect.poll(() => han.evaluate(el => {
+        const alias = getComputedStyle(el).fontFamily.split(",")[0];
+        return [...document.fonts].some(f => f.family === alias && f.status === "loaded");
+      })).toBe(true);
+    } finally {
+      await page.evaluate(() => Reflect.deleteProperty(document.fonts, Symbol.iterator));
+    }
+  });
+
   test("CFF pages and edited scene text keep the latest converted glyphs", async ({ page }) => {
     test.setTimeout(60_000);
     const { base, donor } = await generateFonts(root, { cffDonor: true, donorGlyphs: 3200 });

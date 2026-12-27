@@ -36,7 +36,10 @@ export interface CatalogFaceUrl {
   style: "normal" | "italic";
 }
 
-const sources = new WeakMap<FontFace, CatalogFaceUrl>();
+// WebKitGTK can return a new JS wrapper for a face that is still in
+// document.fonts. Track its URL by the unique CSS family and slot. No
+// FontFace or font bytes need to stay reachable through this registry.
+const sources = new Map<string, CatalogFaceUrl[]>();
 
 function urlFace(family: string, source: CatalogFaceUrl): FontFace {
   return new FontFace(family, `url(${JSON.stringify(source.url)})`, {
@@ -62,11 +65,13 @@ export function registerCatalogUrlFaces(
   cssFamily: string,
   faces: readonly CatalogFaceUrl[],
 ): void {
+  // A local file group registers one slot at a time.
+  const slots = sources.get(cssFamily) ?? [];
   for (const face of faces) {
-    const entry = urlFace(cssFamily, face);
-    sources.set(entry, face);
-    document.fonts.add(entry);
+    document.fonts.add(urlFace(cssFamily, face));
+    slots.push(face);
   }
+  sources.set(cssFamily, slots);
 }
 
 export type PreviewSurface = "grid" | SceneKind;
@@ -183,10 +188,9 @@ export function bindPreviewFaces(
   for (const { family, face } of selections) {
     if (!face.graft) continue;
     const style = face.italic ? "italic" : "normal";
-    const match = [...document.fonts].find(entry =>
-      reportedFamily(entry) === family && entry.weight === String(face.weight) && entry.style === style,
+    const source = sources.get(family)?.find(entry =>
+      entry.weight === face.weight && entry.style === style,
     );
-    const source = match && sources.get(match);
     if (!source) continue;
     const url = new URL(source.url);
     url.searchParams.set("graft", face.graft);
@@ -235,6 +239,7 @@ function reportedFamily(face: FontFace): string {
  * acceptable edge, re-loadable from either side.
  */
 export function evictCssFamily(cssFamily: string): void {
+  sources.delete(cssFamily);
   for (const face of [...document.fonts]) {
     if (reportedFamily(face) === cssFamily) document.fonts.delete(face);
   }
