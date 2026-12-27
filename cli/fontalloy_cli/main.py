@@ -99,16 +99,16 @@ def build(
 ) -> None:
     """Build a merged font from a recipe.
 
-    Donor glyphs graft into the base font per the recipe's precedence
-    rules, the output identity is rewritten (name table and OS/2, the
-    fixed brand default `ChHsich` unless the recipe overrides
-    `output.family`), and the requested weight/style matrix (the base
-    file's faces by default, a recipe `weights` selection otherwise)
-    emits one merged face per slot with donors matched at the nearest
-    weight. Every build emits a verification report with codepoint
-    coverage, the weight borrow table, and the metric comparison —
-    printed here in the terminal form, written beside the font as the
-    machine-readable JSON plus the rendered HTML.
+    The base keeps its glyphs unless a rule gives a donor priority.
+    Plain merging preserves donor advances after unit conversion.
+    Set `output.family` to change the default family name ChHsich.
+
+    By default, combine weights from both sides within the styles
+    available in the base. Use --format ttc for multiple faces, or
+    limit the recipe to one slot for TTF or WOFF2.
+
+    The terminal summary and the JSON and HTML reports beside the
+    output show coverage, borrowed weights and metric changes.
     """
     try:
         result = fontalloy_core.build(

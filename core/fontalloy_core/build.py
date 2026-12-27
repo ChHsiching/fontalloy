@@ -18,9 +18,8 @@ face for its base side (stated in the borrow table) — resolve the
 precedence rules — layered rules at every
 granularity, absence never overrides — into the effective table, plan
 the normalization per slot (ADR-0003, issue #8: upem unified by
-s0 = U/u, the auto school's scale k by default — the grid term capped
-by the optical ratio — with the bare schools as the recipe's knobs,
-UAX #11 advances), graft the donor glyphs into each slot's base
+s0 = U/u, native donor advances by default, optional auto, grid and
+optical schools with UAX #11 advances), graft the donor glyphs into each slot's base
 container per the effective table with a rebuilt cmap (the base is the
 container, ADR-0001), each donor glyph normalized onto that base
 face's metrics, rewrite each slot's output identity — the name record
