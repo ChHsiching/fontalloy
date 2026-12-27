@@ -80,11 +80,11 @@ build-submission queueing — measured and pinned by
 from __future__ import annotations
 
 import bisect
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from fontalloy_core.errors import RecipeError
+from fontalloy_core.family_docs import FamilyDocuments
 from fontalloy_core.local_fonts import LocalFonts
 from fontalloy_core.normalize import apply_quote_dash_policy
 from fontalloy_core.preview_matrix import Preview, pick_scans, plan_preview
@@ -101,7 +101,7 @@ from fontalloy_core.precedence import (
     resolve_precedence,
     winner_selection_order,
 )
-from fontalloy_core.recipe import Recipe, _parse_interval, parse_recipe
+from fontalloy_core.recipe import _parse_interval, parse_recipe
 
 #: The request's top-level fields (mirrors the recipe field discipline).
 REQUEST_FIELDS = ("picks", "rules", "sets", "universe", "preview")
@@ -117,7 +117,7 @@ def resolve_document(
     manifest: Path | str | None = None,
     fonts_dir: Path | str | None = None,
     scans: LocalFonts | None = None,
-    verify: Callable[[Recipe], None] | None = None,
+    catalog: FamilyDocuments | None = None,
 ) -> dict[str, Any]:
     """Resolve one precedence request to its response document.
 
@@ -148,9 +148,7 @@ def resolve_document(
 
         recipe = _resolve_catalog(recipe, manifest, fonts_dir)
 
-    if verify:
-        verify(recipe)
-    groups = pick_scans(recipe, scans or LocalFonts())
+    groups = pick_scans(recipe, scans or LocalFonts(), catalog)
     preview = plan_preview(recipe, groups) if options is not None else None
     if preview is not None:
         groups = {key: [face] for key, face in preview.faces.items()}

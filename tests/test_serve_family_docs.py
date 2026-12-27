@@ -337,6 +337,37 @@ def manifest(tmp_path: Path, site: PickerSite) -> Path:
 class TestFamiliesDocument:
     """GET /catalog/families — the successor of the variant/face-set model."""
 
+    def test_preview_reuses_verified_catalog_faces_but_checks_each_file(
+        self, site, catalog_dir, work_dir, manifest, tmp_path, monkeypatch
+    ):
+        from fontalloy_core.errors import BuildError
+        from fontalloy_core.serve import ServeOptions, ServeState
+
+        state = ServeState(ServeOptions(
+            catalog_dir=catalog_dir, catalog_release_origin=site.release_origin,
+            manifest=manifest, work_dir=work_dir,
+        ), 0, tmp_path)
+        state.catalog_sync._run_pass()
+        state.family_docs._pass()
+        doc = state.family_docs.documents()["families"][0]
+        cut = next(c for c in doc["cuts"] if c["variant"] == "Nerd Font")
+        faces = [{"path": f["path"], "face": f["face_index"]} for f in cut["faces"]]
+        assert len(faces) == 2
+
+        def fail(*args, **kwargs):
+            raise AssertionError("catalog coverage was already scanned in a worker")
+
+        monkeypatch.setattr("fontalloy_core.quota.run_worker", fail)
+        request = {"picks": {"base": {"faces": faces}}, "preview": {}}
+        result = state.precedence_resolve(request)
+        assert result["preview"]["slots"] == 2
+        assert result["preview"]["weight"] == 400
+        assert result["runs"]
+        monkeypatch.setattr(state.catalog_sync, "request_family_fetch", lambda *_a, **_kw: 202)
+        Path(faces[0]["path"]).write_bytes(b"changed")
+        with pytest.raises(BuildError, match="needs repair"):
+            state.precedence_resolve(request)
+
     def test_an_empty_serve_lists_no_families(self, fontalloy_exe, work_dir, tmp_path):
         with running_service(
             fontalloy_exe, ["--port", "0", "--work-dir", str(work_dir)], cwd=tmp_path

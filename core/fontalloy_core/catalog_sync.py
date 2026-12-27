@@ -403,8 +403,8 @@ class CatalogSync:
         self._scope_event.set()
         return None
 
-    def verify_source(self, path: Path) -> None:
-        """Check the selected file against the ingest record, once per use.
+    def verify_source(self, path: Path) -> tuple[str, str] | None:
+        """Return (family, file digest) for a verified catalog path.
 
         A modified file of equal length also gets a digest check. A
         persistent failure must not create a download loop. An explicit
@@ -424,7 +424,7 @@ class CatalogSync:
                 if info.st_size == claim[1].get(path.name) and (
                     info.st_mtime_ns <= marker.stat().st_mtime_ns or sha256_of(path) == digest
                 ):
-                    return
+                    return family.family, digest
             except OSError:
                 pass
         self.request_family_fetch(family.family, repair=True)

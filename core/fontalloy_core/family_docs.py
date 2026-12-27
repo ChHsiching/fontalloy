@@ -622,6 +622,7 @@ def _face_entry(family: str, file: str, sha256: str, scan: FaceScan) -> dict[str
         "italic": scan.info.italic,
         "style_consistent": scan.info.style_consistent,
         "variable": scan.info.variable,
+        "glyphs": scan.glyphs,
         "coverage": {
             "codepoints": scan.codepoints,
             "placeholders": scan.placeholders,
@@ -1075,6 +1076,38 @@ class FamilyDocuments:
         return {"scanning": scanning, "families": families}
 
     # -- byte sources (the serve's face and preview endpoints) ------------------
+
+    def preview_scans(self, paths: list[Path]) -> dict[str, list[FaceScan]]:
+        """Reuse worker results only for the exact files verified on this request."""
+        if self._dir is None:
+            return {}
+        verified: dict[str, dict[Path, str]] = {}
+        for path in dict.fromkeys(paths):
+            source = self._sync.verify_source(path)
+            if source is not None:
+                family, digest = source
+                verified.setdefault(family, {})[path] = digest
+        scans: dict[str, list[FaceScan]] = {}
+        for family, files in verified.items():
+            with self._lock:
+                entry = self._built.get(family)
+            if entry is None:
+                continue
+            seen = set()
+            for cut in entry.document["cuts"]:
+                for face in cut["faces"]:
+                    path = Path(face["path"])
+                    key = (path, face["face_index"])
+                    if key in seen or files.get(path) != face["sha256"]:
+                        continue
+                    seen.add(key)
+                    # Older documents omitted these fields. Only coverage
+                    # and style are used in a preview, never the glyph count.
+                    scan = face_scan_from_json({
+                        "glyphs": 0, "style_consistent": True, **face, **face["coverage"],
+                    })
+                    scans.setdefault(str(path), []).append(scan)
+        return scans
 
     def face_source(self, family: str, file: str) -> tuple[Path, str] | None:
         """One release-listed face's path and pinned sha256, or None.

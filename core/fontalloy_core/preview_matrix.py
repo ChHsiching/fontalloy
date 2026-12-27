@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from fontalloy_core.errors import BuildError
-from fontalloy_core.family_docs import FaceScan
+from fontalloy_core.family_docs import FaceScan, FamilyDocuments
 from fontalloy_core.load import FaceInfo, aggregate_families, resolve_slot_faces
 from fontalloy_core.local_fonts import LocalFonts
 from fontalloy_core.matrix import matrix_keys, nearest_info
@@ -51,7 +51,9 @@ class Preview:
         }
 
 
-def pick_scans(recipe: Recipe, cache: LocalFonts) -> dict[str, list[FaceScan]]:
+def pick_scans(
+    recipe: Recipe, cache: LocalFonts, catalog: FamilyDocuments | None = None
+) -> dict[str, list[FaceScan]]:
     """Read coverage from the same stamped, quota-isolated scan as a pick."""
     refs = {"base": recipe.base}
     refs.update({f"donor-{i}": ref for i, ref in enumerate(recipe.donors)})
@@ -59,7 +61,10 @@ def pick_scans(recipe: Recipe, cache: LocalFonts) -> dict[str, list[FaceScan]]:
     def paths(ref: FontRef) -> tuple[Path, ...]:
         return ref.paths or ((ref.path,) if ref.path is not None else ())
 
-    batch = cache.scan_paths([p for ref in refs.values() for p in paths(ref)])
+    inputs = [p for ref in refs.values() for p in paths(ref)]
+    known = catalog.preview_scans(inputs) if catalog else {}
+    batch = cache.scan_paths([p for p in inputs if str(p) not in known])
+    batch.update(known)
     picks: dict[str, list[FaceScan]] = {}
     for key, ref in refs.items():
         faces = []
