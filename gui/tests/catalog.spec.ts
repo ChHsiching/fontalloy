@@ -841,6 +841,43 @@ test.describe("the serve-backed catalog", () => {
     }
   });
 
+  test("the completed count excludes indexing and unusable families", async ({ page }) => {
+    const { url, dispose } = await startCatalogServe(FAMILY_SPECS.slice(0, 2));
+    let indexing = true;
+    try {
+      // Keep one archive fully synced but hold its document at the
+      // indexing stage, then supply a worker failure for that family.
+      await page.route(url + "/catalog/families", async route => {
+        const response = await route.fetch();
+        const body = await response.json();
+        for (const doc of body.families) {
+          if (doc.family !== "AlloySerif" || doc.readiness !== "done") continue;
+          doc.readiness = indexing ? "indexing" : "failed";
+          doc.error = indexing ? null : "No usable faces in this family";
+          if (indexing) body.scanning = true;
+        }
+        await route.fulfill({ response, json: body });
+      });
+      await openOnServe(page, url);
+      await expect(familyStatus(page, "AlloySans")).toHaveText("已完成", { timeout: 30_000 });
+      await expect(familyStatus(page, "AlloySerif")).toHaveText("索引中", { timeout: 30_000 });
+      await expect(catalogTotal(page)).toHaveText("2");
+      await expect.soft(catalogDone(page)).toHaveText("1");
+      indexing = false;
+      await sweepDone(page);
+      await expect(screen(page)).toBeHidden();
+      await expect(familyStatus(page, "AlloySerif")).toHaveText("索引失败");
+      await expect(screen(page)).toContainText("部分字体索引失败");
+      await expect(catalogDone(page)).toHaveText("1");
+      await expect(screen(page).locator(".catalog-ready")).not.toHaveClass(/\bon\b/);
+      await pointerClick(page, page.locator('[data-role="picker-en"] .kit-hd'));
+      await expect(pickerNote(page)).toContainText("AlloySerif 索引失败");
+      await expect(pickerNote(page)).not.toContainText("网络");
+    } finally {
+      await dispose();
+    }
+  });
+
   test("replacing a catalog family releases prior and superseded faces", async ({ page }) => {
     const { url, dispose } = await startCatalogServe(FAMILY_SPECS.slice(0, 2));
     const gate = new Gate();

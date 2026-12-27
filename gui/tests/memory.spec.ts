@@ -424,8 +424,8 @@ test.describe("renderer memory (ticket #32: the MEMORY RED LINE)", () => {
     await expect(
       page.locator(".catalog-screen [data-stat='catalog-done']"),
     ).toHaveText(String(families), { timeout: 60_000 });
-    // The counter tracks completed archives. The first-run screen
-    // stays up while the worker indexes the remaining faces.
+    // Wait for the service's terminal status before checking the
+    // overlay. All rows can finish during the preceding poll.
     await page.waitForFunction(
       () => document.documentElement.dataset.catalogSweep === "done",
       undefined,

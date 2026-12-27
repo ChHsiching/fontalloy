@@ -150,6 +150,14 @@ function ensureFileInput(): HTMLInputElement {
  * intercepts drops; nobody listens).
  */
 
+// A verified archive can still fail indexing. Downloading it again
+// cannot reset this worker failure during the same run (ADR-0007).
+function indexFailed(doc: CatalogFamilyDoc | undefined): boolean {
+  return doc?.readiness === "failed" && store.get().catalog.progress.some(
+    entry => entry.family === doc.family && entry.state === "done",
+  );
+}
+
 /**
  * A family's readiness (the serve document's own state) as an inline
  * row/chip tag. `done` families carry no tag; everything else states
@@ -173,7 +181,7 @@ function readinessTag(doc: CatalogFamilyDoc | undefined): string | undefined {
     case "indexing":
       return "索引中…";
     case "failed":
-      return "下载失败";
+      return indexFailed(doc) ? "索引失败" : "下载失败";
     case "unsynced":
       return "未同步";
     case "absent":
@@ -185,6 +193,10 @@ function readinessTag(doc: CatalogFamilyDoc | undefined): string | undefined {
 
 /** Catalog status line for the popup footer (visible text, never hover). */
 function catalogNote(catalog: CatalogState): string | null {
+  const failedIndex = catalog.documents.find(indexFailed);
+  if (failedIndex && catalog.status === "ready") {
+    return `${failedIndex.family} 索引失败。可重新打开应用后重试，或加载本地字体。`;
+  }
   if (catalog.status === "unavailable") {
     if (synthStore.get().service.status === "sidecar-timeout") {
       return synthStore.get().service.error ?? "字体服务未能启动，请重新打开应用。";
@@ -451,7 +463,7 @@ function rowChips(
       id: cut.id,
       label,
       on: selectedCutId === cut.id,
-      disabled: !synced && !downloadable,
+      disabled: !synced && (!downloadable || indexFailed(doc)),
       tag: synced ? undefined : (readinessTag(doc) ?? "未收录"),
     };
   });
@@ -711,7 +723,9 @@ export function mountPicker(
       }
     } catch {
       if (action !== intent) return;
-      error = `${family} 下载失败，请检查网络连接后重试。`;
+      error = indexFailed(documentsOf().find(doc => doc.family === family))
+        ? `${family} 索引失败，请重新打开应用后重试。`
+        : `${family} 下载失败，请检查网络连接后重试。`;
       rerender();
     }
   };
@@ -855,7 +869,7 @@ export function mountPicker(
     const canCancel = (doc: CatalogFamilyDoc): boolean =>
       ["queued", "downloading", "extracting", "verifying"].includes(doc.readiness);
     const progressText = (doc: CatalogFamilyDoc): string | undefined => {
-      if (catalog.scope !== "on-demand") return tagWithProgress(doc);
+      if (catalog.scope !== "on-demand" || indexFailed(doc)) return tagWithProgress(doc);
       if (doc.readiness === "pending") return "未下载";
       if (doc.readiness === "failed") return "下载失败 · 点击重试";
       if (canCancel(doc)) return `${tagWithProgress(doc)} · 取消`;
@@ -983,7 +997,7 @@ export function mountPicker(
             // keeps the listing font, exactly as before).
             pickFamily: cssKey ?? undefined,
             meta,
-            disabled: !anyDone && !onDemand,
+            disabled: !anyDone && (!onDemand || memberDocs.every(indexFailed)),
             // Red is for FAILURES only (failed/absent) — an off row
             // waiting on sync or indexing is progress, not an error,
             // and must not read as one (the r31v4 "red 索引构建中"
