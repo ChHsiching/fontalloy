@@ -763,6 +763,18 @@ let activeGrid: CharGrid | null = null;
  */
 let livePageSize = CELLS_PER_PAGE;
 
+// Missing cells can be selected for review only. Never carry such a
+// selection or its undo stack across the boundary to an editable view.
+function navigate(categoryId: string, page = 1, selectedCodepoint: number | null = null): void {
+  const switchScope = (store.get().categoryId === MISSING_CATEGORY_ID) !==
+    (categoryId === MISSING_CATEGORY_ID);
+  if (switchScope) clearSelectionUndo();
+  store.set({
+    categoryId, page, selectedCodepoint,
+    ...(switchScope ? { selection: [], selectionAnchor: null } : {}),
+  });
+}
+
 /**
  * Locate a typed codepoint (hex form or a single character): jump to its
  * category page, set the details cursor on it, and scroll it into view.
@@ -782,7 +794,7 @@ export function locateQuery(raw: string): void {
   const index = codepointIndex(categoryId, cp);
   if (index === null) return; // not browsable here — silent no-op
   page = Math.floor(index / livePageSize) + 1;
-  store.set({ categoryId, page, selectedCodepoint: cp });
+  navigate(categoryId, page, cp);
   // Bring the cell into view (prototype parity: locate scrolls to it).
   window.setTimeout(() => {
     const cell = activeGrid?.cellAt(String.fromCodePoint(cp));
@@ -1000,6 +1012,11 @@ export function mountCharmap(root: HTMLElement): void {
     } = store.get();
     const { base, donor } = pickRefs();
     const missing = missingCodepoints();
+    if (categoryId === MISSING_CATEGORY_ID && missing.count === 0) {
+      // The chip disappears when the last pick has been unloaded.
+      navigate(ALL_CATEGORY_ID);
+      return;
+    }
     const last =
       categoryId === MISSING_CATEGORY_ID
         ? Math.max(1, Math.ceil(missing.count / livePageSize))
@@ -1088,20 +1105,11 @@ export function mountCharmap(root: HTMLElement): void {
           ? MISSING_CATEGORY_ID
           : (group?.id ?? null),
       activeBlockId: categoryId,
-      onGroup: (id) => {
-        store.set({
-          categoryId:
-            id === MISSING_CATEGORY_ID
-              ? MISSING_CATEGORY_ID
-              : id === null || id === "all"
-                ? ALL_CATEGORY_ID
-                : groupCategoryId(id),
-          page: 1,
-        });
-      },
-      onBlock: (id) => {
-        store.set({ categoryId: id, page: 1 });
-      },
+      onGroup: (id) => navigate(
+        id === MISSING_CATEGORY_ID ? MISSING_CATEGORY_ID
+          : id === null || id === "all" ? ALL_CATEGORY_ID : groupCategoryId(id),
+      ),
+      onBlock: (id) => navigate(id),
     });
   }
 

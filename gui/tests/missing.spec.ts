@@ -234,6 +234,33 @@ test.describe("missing glyph scope", () => {
     await expect(tail.last()).toHaveAttribute("data-cp", "U+" + last.toString(16).toUpperCase());
   });
 
+  test("unloading the last pick leaves the missing view and its review selection", async ({ page }) => {
+    await openWithOneFont(page, "en", makeLocalFixtures().base);
+    const chip = page.locator(".kit-cat-g[data-group='missing']");
+    await pointerClick(page, chip);
+    await pointerClick(page, page.locator("[data-role='toggle-multi']"));
+    await pointerClick(page, page.locator(".charmap-grid .kit-cell").first());
+    await expect(page.locator(".charmap-grid .kit-cell.sel")).toHaveCount(1);
+    await pointerClick(page, page.locator('[data-role="picker-en"] .kit-hd'));
+    await pointerClick(page, page.locator("[data-picker-popup='en'] .kit-fp[aria-pressed='true']"));
+    await expect(chip).toHaveCount(0);
+    await expect(page.locator(".kit-toolrow")).not.toContainText("缺失字符无法指定来源");
+    await expect(page.locator(".charmap-grid .kit-cell").first()).toHaveAttribute("data-cp", "U+0021");
+    await expect(page.locator(".charmap-grid .kit-cell.sel")).toHaveCount(0);
+    await expect(page.locator("[data-role='batch-count']")).toHaveCount(0);
+  });
+
+  test("missing review cells cannot become a batch assignment after navigating away", async ({ page }) => {
+    await openWithOneFont(page, "en", makeLocalFixtures().base);
+    await pointerClick(page, page.locator(".kit-cat-g[data-group='missing']"));
+    await pointerClick(page, page.locator("[data-role='toggle-multi']"));
+    await pointerClick(page, page.locator(".charmap-grid .kit-cell").first());
+    await expect(page.locator(".charmap-grid .kit-cell.sel")).toHaveCount(1);
+    await pointerClick(page, page.locator(".kit-cat-g[data-group='all']"));
+    await expect(page.locator(".charmap-grid .kit-cell.sel")).toHaveCount(0);
+    await expect(page.locator("[data-role='batch-count']")).toHaveCount(0);
+  });
+
   test("Shift selects only the intervening missing cells across a covered run", async ({ page }) => {
     await openWithOneFont(page, "en", makeLocalFixtures().base);
     await pointerClick(page, page.locator(".kit-cat-g[data-group='missing']"));
