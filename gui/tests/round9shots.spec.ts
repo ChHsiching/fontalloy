@@ -26,7 +26,6 @@ const NOTES_SHOTS = resolve(
   dirname(fileURLToPath(import.meta.url)),
   "..",
   "..",
-  "..",
   "fontalloy-notes",
   "round9-shots",
 );

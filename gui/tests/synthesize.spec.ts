@@ -634,7 +634,7 @@ test.describe("sidecar synthesize", () => {
       expect(Math.abs(geo.label.top - geo.lineRects[0]!.top)).toBeLessThanOrEqual(4);
       // Evidence shot for the vision gate.
       await sourceFact.screenshot({
-        path: "C:/Users/Administrator/Git/fontalloy-notes/shots/r22-align-source.png",
+        path: test.info().outputPath("r22-align-source.png"),
       });
       // Round 22 (owner item 2), the second named row: 行高保持不变's
       // label sits level with its value's first line too.

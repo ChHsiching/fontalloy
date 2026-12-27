@@ -1,7 +1,7 @@
 import { test as base, expect, chromium, type Locator, type Page } from "@playwright/test";
 import { existsSync, mkdtempSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
-import { spawn } from "node:child_process";
+import { journeyAssets as RUN_ASSETS, verifyJourneyFont } from "./journey-font";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -75,20 +75,9 @@ import { journeyCatalogFlags } from "./journey-catalog";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, "../..");
-/** The shared notes repository, three levels above gui/tests. */
-const NOTES_DIR = resolve(here, "..", "..", "..", "fontalloy-notes");
+const NOTES_DIR = resolve(repoRoot, "fontalloy-notes");
 const REPORT_PATH = resolve(NOTES_DIR, "journey-report-gui.json");
 
-/**
- * The SOURCE of the journey site's real binaries (#40: the 16.9GB
- * layout is read by exact file, never served): a checkout whose
- * `assets/fonts` the `fontalloy assets fetch` layout filled. Override
- * with FONTALLOY_RUN_ASSETS when the run checkout lives elsewhere.
- */
-const RUN_ASSETS = resolve(
-  process.env.FONTALLOY_RUN_ASSETS ??
-    "C:/Users/Administrator/Git/fontalloy-run/assets",
-);
 const RUN_FONTS = resolve(RUN_ASSETS, "fonts");
 
 /* ------------------------------------------------------------------ */
@@ -376,18 +365,15 @@ async function pickCatalogRow(
  * MapleMono/NF-CN entry, and every identity surface then reads the
  * variant's REAL name, 「Maple Mono NF CN」).
  *
- * Round 20 (owner item 2) moved the identities onto the cuts' OWN
- * faces: the row (unselected) reads the DEFAULT cut's representative —
- * MapleMono-NF-Regular.ttf, 「Maple Mono NF」 — and the NF-CN chip pick
- * serves MapleMono-NF-CN-Regular.ttf, 「Maple Mono NF CN」 (before round
- * 20 both cuts collapsed onto the prototype's single MapleMonoCN face,
- * 「Maple Mono CN」, because that was the only Maple face resolved).
+ * The real CJK picker defaults to the cut with Han coverage. The
+ * separate Latin-only NF cut must remain a distinct option.
  */
 async function pickFlagshipPair(page: Page): Promise<void> {
   // Round 9 (owner item 2): rows read the faces' OWN name-table names.
   await pickCatalogRow(page, "en", "JetBrainsMono Nerd Font", /JetBrainsMono/);
   await openPicker(page, "cjk");
-  const mapleRow = pickerRow(page, "cjk", "Maple Mono NF");
+  const mapleRow = pickerRow(page, "cjk", "Maple Mono NF CN");
+  await expect(mapleRow.locator(".kit-vchip[data-chip='MapleMono::NF']")).toHaveText("Maple Mono NF");
   const nfCnChip = mapleRow.locator(".kit-vchip[data-chip='MapleMono::NF-CN']");
   await expect(nfCnChip).toBeVisible();
   await rawClick(page, nfCnChip);
@@ -617,83 +603,6 @@ async function assertRowsFull(page: Page, isLastPage: boolean): Promise<void> {
 }
 
 /* ------------------------------------------------------------------ */
-/* J9's real-serve plumbing                                            */
-/* ------------------------------------------------------------------ */
-
-/** The repo's own venv python (fontTools ships with the core). */
-function venvPython(): string {
-  return resolve(repoRoot, ".venv/Scripts/python.exe");
-}
-
-/** Parse a built font with fontTools: family, cmap size, CJK presence.
- *  A round-12 family artifact is a ttc collection — read its face 0. */
-async function parseBuiltFont(path: string): Promise<{
-  family: string | null;
-  slotFamilies: string[];
-  cmap: number;
-  cjkCodepoints: number;
-}> {
-  const script = resolve(
-    await mkdtemp(resolve(tmpdir(), "fontalloy-journey-parse-")),
-    "parse.py",
-  );
-  await writeFile(
-    script,
-    [
-      "import json, sys",
-      "from fontTools.ttLib import TTFont",
-      "with open(sys.argv[1], 'rb') as stream:",
-      "    collection = stream.read(4) == b'ttcf'",
-      "# The identity slot: build.py sorts slots by weight ascending, so",
-      "# slot 0 is the LIGHTEST face and carries its weight in the family",
-      "# name ('ChHsich Thin'). The bare-family Regular slot is the one",
-      "# whose nameID 1 IS the family and whose subfamily is Regular.",
-      "from fontTools.ttLib import TTCollection",
-      "font = TTFont(sys.argv[1], fontNumber=0)",
-      "if collection:",
-      "    for cand in TTCollection(sys.argv[1]).fonts:",
-      "        if (cand['name'].getDebugName(1) == 'ChHsich'",
-      "                and cand['name'].getDebugName(2) == 'Regular'):",
-      "            font = cand",
-      "            break",
-      "cmap = font.getBestCmap() or {}",
-      "print(json.dumps({",
-      "    'family': font['name'].getDebugName(1),",
-      "    'slotFamilies': [",
-      "        f['name'].getDebugName(1)",
-      "        for f in (TTCollection(sys.argv[1]).fonts if collection else [font])",
-      "    ],",
-      "    'cmap': len(cmap),",
-      "    'cjkCodepoints': sum(1 for c in cmap if 0x4E00 <= c <= 0x9FFF),",
-      "}))",
-    ].join("\n"),
-  );
-  return new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn(venvPython(), [script, path], {
-      cwd: repoRoot,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let out = "";
-    let err = "";
-    child.stdout.on("data", (chunk: Buffer) => (out += chunk.toString()));
-    child.stderr.on("data", (chunk: Buffer) => (err += chunk.toString()));
-    child.on("error", rejectPromise);
-    child.on("close", (code: number | null) => {
-      if (code !== 0) {
-        rejectPromise(new Error(`fontTools parse exited ${code}: ${err}`));
-        return;
-      }
-      resolvePromise(JSON.parse(out.trim()) as {
-        family: string | null;
-        slotFamilies: string[];
-        cmap: number;
-        cjkCodepoints: number;
-      });
-    });
-  });
-}
-
-/* ------------------------------------------------------------------ */
 /* J2's tiny fixture catalog (ticket #37: no real origin for pickers)  */
 /* ------------------------------------------------------------------ */
 
@@ -843,7 +752,7 @@ async function startJourneyPickerServe(): Promise<{
  * seconds (J2's own site proves the class), so the ~60s setup timeouts
  * hold even at BelowNormal on a busy machine.
  */
-async function buildColoringSite(): Promise<FetchedLayoutSite> {
+async function buildColoringSite(mediumPair = false): Promise<FetchedLayoutSite> {
   const face = (family: string, file: string): string => {
     const p = resolve(RUN_FONTS, family, file);
     if (!existsSync(p)) {
@@ -860,7 +769,7 @@ async function buildColoringSite(): Promise<FetchedLayoutSite> {
   // (the round-13 economy route is J9's alone). J9's narrowed slice
   // (Medium/MediumItalic) and every identity face live in this set.
   const jetbrainsDir = resolve(RUN_FONTS, "JetBrainsMono");
-  const jetbrainsFaces = (await readdir(jetbrainsDir))
+  const completeCut = (await readdir(jetbrainsDir))
     .filter((f) => f.startsWith("JetBrainsMonoNerdFont-") && f.endsWith(".ttf"))
     .sort();
   for (const required of [
@@ -868,13 +777,16 @@ async function buildColoringSite(): Promise<FetchedLayoutSite> {
     "JetBrainsMonoNerdFont-Medium.ttf",
     "JetBrainsMonoNerdFont-MediumItalic.ttf",
   ]) {
-    if (!jetbrainsFaces.includes(required)) {
+    if (!completeCut.includes(required)) {
       throw new Error(
         `the full JetBrainsMono Nerd Font cut is incomplete: ${required} ` +
           `missing under ${jetbrainsDir}`,
       );
     }
   }
+  const jetbrainsFaces = mediumPair
+    ? completeCut.filter((name) => /-Medium(Italic)?\.ttf$/.test(name))
+    : completeCut;
   return buildFetchedLayoutSite([
     {
       family: "JetBrainsMono",
@@ -1977,26 +1889,23 @@ test.describe("user journey", () => {
         const cell = page.locator(
           ".charmap-grid .kit-cell[data-cp='U+3001']",
         );
-        // The DEFAULT side (全用中文) already matches the effective
-        // outcome — the assignment is an idempotent no-op: the cell keeps
-        // its no-rule "default" via and carries no dot.
+        // The base and donor both carry U+FF5B and U+FF5D. The base
+        // lacks U+3001, so the rule changes two suppliers in the group
+        // without changing the punctuation cell's actual supplier.
+        await expect(cell).toHaveAttribute("data-via", "default", { timeout: 30_000 });
+        const adjusted = page.locator("[data-stat='adjusted']");
+        const adjustedBefore = await adjusted.textContent();
         await pointerClick(
           page,
           groupRow.locator(".kit-mseg button", { hasText: /^全用中文$/ }),
         );
-        await expect(cell).toHaveAttribute("data-via", "default");
+        await expect(cell).toHaveAttribute("data-via", /rule-\d+/, { timeout: 30_000 });
+        await expect(cell).toHaveAttribute("data-winner", "donor-0");
         await expect(cell).not.toHaveClass(/ov/);
-        const adjustedBefore = await page
-          .locator("[data-stat='adjusted']")
-          .textContent();
-        // …the declared-OTHER side (全用英文) writes the rule. The BASE
-        // lacks the glyph (JetBrains Mono has no CJK punctuation), so
-        // absence-never-overrides fills the slot from the donor — the
-        // WINNER stays donor-0 and the rule now owns the codepoint
-        // (via), but round 8's dot means 实际生效: nothing actually
-        // changed supplier, so NO dot — and the 已调整 counter stays 0
-        // (an English assignment's [base, donor] preference IS the
-        // default chain; nothing flips).
+        const previous = Number(adjustedBefore!.replace(/,/g, ""));
+        await expect(adjusted).toHaveText((previous + 2).toLocaleString("en-US"), { timeout: 30_000 });
+        // English preference restores the braces to the base. The
+        // Chinese punctuation still falls back to the donor.
         await pointerClick(
           page,
           groupRow.locator(".kit-mseg button", { hasText: /^全用英文$/ }),
@@ -2005,13 +1914,8 @@ test.describe("user journey", () => {
           timeout: 30_000,
         });
         await expect(cell).not.toHaveClass(/ov/);
-        // The English assignment adds NOTHING to the 已调整 counter
-        // (its [base, donor] preference IS the default chain, so no
-        // supplier changes): the count J6.2's latin assignment left
-        // stays exactly as it was.
-        await expect(page.locator("[data-stat='adjusted']")).toHaveText(
-          adjustedBefore,
-        );
+        // Only the earlier Latin assignment remains effective.
+        await expect(adjusted).toHaveText(adjustedBefore, { timeout: 30_000 });
         await expect(
           page.locator("[data-role='rule-row'][data-kind='group']").first(),
         ).toContainText("所有中日韩文字字符用英文字体");
@@ -2596,7 +2500,7 @@ test.describe("user journey", () => {
     // unlike the fixture helper, it does not await it internally — so
     // await it here or encodeURIComponent would stringify the promise
     // object.)
-    const j9Site = await buildColoringSite();
+    const j9Site = await buildColoringSite(true);
     const service = await spawnServeOverFonts(j9Site.fontsDir, [
       "--manifest",
       j9Site.manifestPath,
@@ -2606,25 +2510,9 @@ test.describe("user journey", () => {
       await rm(j9Site.root, { recursive: true, force: true });
     });
     const serviceUrl = await service.url;
-    // Verification economy (owner, round 13): the app really submits the
-    // FULL family cut (16 faces ≈ 8 min of grafting); the full-matrix
-    // behavior is separately pinned by synthesize.spec's multi-slot test
-    // on fixtures. This journey narrows ONLY the submitted pattern to a
-    // two-face slice (Medium + MediumItalic) so the production path
-    // (catalog-family ref + pattern → ttc multi-slot) stays covered at
-    // journey speed.
-    await page.route(
-      /\/builds$/,
-      async (route) => {
-        const req = route.request();
-        if (req.method() !== "POST") return route.continue();
-        const body = req.postDataJSON();
-        if (body?.base?.pattern?.includes("*")) {
-          body.base.pattern = "JetBrainsMonoNerdFont-M*.ttf";
-        }
-        return route.continue({ postData: JSON.stringify(body) });
-      },
-    );
+    // J9 uses the two real Medium faces in its own fixture so the
+    // picker, preview, report and saved TTC all see the same inputs.
+    // The submitted request is never rewritten by the test.
     currentSaveDir = await mkdtemp(resolve(tmpdir(), "fontalloy-j9-save-"));
     dialogSaveCalls = 0;
     try {
@@ -2949,34 +2837,18 @@ test.describe("user journey", () => {
           const savedLine = page.locator("[data-build-saved-path]").first();
           await expect(savedLine).toContainText(/\.ttc$/);
           const savedPath = (await savedLine.getAttribute("title"))!;
-          const parsed = await parseBuiltFont(savedPath.trim());
-          // The identity slot (bare family + Regular subfamily) is the
-          // donor-weight addition's 400 slot (acceptance item 10: the
-          // donor's unique weight gets a real output slot; build.py
-          // sorts slots by weight ascending, so it is also slot 0).
-          // Round 23 (owner item 6) stays pinned through slotFamilies:
-          // the intercepted "…-M*.ttf" base narrows to Medium, and a
-          // non-RIBBI weight splits nameID 1 into family + subfamily
-          // ("ChHsich Medium"), exactly the naming that keeps a
-          // 16-face output's weights distinguishable.
-          expect(parsed.family).toBe("ChHsich");
-          expect(parsed.slotFamilies).toContain("ChHsich Medium");
-          expect(parsed.cmap).toBeGreaterThan(0);
-          expect(
-            parsed.cjkCodepoints,
-            "the donor's CJK codepoints must live in the built font",
-          ).toBeGreaterThan(0);
-          // Round 12 (owner item 3): 另存为 on the completed row routes
-          // through the DIALOG seam — the completion line moves to the
-          // chosen location and the as- copy parses too.
+          await verifyJourneyFont(savedPath.trim(), true);
+          // Save As must transfer the same collection and keep its extension.
           await pointerClick(
             page,
             page.locator("[data-build-saveas]").first(),
           );
-          await expect(savedLine).toHaveText(/as-ChHsich\.ttf$/, {
+          await expect(savedLine).toHaveText(/as-ChHsich\.ttc$/, {
             timeout: 30_000,
           });
           expect(dialogSaveCalls).toBe(1);
+          const copy = await savedLine.getAttribute("title");
+          await verifyJourneyFont(copy!.trim(), true);
         });
 
         await step("J9.6 a second build queues while the first owns the worker", async () => {
@@ -2998,21 +2870,17 @@ test.describe("user journey", () => {
             { timeout: 30_000 },
           );
           await expect(queued).toHaveText(/排队中/, { timeout: 30_000 });
-          // The handoff: row 1's family matrix completes, and the queued
-          // build then LEAVES the queue and starts. Waiting for the
-          // queued matrix to fully settle would double the journey's
-          // multi-minute build cost for no additional queue semantics.
+          // Both queued and running work must settle with an actual saved path.
           await expect(running).toHaveText("完成", { timeout: 900_000 });
-          await expect(queued).toHaveText(
-            /正在合成|读取字体|规划字重|解析规则|移植字形|改写名称表|保存输出|生成报告|完成/,
-            { timeout: 900_000 },
-          );
+          await expect(queued).toHaveText("完成", { timeout: 900_000 });
+          await expect(page.locator("[data-build-saved-path]")).toHaveCount(3);
         });
 
         await step("J9.7 zero JS errors across the journey", assertNoJsErrors);
       });
     } finally {
       await service.dispose();
+      if (currentSaveDir) await rm(currentSaveDir, { recursive: true, force: true });
       currentSaveDir = null;
     }
   });
