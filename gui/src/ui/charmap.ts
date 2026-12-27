@@ -41,7 +41,7 @@ import {
 import { cssFamily } from "../kit/pickerPopup";
 import { fontDisplayName } from "../fonts/registry";
 import { isIconCodepoint } from "../unicode/universe";
-import { inIntervals, intersectIntervals, intervalPage, subtractIntervals, type CpIntervals } from "../unicode/intervalMath";
+import { inIntervals, intersectIntervals, intervalIndex, intervalPage, subtractIntervals, type CpIntervals } from "../unicode/intervalMath";
 import { mountCharPopup, type CharPopupFacts } from "../kit/charPopup";
 import { mountRangePopup } from "../kit/rangePopup";
 import { mountCategoryChips, type CategoryChips } from "../kit/categoryChips";
@@ -952,6 +952,12 @@ export function mountCharmap(root: HTMLElement): void {
   window.addEventListener("pointerup", stopPaint);
   window.addEventListener("pointercancel", stopPaint);
 
+  function indexInView(categoryId: string, cp: number): number | null {
+    return categoryId === MISSING_CATEGORY_ID
+      ? intervalIndex(missingCodepoints().intervals, cp)
+      : codepointIndex(categoryId, cp);
+  }
+
   /** Shift-extend the selection from the anchor to `cp`, in the current
    *  category's enumeration (the aggregate view skips the surrogate gap).
    *  Without an anchor in this category the click starts a fresh one. */
@@ -959,17 +965,18 @@ export function mountCharmap(root: HTMLElement): void {
     const { selectionAnchor, categoryId } = store.get();
     const anchorIndex =
       selectionAnchor !== null
-        ? codepointIndex(categoryId, selectionAnchor)
+        ? indexInView(categoryId, selectionAnchor)
         : null;
-    const cpIndex = codepointIndex(categoryId, cp);
+    const cpIndex = indexInView(categoryId, cp);
     if (selectionAnchor === null || anchorIndex === null || cpIndex === null) {
       beginSelectionGesture([cp], cp);
       return;
     }
     const lo = Math.min(anchorIndex, cpIndex);
     const hi = Math.max(anchorIndex, cpIndex);
-    const range: number[] = [];
-    for (let n = lo; n <= hi; n++) range.push(nthCodepoint(categoryId, n));
+    const range = categoryId === MISSING_CATEGORY_ID
+      ? intervalPage(missingCodepoints().intervals, lo, hi - lo + 1)
+      : Array.from({ length: hi - lo + 1 }, (_, i) => nthCodepoint(categoryId, lo + i));
     beginSelectionGesture(range, selectionAnchor);
   }
 

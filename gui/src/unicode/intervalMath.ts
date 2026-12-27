@@ -96,6 +96,17 @@ export function inIntervals(intervals: CpIntervals, cp: number): boolean {
   return false;
 }
 
+/** Position in the flattened runs, or null for a gap. */
+export function intervalIndex(intervals: CpIntervals, cp: number): number | null {
+  let offset = 0;
+  for (const [start, end] of intervals) {
+    if (cp < start) return null;
+    if (cp <= end) return offset + cp - start;
+    offset += end - start + 1;
+  }
+  return null;
+}
+
 /** Skip whole intervals and materialize at most one page of codepoints. */
 export function intervalPage(intervals: CpIntervals, offset: number, count: number): number[] {
   const out: number[] = [];

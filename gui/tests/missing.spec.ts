@@ -234,6 +234,26 @@ test.describe("missing glyph scope", () => {
     await expect(tail.last()).toHaveAttribute("data-cp", "U+" + last.toString(16).toUpperCase());
   });
 
+  test("Shift selects only the intervening missing cells across a covered run", async ({ page }) => {
+    await openWithOneFont(page, "en", makeLocalFixtures().base);
+    await pointerClick(page, page.locator(".kit-cat-g[data-group='missing']"));
+    await pointerClick(page, page.locator("[data-role='toggle-multi']"));
+    const cells = page.locator(".charmap-grid .kit-cell");
+    // The fixture covers A–Z. The missing view jumps from @ to [.
+    await pointerClick(page, cells.filter({ hasText: "003F" }));
+    await page.keyboard.down("Shift");
+    try {
+      await pointerClick(page, cells.filter({ hasText: "005B" }));
+    } finally {
+      await page.keyboard.up("Shift");
+    }
+    const selected = page.locator(".charmap-grid .kit-cell.sel");
+    await expect(selected).toHaveCount(3);
+    expect(await selected.evaluateAll(list => list.map(el => el.getAttribute("data-cp"))))
+      .toEqual(["U+003F", "U+0040", "U+005B"]);
+    await expect(page.locator("[data-role='batch-count']")).toHaveCount(0);
+  });
+
   test("a pending resolution does not tell the user a covered A is missing", async ({ page }) => {
     let unblock!: () => void;
     const held = new Promise<void>((resolve) => { unblock = resolve; });
