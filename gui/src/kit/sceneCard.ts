@@ -63,18 +63,18 @@ export function mountSceneCard(
   el.dataset.scene = initial.kind;
   host.appendChild(el);
 
-  let props: SceneCardProps = initial;
   let body: HTMLElement | null = null;
   let select: AppSelect | null = null;
 
-  const buildBody = (): HTMLElement => {
-    const content = props.content ?? {};
-    if (props.kind === "terminal") return buildTerminal(content);
-    if (props.kind === "code") return buildCode(content);
+  const buildBody = (kind: SceneKind, content: SceneContentProps = {}): HTMLElement => {
+    if (kind === "terminal") return buildTerminal(content);
+    if (kind === "code") return buildCode(content);
     return buildDocument(content);
   };
 
-  const render = (): void => {
+  // The content callbacks capture the resolved coverage maps. Only the
+  // controls need to survive rendering while this scene is off screen.
+  const render = ({ content, ...props }: SceneCardProps): void => {
     select?.destroy();
     select = null;
     el.innerHTML = "";
@@ -114,7 +114,7 @@ export function mountSceneCard(
     head.appendChild(expand);
 
     el.appendChild(head);
-    body = buildBody();
+    body = buildBody(props.kind, content);
     if (props.themeId && props.kind === "terminal") {
       applyTerminalTheme(body, props.themeId);
     }
@@ -125,15 +125,8 @@ export function mountSceneCard(
     showFallbackNote(cap, body);
   };
 
-  render();
-
-  return {
-    el,
-    render(next) {
-      props = next;
-      render();
-    },
-  };
+  render(initial);
+  return { el, render };
 }
 
 /* ---------- fullscreen scene view ---------- */

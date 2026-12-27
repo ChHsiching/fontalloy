@@ -1080,6 +1080,7 @@ export function mountCharmap(root: HTMLElement): void {
   let lastGridInputs: unknown[] = [];
   const render = (): void => {
     if (!root.isConnected) {
+      lastGridInputs = [];
       painting = false;
       if (charPopup.isOpen()) charPopup.close();
       rangePopup.close();

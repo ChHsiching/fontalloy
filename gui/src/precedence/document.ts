@@ -106,13 +106,26 @@ function apply(patch: Partial<PrecedenceState>): void {
 
 /** The last landed effective document (pulling the refresh in flight). */
 export function liveDocument(): PrecedenceDocument | null {
-  const key = pullSignature();
-  if (key !== pullKey) {
+  return syncDocument(pickRefs());
+}
+
+function syncDocument(picks: PickRefs, retry = false): PrecedenceDocument | null {
+  // Re-importing the same path can change the ink. Keep undo results
+  // only for these exact records, and drop them on the last unload.
+  const changed = picks.base !== cachedPair?.base || picks.donor !== cachedPair?.donor;
+  const key = pullSignature(picks);
+  if (changed || key !== pullKey) {
+    if (changed) {
+      cache.clear();
+      cachedPair = picks;
+    }
     pullKey = key;
     resetRetry();
     if (precedenceStore.get().document || precedenceStore.get().error) {
       apply({ document: null, deeper: null, error: null });
     }
+    void refresh();
+  } else if (retry) {
     void refresh();
   }
   return precedenceStore.get().document;
@@ -121,7 +134,7 @@ export function liveDocument(): PrecedenceDocument | null {
 /** Coverage of the actual output slot, falling back during a cold scan. */
 export function previewPicks(): PickRefs {
   const picks = pickRefs();
-  const faces = liveDocument()?.preview?.faces;
+  const faces = syncDocument(picks)?.preview?.faces;
   if (!faces) return picks;
   const supply = (font: LoadedFont | null, ref: string): LoadedFont | null => {
     const face = faces[ref];
@@ -285,28 +298,11 @@ async function refresh(): Promise<void> {
   if (document === null) scheduleRetry();
 }
 
-/**
- * The synchronous pull key: the picks' identity plus the rules' wire
- * form. Anything that can change the request changes this string —
- * every other store mutation (paging, selection, mode) keeps it
- * stable, and the async work is skipped entirely.
- */
-function pullSignature(): string {
-  const picks = pickRefs();
+/** Only the settings and rules can change the request for a given pair. */
+function pullSignature(picks: PickRefs): string {
   if (!picks.refs.length) return "none";
-  return JSON.stringify([
-    selectionId(picks.base), selectionId(picks.donor), previewOptions(picks.donor !== null),
-    rulesSig(store.get().rules, picks.donor !== null),
-  ]);
-}
-
-// A re-import of the same path creates a new record, possibly with different ink.
-const ids = new WeakMap<LoadedFont, number>();
-let sequence = 0;
-function selectionId(font: LoadedFont | null): number {
-  if (font === null) return 0;
-  if (!ids.has(font)) ids.set(font, ++sequence);
-  return ids.get(font)!;
+  const hasDonor = picks.donor !== null;
+  return JSON.stringify([previewOptions(hasDonor), rulesSig(store.get().rules, hasDonor)]);
 }
 
 function previewOptions(hasDonor: boolean): Record<string, unknown> {
@@ -438,12 +434,12 @@ function rulesWire(
 /* ------------------------------- cache ------------------------------- */
 
 type Resolution = { document: PrecedenceDocument | null; error: string | null };
+let cachedPair: PickRefs | undefined;
 const cache = new Map<string, Promise<Resolution>>();
 
 /** Share in-flight pulls and undo history within the same pick identities. */
 function fetchDocument(body: Record<string, unknown>): Promise<Resolution> {
-  const { base, donor } = pickRefs();
-  const key = JSON.stringify([selectionId(base), selectionId(donor), body]);
+  const key = JSON.stringify(body);
   const hit = cache.get(key);
   if (hit) return hit;
   const client = synthStore.get().service.client;
@@ -471,15 +467,14 @@ function fetchDocument(body: Record<string, unknown>): Promise<Resolution> {
 // rendering the result clear it and immediately issue another request.
 function retryPending(signal?: "index" | "catalog"): void {
   if (precedenceStore.get().document) return;
-  const { base, donor } = pickRefs();
-  if (!base && !donor) return;
+  const picks = pickRefs();
+  if (!picks.refs.length) return;
   // A late directory listing cannot change an explicit file path.
   // An unrelated catalog download cannot unblock a local pick either.
-  if (signal && ![base, donor].some((font) => font && (
+  if (signal && ![picks.base, picks.donor].some((font) => font && (
     signal === "index" ? font.path === undefined : font.origin === "catalog"
   ))) return;
-  if (pullKey === pullSignature()) void refresh();
-  else liveDocument();
+  syncDocument(picks, true);
 }
 
 // Connection changes can unblock any pick. Only consult a fresh

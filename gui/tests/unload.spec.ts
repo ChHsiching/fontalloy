@@ -233,6 +233,47 @@ test.describe("repeat-click unload (round 18, owner item 3)", () => {
     assertNoJsErrors(jsErrors);
   });
 
+  test("unloading a family releases the resolver documents in either view", async ({ page }) => {
+    test.setTimeout(60_000);
+    await bootWorkspace(page);
+    // Observe the actual decoded responses without retaining their payload.
+    const documents = await page.evaluateHandle(() => {
+      const json = Response.prototype.json;
+      const refs: WeakRef<object>[] = [];
+      Response.prototype.json = async function () {
+        const value = await json.call(this);
+        if (this.url.endsWith("/precedence-resolve") && value.runs) {
+          refs.push(new WeakRef(value));
+        }
+        return value;
+      };
+      return refs;
+    });
+    const switchTo = async (mode: "scene" | "charmap") => {
+      await pointerClick(page, page.locator(`.kit-modebar button[data-value='${mode}']`));
+      await expect(page.locator(`.content-stage[data-mode='${mode}']`)).toBeVisible();
+    };
+    let seen = 0;
+    for (const mode of ["charmap", "scene", "round trip"]) {
+      if (mode === "round trip") await switchTo("charmap");
+      await pickAlloySans(page);
+      await expect(page.locator(".kit-cell[data-cp='U+0041']")).toHaveAttribute("data-winner", "base");
+      if (mode !== "charmap") await switchTo("scene");
+      if (mode === "round trip") await switchTo("charmap");
+      await pickAlloySans(page);
+      await expect(pairTag(page, "base")).toBeHidden();
+      seen++;
+      await expect.poll(async () => {
+        await page.requestGC();
+        return documents.evaluate((refs) => ({
+          seen: refs.length,
+          retained: refs.filter((ref) => ref.deref() !== undefined).length,
+        }));
+      }, { message: mode }).toEqual({ seen, retained: 0 });
+    }
+    await documents.dispose();
+  });
+
   test("re-clicking the picked row unloads that slot; the other side and the initial-state rules hold", async ({
     page,
   }) => {
