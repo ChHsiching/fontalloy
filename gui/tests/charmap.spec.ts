@@ -136,6 +136,22 @@ test.describe("character map", () => {
     return (await gridGeometry(page)).pageSize;
   }
 
+  test("resizing a page preserves the open detail for a cell that stays visible", async ({ page }) => {
+    const first = page.locator(".charmap-grid .kit-cell").first();
+    const popup = page.getByRole("dialog", { name: "字符详情" });
+    await pageSizeAt(page, 1440);
+    await pointerClick(page, first);
+    await expect(popup).toContainText("U+0021");
+    for (const width of [960, 1440]) {
+      await pageSizeAt(page, width);
+      await expect(first).toHaveClass(/cur/);
+      await expect(first).toBeInViewport();
+      await expect(popup).toBeVisible();
+      await expect(popup).toContainText("U+0021");
+      await expect(popup).toBeInViewport({ ratio: 0.99 });
+    }
+  });
+
   test("the previous button moves from the displayed last page after a resize", async ({ page }) => {
     const size = categorySize(ALL_CATEGORY_ID);
     const wide = await pageSizeAt(page, 1440);

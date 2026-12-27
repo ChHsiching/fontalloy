@@ -253,7 +253,7 @@ export function mountCharGrid(host: HTMLElement): CharGrid {
 
   const measureColumns = (freshPage = false): void => {
     const tracks = getComputedStyle(grid).gridTemplateColumns;
-    if (!tracks || tracks === "none" || tracks.includes("repeat(")) return;
+    if (!nodes.length || !tracks || tracks === "none" || tracks.includes("repeat(")) return;
     const widths = tracks.split(/\s+/);
     grid.style.setProperty("--row-height", widths[0]!);
     if (columns !== widths.length) {
@@ -278,37 +278,31 @@ export function mountCharGrid(host: HTMLElement): CharGrid {
   const render = (props: CharGridProps): void => {
     onColumns = props.onColumns;
     grid.style.setProperty("--cell", `${props.cellSize ?? 40}px`);
-    if (!columns && props.cells.length) {
-      // auto-fill exposes the tracks even on an empty grid. A synchronous
-      // page correction here avoids mounting a full throwaway first page.
-      const before = nodes;
-      measureColumns();
-      if (nodes !== before) return;
-    }
-    // The workspace delegates clicks to the grid. The demo's individual
-    // buttons own their callbacks and still get fresh nodes on each render.
+    // The workspace delegates clicks. Reuse cells that stay at the same
+    // index, including the common part of a page after a resize. Demo
+    // buttons own their callbacks and need fresh nodes on each render.
     const prior = previous;
     previous = props.onCellClick ? [] : props.cells;
-    if (
-      previous.length > 0 && previous.length === prior.length &&
-      previous.every((cell, i) => cell.ch === prior[i]!.ch && cell.cp === prior[i]!.cp)
-    ) {
-      previous.forEach((data, i) => {
-        paintCell(nodes[i]!, data, props.showCodepoints, prior[i]);
-      });
-      return;
-    }
-    cells.clear();
-    nodes = props.cells.map((data) => {
-      const cell = createCell({
+    let changed = nodes.length !== props.cells.length;
+    const next = props.cells.map((data, i) => {
+      const old = prior[i];
+      if (!props.onCellClick && old && old.ch === data.ch && old.cp === data.cp) {
+        const cell = nodes[i]!;
+        paintCell(cell, data, props.showCodepoints, old);
+        return cell;
+      }
+      changed = true;
+      return createCell({
         data,
         showCodepoint: props.showCodepoints,
         interactive: Boolean(props.onCellClick),
         onClick: props.onCellClick,
       });
-      cells.set(data.ch, cell);
-      return cell;
     });
+    if (!changed && next.length) return;
+    nodes = next;
+    cells.clear();
+    nodes.forEach((cell, i) => cells.set(props.cells[i]!.ch, cell));
     if (nodes.length === 0) {
       nearby.disconnect();
       const empty = document.createElement("div");
