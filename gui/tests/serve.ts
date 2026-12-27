@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { LocalFaceDoc, LocalFontsDocument } from "../src/service/client";
 
 /**
  * The dev/e2e stand-in for the Tauri sidecar (issue #16): a REAL
@@ -435,6 +436,8 @@ export interface ScannedMeta {
   display: string;
   /** Run-length intervals of the honest coverage. */
   intervals: number[][];
+  /** All faces in saved collection order, independent of picker grouping. */
+  faces: LocalFaceDoc[];
 }
 
 export async function scanMeta(
@@ -451,14 +454,7 @@ export async function scanMeta(
       `scanMeta: POST /local-fonts failed (${response.status}) for ${path}`,
     );
   }
-  const document = (await response.json()) as {
-    families: Array<{
-      family: string;
-      display_name: string | null;
-      cuts: Array<{ faces: Array<{ coverage: { intervals: number[][] } }> }>;
-    }>;
-    skipped: Array<{ path: string; error: string }>;
-  };
+  const document = (await response.json()) as LocalFontsDocument;
   if (document.skipped.length > 0) {
     throw new Error(`scanMeta: ${path} skipped: ${document.skipped[0]!.error}`);
   }
@@ -470,6 +466,8 @@ export async function scanMeta(
     family: family.family,
     display: family.display_name ?? family.family,
     intervals: family.cuts[0]?.faces[0]?.coverage.intervals ?? [],
+    faces: document.families.flatMap((item) => item.cuts.flatMap((cut) => cut.faces))
+      .sort((a, b) => a.face_index - b.face_index),
   };
 }
 

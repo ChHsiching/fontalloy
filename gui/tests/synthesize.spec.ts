@@ -45,6 +45,22 @@ const coverageCount = (intervals: number[][]): number =>
 const covers = (intervals: number[][], cp: number): boolean =>
   intervals.some(([start, end]) => cp >= start && cp <= end);
 
+function expectSavedFaces(
+  meta: Awaited<ReturnType<typeof scanMeta>>,
+  slots: Array<[number, boolean]>,
+  codepoints: number[],
+): void {
+  expect(meta.faces.map((face) => [face.face_index, face.weight, face.italic]))
+    .toEqual(slots.map(([weight, italic], index) => [index, weight, italic]));
+  for (const face of meta.faces) {
+    expect(face.family).toBe(meta.family);
+    for (const cp of codepoints) {
+      const label = `face ${face.face_index} must cover U+${cp.toString(16).toUpperCase()}`;
+      expect(covers(face.coverage.intervals, cp), label).toBe(true);
+    }
+  }
+}
+
 /** The typed-path seam (localload.spec's shape): the config stand-in
  * for the shell's `read_font_path`, resolving files and directories
  * into font file PATHS — installed before the page opens. */
@@ -1085,16 +1101,14 @@ test.describe("sidecar synthesize", () => {
         await weightGrid.locator("tbody td").allTextContents(),
       ).toEqual(["✓", "✓", "✓", "无"]);
 
-      // The artifact is the family collection (ttcf magic); its first
-      // face parses as the merged font (the donor's 中 grafted).
+      // Reopen every face and require both sides of the pair.
       const savedPath = saved[0]!;
       expect(savedPath.endsWith("ChHsich.ttc")).toBe(true);
       const bytes = readFileSync(savedPath);
       expect(bytes.subarray(0, 4).toString("latin1")).toBe("ttcf");
       const meta = await scanMeta(await service.url, savedPath);
       expect(meta.family).toBe("ChHsich");
-      expect(covers(meta.intervals, 0x4e2d)); // 中
-      expect(covers(meta.intervals, 0x41)); // A (the base family)
+      expectSavedFaces(meta, [[400, false], [400, true], [700, false]], [0x4e2d, 0x41]);
     } finally {
       await service.dispose();
     }
@@ -1450,8 +1464,7 @@ test.describe("sidecar synthesize", () => {
       expect(meta.family).toBe("ChHsich");
       // JetBrains Mono NF (~4.4k+) and the Maple donor hanzi both present.
       expect(coverageCount(meta.intervals)).toBeGreaterThan(6_000);
-      expect(covers(meta.intervals, 0x4e2d)); // 中
-      expect(covers(meta.intervals, 0xe0b0)); // a Nerd Font powerline glyph
+      expectSavedFaces(meta, [[400, false]], [0x4e2d, 0xe0b0]);
     } finally {
       await service.dispose();
       await rm(site.root, { recursive: true, force: true });
@@ -1727,17 +1740,14 @@ test.describe("sidecar synthesize", () => {
         await weightGrid.locator("tbody td").allTextContents(),
       ).toEqual(["✓", "无", "✓", "无"]);
 
-      // The saved artifact is the family collection (ttcf magic); its
-      // first face parses as the merged font (中 + a Nerd Font
-      // powerline glyph — both exact picks contributed).
+      // Both weights must include Han and the Nerd Font powerline glyph.
       const savedPath = saved[0]!;
       expect(savedPath.endsWith("ChHsich.ttc")).toBe(true);
       const bytes = readFileSync(savedPath);
       expect(bytes.subarray(0, 4).toString("latin1")).toBe("ttcf");
       const meta = await scanMeta(serveUrl, savedPath);
       expect(meta.family).toBe("ChHsich");
-      expect(covers(meta.intervals, 0x4e2d)); // 中
-      expect(covers(meta.intervals, 0xe0b0)); // a Nerd Font powerline glyph
+      expectSavedFaces(meta, [[400, false], [700, false]], [0x4e2d, 0xe0b0]);
     } finally {
       await service.dispose();
     }
