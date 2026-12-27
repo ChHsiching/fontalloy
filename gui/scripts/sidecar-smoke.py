@@ -64,8 +64,6 @@ def kill_tree(child: subprocess.Popen) -> None:
 
 def wait_line(child: subprocess.Popen) -> str:
     line = child.stdout.readline().strip()
-    if not line and child.stderr is not None:
-        raise AssertionError(f"sidecar closed stdout before bind: {child.stderr.read()[-2000:]}")
     assert line.startswith("http://127.0.0.1:"), f"bad startup line: {line!r}"
     return line
 
@@ -79,6 +77,8 @@ with tempfile.TemporaryDirectory(prefix="sidecar-smoke-") as tmp:
     work = root / "work"
 
     # -- 1. the merge round trip ------------------------------------------
+    # Inherit stderr so request-handler tracebacks reach the CI log.
+    # A pipe with no reader can also stall the service on a busy run.
     child = subprocess.Popen(
         [
             str(BINARY),
@@ -94,7 +94,6 @@ with tempfile.TemporaryDirectory(prefix="sidecar-smoke-") as tmp:
             str(work),
         ],
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
     )
@@ -245,7 +244,6 @@ with tempfile.TemporaryDirectory(prefix="sidecar-smoke-") as tmp:
             f"http://127.0.0.1:{port}",
         ],
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
     )
