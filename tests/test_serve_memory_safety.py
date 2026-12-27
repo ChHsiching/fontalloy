@@ -33,6 +33,7 @@ without the fixture carrying one.
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import socket
 import time
@@ -46,6 +47,7 @@ from conftest import fontalloy_exe, synth_font  # noqa: F401
 from fontalloy_core.catalog import load_manifest
 from fontalloy_core.catalog_sync import CatalogSync
 from fontalloy_core.family_docs import FamilyDocuments
+from fontalloy_core.release import METADATA_NAME
 from test_cli_serve import running_service
 from test_serve_catalog_sync import build_site
 from test_serve_family_docs import (
@@ -238,6 +240,98 @@ class TestDocumentsNeverParseInServe:
             f"the serve process opened {len(parse_counter)} face(s) with "
             "fontTools while building family documents"
         )
+
+    def test_quota_breach_does_not_fail_the_next_family(
+        self, tmp_path, monkeypatch, parse_counter
+    ):
+        from fontalloy_core import family_docs, font_worker, quota
+
+        site = build_picker_site(
+            tmp_path / "site",
+            families=[
+                FamilySpec(
+                    family=name,
+                    cuts=[
+                        CutSpec(
+                            variant="",
+                            faces=[FaceSpec(file=f"{name}-Regular.ttf", family=name)],
+                        )
+                    ],
+                )
+                for name in ("First", "Second")
+            ],
+        )
+        catalog_dir = tmp_path / "catalog"
+        sync = CatalogSync(site.release_origin, catalog_dir)
+        sync.request_sync(verify_hashes=False)
+        assert sync._thread is not None
+        sync._thread.join(timeout=120)
+        assert sync.status_document()["state"] == "ready"
+        docs = FamilyDocuments(None, sync, catalog_dir)
+
+        def refuse_allocation(**kwargs):
+            raise MemoryError
+
+        def failed_worker(job):
+            assert len(job["families"]) == 2
+            with pytest.raises(MemoryError):
+                font_worker._family_documents(job)
+            return quota.WorkerOutcome(quota.EXIT_QUOTA, "memory quota exceeded")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(family_docs, "build_family_document", refuse_allocation)
+            patch.setattr(family_docs, "run_worker", failed_worker)
+            assert docs._pass()
+        first, second = docs.documents()["families"]
+        assert first["readiness"] == "failed" and "quota" in first["error"]
+        assert second["readiness"] == "indexing"
+        assert docs._pass()
+        first, second = docs.documents()["families"]
+        assert first["readiness"] == "failed"
+        assert second["readiness"] == "done"
+        assert not docs._pass()
+        assert parse_counter == []
+
+    @pytest.mark.parametrize("reset", ["restart", "release"])
+    def test_worker_failure_expires_on_restart_or_release_change(
+        self, picker_site, parse_counter, reset
+    ):
+        site, manifest, catalog_dir, _work = picker_site
+        sync = CatalogSync(site.release_origin, catalog_dir)
+        sync.request_sync(verify_hashes=False)
+        assert sync._thread is not None
+        sync._thread.join(timeout=120)
+        assert sync.status_document()["state"] == "ready"
+        catalog = load_manifest(manifest)
+        docs = FamilyDocuments(catalog, sync, catalog_dir)
+
+        # Fail the child after the parent has read the test manifest.
+        original = manifest.read_bytes()
+        try:
+            manifest.write_text("not a manifest", encoding="utf-8")
+            assert docs._pass()
+        finally:
+            manifest.write_bytes(original)
+        (first,) = docs.documents()["families"]
+        assert first["readiness"] == "failed"
+        assert "document computation failed" in first["error"]
+        assert not docs._pass(), "a worker failure must not cause an automatic retry loop"
+
+        if reset == "restart":
+            docs = FamilyDocuments(catalog, sync, catalog_dir)
+        else:
+            path = catalog_dir / METADATA_NAME
+            metadata = json.loads(path.read_bytes())
+            metadata["tag"] += "-new"
+            path.write_text(json.dumps(metadata), encoding="utf-8")
+        assert docs.documents()["scanning"]
+        assert docs._pass()
+        (recovered,) = docs.documents()["families"]
+        assert recovered["readiness"] == "done"
+        assert recovered["scanned"] and not recovered["error"]
+        assert any(cut["faces"] for cut in recovered["cuts"])
+        assert not docs._pass()
+        assert parse_counter == []
 
     def test_request_time_document_serving_parses_nothing(
         self, picker_site, parse_counter

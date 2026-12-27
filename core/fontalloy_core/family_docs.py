@@ -53,6 +53,7 @@ import re
 import threading
 import time
 import urllib.parse
+import uuid
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -853,11 +854,9 @@ class FamilyDocuments:
         self._dir = catalog_dir
         self._lock = threading.Lock()
         self._built: dict[str, _Built] = {}
-        #: Sticky per-family computation errors (quota breaches, worker
-        #: deaths): surfaced in the served documents, never retried
-        #: inside this serve lifetime — an endless spawn loop over a
-        #: deterministic breach is its own incident.
-        self._errors: dict[str, str] = {}
+        # Keep failures for this service and release key only (ADR-0007).
+        # A deterministic failure must not spawn a worker on every pass.
+        self._errors: dict[str, tuple[dict[str, Any], str]] = {}
         self._release: CatalogRelease | None = None
         self._release_stamp: tuple[int, int] | None = None
         self._thread: threading.Thread | None = None
@@ -909,13 +908,12 @@ class FamilyDocuments:
             state = progress.get(family.family)
             if state is None or state.get("state") != "done":
                 continue
+            key = docs_key(release.tag, family)
             with self._lock:
-                if family.family in self._errors:
+                failure = self._errors.get(family.family)
+                if failure is not None and failure[0] == key:
                     continue
                 built = self._built.get(family.family)
-            key = self._current_key(family.family, release)
-            if key is None:
-                continue
             # A missing subset is evicted by preview_source on access.
             # No need to stat every preview four times a second at idle.
             if built is not None and built.key == key:
@@ -931,7 +929,9 @@ class FamilyDocuments:
             _yield_between_families()
         return settled
 
-    def _load_cached(self, family: str, key: dict[str, Any]) -> bool:
+    def _load_cached(
+        self, family: str, key: dict[str, Any], *, attempt: str | None = None
+    ) -> bool:
         """Load one family's disk-cached document, or record its cached
         error, when the cache answers for exactly this key. Returns
         True when the family is settled either way."""
@@ -951,8 +951,12 @@ class FamilyDocuments:
             return False
         error = body.get("error")
         if isinstance(error, str):
+            # Only the worker that just ran can report an error. Old
+            # result files are not successful document cache entries.
+            if attempt is None or body.get("attempt") != attempt:
+                return False
             with self._lock:
-                self._errors[family] = error
+                self._errors[family] = (key, error)
             return True
         document = body.get("document")
         if not isinstance(document, dict):
@@ -992,8 +996,10 @@ class FamilyDocuments:
         worker child, then settle every family from what the child
         wrote (documents, or per-family errors)."""
         assert self._dir is not None
+        attempt = uuid.uuid4().hex
         job = {
             "command": "family-documents",
+            "attempt": attempt,
             "tag": release.tag,
             "manifest": (
                 str(self._catalog.manifest_path)
@@ -1022,23 +1028,23 @@ class FamilyDocuments:
         missing = [
             (family, key)
             for family, key in pending
-            if not self._load_cached(family.family, key)
+            if not self._load_cached(family.family, key, attempt=attempt)
         ]
         if not missing:
             return
         # The child died before finishing the batch. Attribute the
         # failure to the first unsettled family (the one in flight);
         # the rest retry on the next pass, the offender sticks.
-        first = missing[0][0]
-        error = spawn_error if outcome is None else (
-            str(classify(outcome, f"family {first.family!r} document"))
-            or (
-                f"family {first.family!r}: the worker produced no "
-                "document cache entry"
+        first, key = missing[0]
+        if outcome is None:
+            error = spawn_error
+        else:
+            failure = classify(outcome, f"family {first.family!r} document")
+            error = str(failure) if failure else (
+                f"family {first.family!r}: the worker produced no document cache entry"
             )
-        )
         with self._lock:
-            self._errors[first.family] = error
+            self._errors[first.family] = (key, error)
 
     # -- the polled surface ----------------------------------------------------
 
@@ -1071,14 +1077,17 @@ class FamilyDocuments:
             else:
                 readiness, error = ABSENT, None
             entry = built.get(family)
-            if entry is not None and self._current_key(family, release) == entry.key:
+            failure = errors.get(family)
+            key = self._current_key(family, release) if entry or failure else None
+            scan_error = failure[1] if failure and failure[0] == key else None
+            if entry is not None and key == entry.key:
                 document = dict(entry.document)
             else:
                 document = self._stub_document(family, release)
             if (
                 state is not None
                 and state.get("state") == "done"
-                and family not in errors
+                and not scan_error
                 and not document["scanned"]
             ):
                 scanning = True
@@ -1086,7 +1095,7 @@ class FamilyDocuments:
             # usable faces is still being indexed by the worker — serve
             # INDEXING so the picker disables the row with its tag
             # instead of offering a pick that cannot resolve.
-            if readiness == "done" and errors.get(family):
+            if readiness == "done" and scan_error:
                 readiness = "failed"
             elif readiness == "done" and document["scanned"] and not any(
                 cut.get("faces") for cut in document["cuts"]
@@ -1095,7 +1104,7 @@ class FamilyDocuments:
             elif readiness == "done" and not document["scanned"]:
                 readiness = INDEXING
             document["readiness"] = readiness
-            document["error"] = errors.get(family) or error
+            document["error"] = scan_error or error
             families.append(document)
         return {"scanning": scanning, "families": families}
 

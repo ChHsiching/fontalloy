@@ -16,13 +16,10 @@ Commands:
     intervals, placeholder flags, preview subset) and write it as the
     family's on-disk document-cache entry — the exact JSON the serve
     parent later serves from :meth:`fontalloy_core.family_docs
-    .FamilyDocuments.documents`. A family whose computation fails
-    still gets a result file carrying the error, so the parent can
-    surface a precise per-family message instead of guessing which
-    family a dead child was on. ``MemoryError`` — the OS refusing an
-    allocation past the quota — converts into the family's error
-    entry and the dedicated exit code; anything else is written per
-    family and the batch continues.
+    .FamilyDocuments.documents`. Recoverable errors belong to this
+    batch only. A quota failure leaves the interrupted family without
+    a result and exits with a dedicated code. The parent attributes
+    the failure to that first unfinished family.
 
 ``scan-font-dirs`` / ``scan-system-files`` / ``scan-local-files``
     The per-file parse batches behind the ``/fonts`` enumeration, the
@@ -74,9 +71,8 @@ def main(argv: list[str]) -> int:
             print(f"font-worker: unknown command {command!r}", file=sys.stderr)
             return 2
     except MemoryError:
-        # The OS refused an allocation: the quota held. The failing
-        # unit's error entry was already written by its handler; the
-        # exit code tells the parent this was containment, not a bug.
+        # The exit code identifies the first unfinished unit as a
+        # quota failure, even when there is no memory left to write JSON.
         print("font-worker: memory quota exceeded", file=sys.stderr)
         return EXIT_QUOTA
     return 0
@@ -110,20 +106,8 @@ def _family_documents(job: dict[str, Any]) -> None:
                 preview_dir=preview_dir,
             )
         except MemoryError:
-            _write_json(
-                target,
-                {
-                    "schema": body_schema(),
-                    "key": spec["key"],
-                    "error": (
-                        f"{spec['family']}: the document computation exceeded "
-                        "its memory quota and was contained in the worker "
-                        "process (the face never parsed in the serve); the "
-                        "family stays uncached until the serve restarts or "
-                        "the release changes"
-                    ),
-                },
-            )
+            # Writing a completed result here would blame the next
+            # untouched family when the parent sees EXIT_QUOTA.
             raise
         except Exception as exc:  # one broken family never kills the batch
             _write_json(
@@ -131,6 +115,7 @@ def _family_documents(job: dict[str, Any]) -> None:
                 {
                     "schema": body_schema(),
                     "key": spec["key"],
+                    "attempt": job.get("attempt"),
                     "error": f"{spec['family']}: document computation failed: {exc!r}",
                 },
             )
