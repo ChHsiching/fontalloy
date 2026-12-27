@@ -201,7 +201,13 @@ test.describe("character map", () => {
       await expect.poll(() => painted(near)).toBe(true);
       await expect.poll(() => painted(far)).toBe(false);
       // The outer cell remains a real scroll target for locate and selection.
-      expect(await far.evaluate((el) => el.getBoundingClientRect().width)).toBeGreaterThan(0);
+      await expect(near).toHaveCSS("border-top-width", "1px");
+      await expect(far).toHaveCSS("border-top-width", "0px");
+      for (const cell of [near, far]) {
+        const { width, height } = await cell.evaluate(el => el.getBoundingClientRect().toJSON());
+        expect(width).toBeGreaterThanOrEqual(40);
+        expect(Math.abs(width - height)).toBeLessThan(1);
+      }
     }
     await pointerClick(page, first);
     await expect(page.locator("[data-role='char-glyph']")).toHaveText(

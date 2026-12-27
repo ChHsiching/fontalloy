@@ -424,12 +424,14 @@ test.describe("renderer memory (ticket #32: the MEMORY RED LINE)", () => {
     await expect(
       page.locator(".catalog-screen [data-stat='catalog-done']"),
     ).toHaveText(String(families), { timeout: 60_000 });
-    await expect(page.locator(".catalog-screen")).toBeHidden();
+    // The counter tracks completed archives. The first-run screen
+    // stays up while the worker indexes the remaining faces.
     await page.waitForFunction(
       () => document.documentElement.dataset.catalogSweep === "done",
       undefined,
       { timeout: 120_000 },
     );
+    await expect(page.locator(".catalog-screen")).toBeHidden();
     await waitForFontsReady(page);
 
     /* --- phase 1: boot --- */
@@ -528,13 +530,25 @@ test.describe("renderer memory (ticket #32: the MEMORY RED LINE)", () => {
         `troughs=[${troughs.map((m) => m.toFixed(1)).join(", ")}]`,
     );
 
+    // No forced collection occurs until all raw readings are recorded.
+    // Log retention even when a raw budget fails so a live reference
+    // can be distinguished from reclaimable working set on that run.
+    await page.requestGC();
+    const retainedMb = await rendererWorkingSetMb();
+    const witness = await observed.evaluate((refs) => ({
+      loaded: refs.length,
+      retained: refs.filter((ref) => ref.deref() !== undefined).length,
+    }));
+    await observed.dispose();
+    console.log(`[memory] retained=${retainedMb.toFixed(1)} MB, faces=${witness.retained}/${witness.loaded}`);
+
     // (a) The absolute budget: every sampled working set stays inside.
     for (const sample of [bootMb, scrollMb, pickMb, unloadMb, ...peaks, ...troughs]) {
       expect(sample, `renderer working set ${sample.toFixed(1)} MB`).toBeLessThanOrEqual(
         RENDERER_BUDGET_MB,
       );
     }
-    // (b) All measurements so far are raw, with no forced collection.
+    // (b) Compare raw unload and churn to the original raw samples.
     if (process.platform === "win32") {
       expect(unloadMb).toBeLessThanOrEqual(baselineMb + RETURN_TOLERANCE_MB);
     }
@@ -545,17 +559,7 @@ test.describe("renderer memory (ticket #32: the MEMORY RED LINE)", () => {
       troughs[0]! + CYCLE_GROWTH_TOLERANCE_MB,
     );
 
-    // (c) Only now distinguish live references from reclaimable browser
-    // cache. Removal from document.fonts alone would miss a JS cache
-    // holding even one evicted FontFace, well below the RSS tolerance.
-    await page.requestGC();
-    const retainedMb = await rendererWorkingSetMb();
-    const witness = await observed.evaluate((refs) => ({
-      loaded: refs.length,
-      retained: refs.filter((ref) => ref.deref() !== undefined).length,
-    }));
-    await observed.dispose();
-    console.log(`[memory] retained=${retainedMb.toFixed(1)} MB, faces=${witness.retained}/${witness.loaded}`);
+    // (c) A single retained face can fit under the RSS limit.
     expect(witness).toEqual({ loaded: 4 * HEAVY_WEIGHTS.length, retained: 0 });
     expect(retainedMb).toBeLessThanOrEqual(RENDERER_BUDGET_MB);
     expect(retainedMb).toBeLessThanOrEqual(baselineMb + RETURN_TOLERANCE_MB);

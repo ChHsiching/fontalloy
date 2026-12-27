@@ -1891,12 +1891,17 @@
   overflow-clip-margin: 4px;
 }
 
-/* Keep each offscreen square as a scroll target. Changes in coverage
-   need no flex layout or glyph shaping until its row comes into view. */
+/* Keep offscreen squares as scroll targets. A font change can flip
+   hundreds of cells between covered and missing. Leave their frames
+   and text metrics alone until the row approaches the viewport. */
 .kit-grid-row.deferred .kit-cell:not(:focus-within) {
   display: block;
   content-visibility: hidden;
   transition: none;
+  background: none;
+  border: 0;
+  border-radius: 0;
+  font: inherit;
 }
 
 .kit-grid-row.deferred .kit-cell:not(:focus-within) > * {
