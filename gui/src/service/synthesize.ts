@@ -90,14 +90,20 @@ async function probeHealth(url: string): Promise<boolean> {
   return false;
 }
 
+let connecting: Promise<void> | null = null;
+
 /**
  * Boot the service connection. Fire-and-forget from main.ts: the
  * workspace is never delayed by it, and a failed probe leaves a fully
  * usable app (the synthesize action stays disabled with its reason as
  * page text; the no-service CLI panel offers the copy-CLI alternative).
  */
-export async function connectService(): Promise<void> {
-  if (synthStore.get().service.status === "connecting") return;
+export function connectService(): Promise<void> {
+  // A file selection during startup or a retry joins the same probe.
+  return connecting ??= openService().finally(() => { connecting = null; });
+}
+
+async function openService(): Promise<void> {
   patchService({ status: "connecting", client: null, url: null, error: undefined });
   const native = isTauri() && readConfig().serveUrl === undefined;
   const url = await resolveServiceUrl().catch(() => null);

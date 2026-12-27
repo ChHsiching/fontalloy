@@ -21,6 +21,7 @@
 
 import { store, type LoadedFont, type CpIntervals } from "../state";
 import { SIDECAR_TIMEOUT_ERROR, synthStore } from "../service/state";
+import { connectService } from "../service/synthesize";
 import {
   registerCatalogUrlFaces,
   availableCssFamily,
@@ -67,17 +68,13 @@ export interface LocalLoadOptions {
   ) => void;
 }
 
-/** Keep a pick made during the initial address lookup or health probe.
- * The probe has its own deadline. Never retry an explicitly absent service. */
+/** Keep an early pick and give a known address one fresh probe on user
+ * action. Never upload until the endpoint identifies itself as FontAlloy. */
 async function localClient() {
-  if (synthStore.get().service.status === "connecting") {
-    await new Promise<void>((resolve) => {
-      const unsubscribe = synthStore.subscribe(({ service }) => {
-        if (service.status === "connecting") return;
-        unsubscribe();
-        resolve();
-      });
-    });
+  if (synthStore.get().service.status === "connecting") await connectService();
+  const service = synthStore.get().service;
+  if (service.url && (service.status === "unavailable" || service.status === "sidecar-timeout")) {
+    await connectService();
   }
   const { client, status } = synthStore.get().service;
   if (client === null) {

@@ -97,6 +97,27 @@ test.describe("preview and output use the same picked faces", () => {
     });
   }
 
+  test("a local upload recovers from a timed-out startup probe", async ({ page }) => {
+    const target = service.url + "/health";
+    let probes = 0;
+    let release!: () => void;
+    const delayed = new Promise<void>((resolve) => { release = resolve; });
+    await page.route(target, async route => {
+      if (++probes === 1) await delayed;
+      await route.continue();
+    });
+    const missed = page.waitForEvent("requestfailed", r => r.url() === target);
+    try {
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await missed;
+    } finally {
+      release();
+    }
+    await upload(page, "en", service.baseFont);
+    await expect(page.locator(".topbar [data-pair='base']")).toHaveText("AlloyBase");
+    expect(probes).toBe(2);
+  });
+
   async function upload(page: Page, role: string, files: string | string[]) {
     await pointerClick(page, page.locator(`[data-role="picker-${role}"] .kit-hd`));
     const popup = page.locator(`[data-picker-popup="${role}"]`);
