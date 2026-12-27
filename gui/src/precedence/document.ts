@@ -109,6 +109,7 @@ export function liveDocument(): PrecedenceDocument | null {
   const key = pullSignature();
   if (key !== pullKey) {
     pullKey = key;
+    resetRetry();
     if (precedenceStore.get().document || precedenceStore.get().error) {
       apply({ document: null, deeper: null, error: null });
     }
@@ -255,11 +256,13 @@ let pullSeq = 0;
 
 async function refresh(): Promise<void> {
   const mine = ++pullSeq;
+  // Unloading the last pick invalidates the previous request. The pull
+  // has already cleared its verdict. No empty scan or timer is needed.
+  if (!pickRefs().refs.length) return;
   const { rules } = store.get();
   const slots = await resolveSlots();
   if (slots === null) {
     if (mine !== pullSeq) return;
-    apply({ document: null, deeper: null, error: null });
     scheduleRetry(); // the slot may resolve once the serve settles
     return;
   }
@@ -275,7 +278,10 @@ async function refresh(): Promise<void> {
       ? (await resolvePreview(slots, deeperRules)).document
       : null;
   if (mine !== pullSeq) return;
-  apply({ document, deeper, error });
+  if (document !== null) resetRetry();
+  if (document !== null || error !== precedenceError()) {
+    apply({ document, deeper, error });
+  }
   if (document === null) scheduleRetry();
 }
 
@@ -461,6 +467,14 @@ function fetchDocument(body: Record<string, unknown>): Promise<Resolution> {
 
 /* --------------------------- late unblocks --------------------------- */
 
+// A retry is for the same inputs. Invalidating the key here would make
+// rendering the result clear it and immediately issue another request.
+function retryPending(): void {
+  if (precedenceStore.get().document || !pickRefs().refs.length) return;
+  if (pullKey === pullSignature()) void refresh();
+  else liveDocument();
+}
+
 /**
  * A pick made before the service connected (local files load without
  * one) has no slot until the connect-time `/fonts` index lands; the
@@ -474,10 +488,7 @@ synthStore.subscribe((state) => {
   }`;
   if (sig === lastServiceSig) return;
   lastServiceSig = sig;
-  if (precedenceStore.get().document === null && pickRefs().refs.length > 0) {
-    pullKey = null; // force the next render's pull to re-key
-    void refresh();
-  }
+  retryPending();
 });
 
 /**
@@ -497,10 +508,7 @@ store.subscribe((state) => {
     .join(",")}`;
   if (sig === lastCatalogSig) return;
   lastCatalogSig = sig;
-  if (precedenceStore.get().document === null && pickRefs().refs.length > 0) {
-    pullKey = null; // force the next render's pull to re-key
-    void refresh();
-  }
+  retryPending();
 });
 
 /**
@@ -516,23 +524,19 @@ store.subscribe((state) => {
 const RETRY_MS = 3_000;
 const RETRY_BUDGET = 25;
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
-let retrySig: string | null = null;
 let retryAttempts = 0;
 
+function resetRetry(): void {
+  if (retryTimer !== null) clearTimeout(retryTimer);
+  retryTimer = null;
+  retryAttempts = 0;
+}
+
 function scheduleRetry(): void {
-  if (retryTimer !== null) return;
-  const sig = pullSignature();
-  if (sig !== retrySig) {
-    retrySig = sig;
-    retryAttempts = 0;
-  }
-  if (retryAttempts >= RETRY_BUDGET) return;
+  if (retryTimer !== null || retryAttempts >= RETRY_BUDGET) return;
   retryAttempts += 1;
   retryTimer = setTimeout(() => {
     retryTimer = null;
-    if (precedenceStore.get().document !== null) return;
-    if (!pickRefs().refs.length) return;
-    pullKey = null; // force the next render's pull to re-key
-    void refresh();
+    retryPending();
   }, RETRY_MS);
 }

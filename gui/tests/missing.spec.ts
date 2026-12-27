@@ -315,6 +315,38 @@ test.describe("missing glyph scope", () => {
     await expect(missing).toHaveCSS("font-family", reference);
   });
 
+  for (const side of ["en", "cjk"] as const) {
+    test(`a single file in ${side} shows the resolver failure until the retry succeeds`, async ({ page }) => {
+      let attempts = 0;
+      await page.route("**/precedence-resolve", async (route) => {
+        attempts++;
+        if (attempts <= 2) {
+          await route.fulfill({ status: 400, json: { error: "Cold scan " + attempts } });
+        } else {
+          await route.continue();
+        }
+      });
+      await openWithOneFont(page, side, makeLocalFixtures().base);
+      const alert = page.locator(".statsbar [role='alert']");
+      await expect(alert).toContainText("Cold scan 1");
+      await expect(alert).toBeVisible();
+      // A failed retry must remain visible. Rendering the error must
+      // not itself start another resolve or clear the failure.
+      await expect(alert).toContainText("Cold scan 2", { timeout: 6_000 });
+      await expect(alert).toBeVisible();
+      const cell = page.locator(".kit-cell[data-cp='U+0041']");
+      await pointerClick(page, cell);
+      await expect(page.locator("[data-char-popup]")).toContainText("无法读取字形");
+      expect(attempts).toBe(2);
+      await expect(cell).toHaveAttribute(
+        "data-winner", side === "en" ? "base" : "donor-0", { timeout: 6_000 },
+      );
+      await expect(alert).toBeHidden();
+      await expect(page.locator("[data-char-popup]")).toContainText("来自");
+      expect(attempts).toBe(3);
+    });
+  }
+
   test("a file opened alone on the Chinese side previews its own glyphs", async ({ page }) => {
     await openWithOneFont(page, "cjk", makeLocalFixtures().base);
     const cell = page.locator(".kit-cell[data-cp='U+0041']");

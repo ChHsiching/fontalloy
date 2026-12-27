@@ -146,8 +146,7 @@ export function mountStatsbar(root: HTMLElement): StatusBar {
   const render = (): void => {
     const picks = previewPicks();
     bar.render(computeStats(store.get(), picks));
-    const error =
-      picks.base !== null ? precedenceError() : null;
+    const error = picks.refs.length ? precedenceError() : null;
     if (error !== null || precedenceStore.get().previewFallback) {
       const full = error !== null ? `优先级解析失败：${error}`
         : "预览加载失败，部分字形可能与成品不同。请重新选择字体。";
