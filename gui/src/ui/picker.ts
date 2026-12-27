@@ -483,6 +483,21 @@ export function mountPicker(
     return ++intent;
   };
 
+  // Publish a validated choice before retiring the version it replaces.
+  // A different slot may still be previewing that earlier file.
+  const selectLoaded = (cssKey: string): void => {
+    const { fonts, selected } = store.get();
+    const prior = fonts.find((font) => font.cssFamily === selected[options.role]);
+    const next = fonts.find((font) => font.cssFamily === cssKey);
+    if (!next) return;
+    const updated = { ...selected, [options.role]: cssKey };
+    store.set({ selected: updated });
+    if (prior && prior.family === next.family && prior.origin === next.origin &&
+        !Object.values(updated).includes(prior.cssFamily)) {
+      evictCssFamily(prior.cssFamily);
+    }
+  };
+
   const registerLocal = async <T,>(
     files: T[],
     load: (files: T[], config: LocalLoadOptions) => Promise<LocalLoadOutcome>,
@@ -509,12 +524,7 @@ export function mountPicker(
     if (action !== intent) return;
     loading = null;
     if (outcome.representative !== null) {
-      store.set({
-        selected: {
-          ...store.get().selected,
-          [options.role]: outcome.representative.cssFamily,
-        },
-      });
+      selectLoaded(outcome.representative.cssFamily);
       appMessages().push({
         icon: outcome.failures.length > 0 ? "warn" : "check",
         title: "已加载本地字体",
@@ -618,13 +628,18 @@ export function mountPicker(
     family: string,
     variant: string | null,
     action = beginPick(),
+    chip?: { display: string; id: string | null },
   ): Promise<boolean> => {
     try {
       const cssKey = ensureCatalogRegistered(family, variant);
       if (!cssKey) throw new Error("no usable faces");
       await loadDefaultSlotWithBudget(cssKey);
       if (action !== intent) return false;
-      store.set({ selected: { ...store.get().selected, [options.role]: cssKey } });
+      if (chip) {
+        if (chip.id === null) variantSelections.delete(chip.display);
+        else variantSelections.set(chip.display, chip.id);
+      }
+      selectLoaded(cssKey);
       return true;
     } catch (err) {
       if (action === intent) {
@@ -641,6 +656,7 @@ export function mountPicker(
   const fetchThenSelect = async (
     family: string,
     variant: string | null,
+    chip?: { display: string; id: string | null },
   ): Promise<void> => {
     const action = beginPick();
     try {
@@ -652,7 +668,7 @@ export function mountPicker(
         const doc = documentsOf().find((d) => d.family === family);
         if (doc?.readiness === "done") {
           const pick = variant || docCuts({ id: family, families: [family] })[0]?.variant;
-          if (await selectCatalogEntry(family, pick ?? null, action)) popup.close();
+          if (await selectCatalogEntry(family, pick ?? null, action, chip)) popup.close();
           return;
         }
         const catalog = store.get().catalog;
@@ -791,7 +807,7 @@ export function mountPicker(
       if (variant !== undefined) {
         const exact = fonts.find(
           (f) =>
-            f.catalog?.family === family && f.catalog?.variant === variant,
+            f.catalog?.family === family && f.catalog?.variant === (variant || null),
         );
         if (exact !== undefined) return exact.cssFamily;
       }
@@ -852,9 +868,9 @@ export function mountPicker(
         // cut first (a chip pick registered the variant's own face),
         // any registered member face as fallback.
         const cssKey =
-          (activeCut !== null
+          activeCut !== null
             ? registeredCss(activeCut.family, activeCut.variant)
-            : null) ?? registeredCss(primaryFamily) ?? null;
+            : registeredCss(primaryFamily);
         // Round 9 (owner item 2): the row name is the family's OWN
         // name-table string from the serve document; a picked row reads
         // the registered face's own display; an unscanned row falls
@@ -1143,8 +1159,9 @@ export function mountPicker(
           unloadSlotPick();
           return;
         }
-        if (id.startsWith("cat:")) {
-          const display = displays.find((d) => `cat:${d.id}` === id);
+        const displayId = displayByRowId.get(id);
+        if (displayId !== undefined) {
+          const display = displays.find((d) => d.id === displayId);
           if (!display) return;
           // The row's ACTIVE cut (explicit selection, else default).
           const cuts = docCuts(display);
@@ -1205,8 +1222,7 @@ export function mountPicker(
             .get()
             .catalog.documents.find((d) => d.family === cut.family);
           if (chipDoc === undefined || chipDoc.readiness !== "done") {
-            variantSelections.set(display.id, cut.id);
-            void fetchThenSelect(cut.family, cut.variant);
+            void fetchThenSelect(cut.family, cut.variant, { display: display.id, id: cut.id });
             return;
           }
         }
@@ -1228,18 +1244,11 @@ export function mountPicker(
           return;
         }
         // Clicking the selected cut reverts the family to its default.
-        if (variantSelections.get(display.id) === chipId) {
-          variantSelections.delete(display.id);
-        } else {
-          variantSelections.set(display.id, chipId);
-        }
-        // Load whatever is now active — the picked cut, or the family
-        // default the revert returns to.
-        const active =
-          docCuts(display).find(
-            (c) => c.id === variantSelections.get(display.id),
-          ) ?? docCuts(display)[0];
-        if (active) void selectCatalogEntry(active.family, active.variant);
+        const next = variantSelections.get(display.id) === chipId ? null : chipId;
+        const active = cuts.find((c) => c.id === next) ?? cuts[0];
+        if (active) void selectCatalogEntry(active.family, active.variant, beginPick(), {
+          display: display.id, id: next,
+        });
       },
     };
   };

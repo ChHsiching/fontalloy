@@ -147,6 +147,31 @@ test.describe("preview and output use the same picked faces", () => {
     expect(faces.map((face) => face.weight)).toEqual([700]);
   });
 
+  test("different files with the same family name stay independent across slots", async ({ page }) => {
+    const [regular, bold] = await generateFamily(root, "Pair Fixture", "PairFixture");
+    await upload(page, "en", regular!);
+    await upload(page, "cjk", bold!);
+    const selected = await page.locator(".kit-hd .kit-hdc b").evaluateAll((labels) =>
+      labels.map((el) => (el as HTMLElement).style.fontFamily),
+    );
+    expect(selected).toHaveLength(2);
+    expect(selected[0]).not.toEqual(selected[1]);
+    const faces = await build(page, "ttc");
+    expect(faces.map((f) => f.weight).sort()).toEqual([400, 700]);
+  });
+
+  test("a font with punctuation in its family name actually loads and renders", async ({ page }) => {
+    const [regular] = await generateFamily(root, "Pair (Extra) 2.0", "Special");
+    await upload(page, "en", regular!);
+    const name = page.locator("[data-role='picker-en'] .kit-hd .kit-hdc b");
+    await expect(name).toHaveText("Pair (Extra) 2.0");
+    const status = await name.evaluate((el) => {
+      const family = getComputedStyle(el).fontFamily.split(",")[0]!.replace(/^"|"$/g, "");
+      return [...document.fonts].find((f) => f.family.replace(/^"|"$/g, "") === family)?.status;
+    });
+    expect(status).toBe("loaded");
+  });
+
   test("multi-file upload keeps every selected style without pulling in siblings", async ({ page }) => {
     const [regular, bold] = await generateFamily(root);
     await upload(page, "en", [bold!, regular!]);

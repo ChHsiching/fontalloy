@@ -127,7 +127,10 @@ const faceInventory = (page: Page, cssFamily: string): Promise<string[]> =>
         ? name.slice(1, -1)
         : name;
     return [...document.fonts]
-      .filter((face) => normalize(face.family) === family)
+      .filter((face) => {
+        const key = normalize(face.family);
+        return key === family || key.startsWith(family + " FA");
+      })
       .map((face) => `${face.weight}/${face.style}`)
       .sort();
   }, cssFamily);
@@ -1045,6 +1048,16 @@ test.describe("the serve-backed catalog", () => {
       );
       await waitForFontsReady(page);
       expect(await faceInventory(page, "CutSwitch")).toEqual(["400/normal"]);
+
+      // A failed replacement must leave the first pick usable and the
+      // chip ready to retry. The failing URL is the real selected cut.
+      const failedFace = "**/catalog/faces/CutSwitch/CutSwitchNF-Bold.ttf";
+      await page.route(failedFace, (route) => route.abort("failed"));
+      await pointerClick(page, row.locator(".kit-vchip[data-chip='CutSwitch::NF']"));
+      await expect(page.locator("[data-role='message']").last()).toContainText("无法载入");
+      await expect(page.locator("[data-role='font-pair'] [data-pair='base']")).toHaveText("Cut Switch Plain");
+      expect(await faceInventory(page, "CutSwitch")).toEqual(["400/normal"]);
+      await page.unroute(failedFace);
 
       // Cut B (NF): exactly B's inventory — the 700/normal Bold, with
       // A's 400/normal face evicted, not piled on top of.

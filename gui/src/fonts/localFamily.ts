@@ -23,7 +23,7 @@ import { store, type LoadedFont, type CpIntervals } from "../state";
 import { synthStore } from "../service/state";
 import {
   registerCatalogUrlFaces,
-  evictCssFamily,
+  availableCssFamily,
   loadDefaultSlotWithBudget,
   describeFontFileFailure,
 } from "./registry";
@@ -165,7 +165,7 @@ async function registerScannedFamilies(
       ?? group[0]!;
     const display = doc.display_name ?? family;
     const record: LoadedFont = {
-      cssFamily: family,
+      cssFamily: availableCssFamily(family),
       family,
       names: { family: display, display },
       fileName: rep.file,
@@ -177,11 +177,8 @@ async function registerScannedFamilies(
         path: face.path, face: face.face_index, weight: face.weight, italic: face.italic,
       })),
     };
-    // Refresh a reimport as a unit. A previous file with the same family
-    // name must not stay in the build, or shadow the new CSS registration.
-    if (store.get().fonts.some((f) => f.cssFamily === family)) evictCssFamily(family);
     for (const face of group) {
-      registerCatalogUrlFaces(family, [{
+      registerCatalogUrlFaces(record.cssFamily, [{
         url: face.href,
         weight: face.weight,
         style: face.italic ? "italic" : "normal",
@@ -205,7 +202,7 @@ async function registerScannedFamilies(
       await loadDefaultSlotWithBudget(first.cssFamily);
     } catch (err) {
       representative = null;
-      failures.push(`无法加载 ${first.cssFamily}：${reason(err)}`);
+      failures.push(`无法加载 ${first.family}：${reason(err)}`);
     }
   }
   return { representative, failures, faces, families: groups.length, glyphs };

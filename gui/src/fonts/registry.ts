@@ -13,6 +13,18 @@ export function fontDisplayName(font: LoadedFont): string {
   return font.names?.display ?? font.family;
 }
 
+/** Family names identify typography, not files. Keep two picks with the
+ * same name independent, including a replacement still being loaded. */
+export function availableCssFamily(name: string): string {
+  const taken = new Set([
+    ...store.get().fonts.map((font) => font.cssFamily.toLowerCase()),
+    ...[...document.fonts].map((face) => reportedFamily(face).toLowerCase()),
+  ]);
+  let key = name;
+  for (let n = 2; taken.has(key.toLowerCase()); n++) key = `${name} FA${n}`;
+  return key;
+}
+
 /** One catalog/local/system face to register by URL: href + its slot. */
 export interface CatalogFaceUrl {
   /** The serve's absolute face URL (streamed bytes, cache headers). */

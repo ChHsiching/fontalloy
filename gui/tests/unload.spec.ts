@@ -297,15 +297,11 @@ test.describe("repeat-click unload (round 18, owner item 3)", () => {
     // The CJK slot is untouched.
     await expect(pairTag(page, "donor")).toHaveText(fx.nameB);
     await expect(cardName(page, "cjk")).toHaveText(fx.nameB);
-    // The grid stays judged under the lone pick (round 20): the covered
-    // cells render through the remaining pick — its own face leads the
-    // stack. A lone DONOR has no resolve request at all (ticket #35:
-    // picks.base is required), so the page is the PLAIN PREVIEW by the
-    // serve's own rule — no winner facts exist; the cmap-driven
-    // counters and the stack semantics are exactly what the unload
-    // rules need.
+    // The remaining family is resolved on its own. The winner must
+    // point to the CJK slot, including when it supplies Latin letters.
     const cell = page.locator(".charmap-grid .kit-cell[data-cp='U+0041']");
-    await expect(cell).not.toHaveAttribute("data-winner");
+    await expect(cell).toHaveAttribute("data-winner", "donor-0");
+    await expect(cell).toHaveAttribute("data-via", "default");
     expect(await cell.evaluate((el) => getComputedStyle(el).fontFamily)).toContain(
       fx.cssB,
     );
