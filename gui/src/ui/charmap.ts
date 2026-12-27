@@ -547,6 +547,18 @@ function classificationOf(cp: number): string | undefined {
   return `${group.name} \u00B7 ${block.name}`;
 }
 
+// A cold scan can take long enough to open a detail. Show the same
+// provisional source as the grid until the service resolves ownership.
+function pendingFamily(picks: PickRefs): (cp: number) => string | undefined {
+  const sources = [picks.base, picks.donor].flatMap((font) =>
+    font ? [{
+      intervals: font.intervals,
+      family: `${cssFamily(font.cssFamily)}, "Segoe UI", "Microsoft YaHei", monospace`,
+    }] : [],
+  );
+  return (cp) => sources.find((font) => inIntervals(font.intervals, cp))?.family;
+}
+
 // Treat a suspected placeholder as missing, but show the pick's own
 // shape in both the grid and its detail. Join order breaks ties.
 function placeholderFamilyOf(cp: number, picks: PickRefs): string | null {
@@ -579,6 +591,7 @@ function charFacts(cp: number): CharPopupFacts {
   if (doc === null) {
     return {
       glyph: ch,
+      glyphFamily: pendingFamily(picks)(cp),
       code: formatCp(cp),
       classification,
       from: !effective ? "请先选择字体" : precedenceError()
@@ -1261,14 +1274,7 @@ export function mountCharmap(root: HTMLElement): void {
     const judged = picks.base !== null || picks.donor !== null;
     const doc = judged ? liveDocument() : null;
     const selectionSet = new Set(selection);
-    // The aggregate extends beyond the curated blocks counted by the
-    // missing chip. Use the picks' own coverage until resolution lands.
-    const pending = doc ? [] : [picks.base, picks.donor].flatMap((font) =>
-      font ? [{
-        intervals: font.intervals,
-        family: `${cssFamily(font.cssFamily)}, "Segoe UI", "Microsoft YaHei", monospace`,
-      }] : [],
-    );
+    const pending = doc ? null : pendingFamily(picks);
 
     const cells: GridCellData[] = [];
     const pageCps = categoryId === MISSING_CATEGORY_ID
@@ -1311,7 +1317,7 @@ export function mountCharmap(root: HTMLElement): void {
         glyphStyle: glyphStyle(doc, entry, cp, "grid"),
         fontFamily: winnerFont
           ? `${cssFamily(winnerFont.cssFamily)}, sans-serif`
-          : pending.find((font) => inIntervals(font.intervals, cp))?.family,
+          : pending?.(cp),
         cp: formatCp(cp),
         attrs: entry
           ? { winner: entry.winner, via: entry.via, kind: entry.kind }

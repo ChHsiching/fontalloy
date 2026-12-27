@@ -283,6 +283,7 @@ test.describe("missing glyph scope", () => {
 
   test("a pending resolution does not tell the user a covered A is missing", async ({ page }) => {
     let unblock!: () => void;
+    let reference = "";
     const held = new Promise<void>((resolve) => { unblock = resolve; });
     await page.route("**/precedence-resolve", async (route) => {
       await held;
@@ -294,17 +295,24 @@ test.describe("missing glyph scope", () => {
       // category counters. Only A–Z can use this font while we wait.
       const family = (cp: string) => page.locator(`.kit-cell[data-cp='${cp}']`)
         .evaluate((cell) => getComputedStyle(cell).fontFamily);
-      expect(await family("U+0041")).not.toBe(await family("U+0021"));
-      expect(await family("U+02B0")).toBe(await family("U+0021"));
+      reference = await family("U+0021");
+      expect(await family("U+0041")).not.toBe(reference);
+      expect(await family("U+02B0")).toBe(reference);
       await pointerClick(page, page.locator(".kit-cell[data-cp='U+0041']"));
       const popup = page.locator("[data-char-popup]");
       await expect(popup).toBeVisible();
       await expect(popup).not.toContainText("不含该字形");
       await expect(popup).toContainText("正在");
+      await expect(popup.locator("[data-role='char-glyph']")).toHaveCSS(
+        "font-family", await family("U+0041"),
+      );
     } finally {
       unblock();
     }
     await expect(page.locator("[data-char-popup]")).toContainText("来自");
+    const missing = page.locator(".kit-cell[data-cp='U+0021']");
+    await expect(missing).toHaveClass(/miss/);
+    await expect(missing).toHaveCSS("font-family", reference);
   });
 
   test("a file opened alone on the Chinese side previews its own glyphs", async ({ page }) => {
@@ -434,6 +442,9 @@ test.describe("missing glyph scope", () => {
       } else {
         await expect(popup.locator("[data-role='char-from']")).toHaveText("此字体不含该字形");
         await expect(glyph).toBeVisible();
+        await expect(glyph).toHaveCSS("font-family", await cell.evaluate(
+          (el) => getComputedStyle(el).fontFamily,
+        ));
         await expect(glyph).toHaveText(String.fromCodePoint(parseInt(code, 16)));
       }
       await page.keyboard.press("Escape");

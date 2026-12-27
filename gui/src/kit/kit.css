@@ -1876,8 +1876,10 @@
   grid-template-columns: repeat(auto-fill, minmax(var(--cell, 40px), 1fr));
 }
 
-/* Unassigned cells inherit the reference stack without a per-cell style. */
-.charmap-grid .kit-grid {
+/* Keep reference shapes stable when the resolver marks a cell missing
+   and when its detail opens. Assigned faces override this stack. */
+.charmap-grid .kit-grid,
+.kit-pop .kit-pop-glyph {
   font-family: "Segoe UI", "Microsoft YaHei", monospace;
 }
 
@@ -1975,7 +1977,6 @@
 }
 
 .kit-cell.miss {
-  font-family: "Microsoft YaHei", serif;
   border-style: dashed;
   border-color: var(--dgr);
 }

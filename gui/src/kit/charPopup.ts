@@ -183,7 +183,7 @@ export function mountCharPopup(): CharPopup {
     ink.removeAttribute("style");
     if (next.glyphStyle) Object.assign(ink.style, next.glyphStyle);
     glyph.style.display = next.glyph ? "" : "none";
-    glyph.style.fontFamily = next.glyphFamily ?? "'Microsoft YaHei',serif";
+    glyph.style.fontFamily = next.glyphFamily ?? "";
     // --ink2 keeps the missing treatment distinct and legible even
     // on the thin strokes of a 44px glyph (round 31v2).
     glyph.style.color = next.missing ? "var(--ink2)" : "";
