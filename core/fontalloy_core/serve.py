@@ -1020,6 +1020,10 @@ class _ServeHTTPServer(ThreadingHTTPServer):
         self.state.port = self.server_address[1]
 
 
+class _MethodRejected(Exception):
+    """The handler has sent 405 and must not run the endpoint."""
+
+
 class _ServeHandler(BaseHTTPRequestHandler):
     """Routing, CORS, and JSON bodies for the serve contract."""
 
@@ -1035,6 +1039,16 @@ class _ServeHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         """Stay quiet on stderr — stdout carries only the ready URL."""
+
+    def handle_one_request(self) -> None:
+        try:
+            super().handle_one_request()
+        except _MethodRejected:
+            # A rejected request can still have an unread body.
+            self.close_connection = True
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            # Closing a preview can interrupt a font stream or a status poll.
+            self.close_connection = True
 
     def _cors_headers(self) -> dict[str, str]:
         origin = self.headers.get("Origin")
@@ -1203,8 +1217,9 @@ class _ServeHandler(BaseHTTPRequestHandler):
                 405,
                 f"method {method} is not allowed here "
                 f"(allows: {', '.join(allowed)})",
-                extra_headers={"Allow": ", ".join(allowed)},
+                extra_headers={"Allow": ", ".join(allowed), "Connection": "close"},
             )
+            raise _MethodRejected
 
     def _content_length(self) -> int | None:
         """The request's Content-Length, or None when it is not a length.

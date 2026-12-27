@@ -776,6 +776,33 @@ class TestQueueing:
         assert response.status == 409
 
 
+def test_rejected_catalog_request_never_starts_a_sync(tmp_path, monkeypatch):
+    module = fontalloy_core_serve
+    starts = []
+    with module.make_serve_server(module.ServeOptions(port=0, font_dirs=(tmp_path,))) as server:
+        monkeypatch.setattr(server.state.catalog_sync, "request_sync", lambda: starts.append(True))
+        client, handler = socket.socketpair()
+        with client, handler:
+            client.sendall(b"GET /catalog/sync HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            server.finish_request(handler, ("127.0.0.1", 0))
+            assert client.recv(1024).startswith(b"HTTP/1.1 405 ")
+        assert starts == []
+
+
+def test_closing_a_preview_during_a_response_is_a_normal_disconnect(tmp_path, monkeypatch):
+    module = fontalloy_core_serve
+
+    def disconnected(*args, **kwargs):
+        raise ConnectionAbortedError("The preview was closed")
+
+    monkeypatch.setattr(module._ServeHandler, "end_headers", disconnected)
+    with module.make_serve_server(module.ServeOptions(port=0, font_dirs=(tmp_path,))) as server:
+        client, handler = socket.socketpair()
+        with client, handler:
+            client.sendall(b"GET /catalog/stars HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            server.finish_request(handler, ("127.0.0.1", 0))
+
+
 class TestFailures:
     def test_invalid_recipe_json_is_rejected_synchronously(self, serve_service):
         raw = serve_service.request(
