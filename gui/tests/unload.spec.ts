@@ -413,4 +413,40 @@ test.describe("repeat-click unload (round 18, owner item 3)", () => {
     expect(await facesOf(page, fx.cssB)).toEqual(["400/normal"]);
     await expect(synthesize(page)).toHaveAttribute("aria-disabled", "false");
   });
+
+  test("the build notice clears when the missing font is picked and leaves the locator usable", async ({
+    page,
+  }) => {
+    await bootWorkspace(page);
+    await pickAlloySans(page);
+    const action = synthesize(page);
+    const background = () => action.evaluate((el) => getComputedStyle(el).backgroundColor);
+    const notice = page.locator(".synthesize-notice");
+
+    await expect(action).toHaveAttribute("aria-disabled", "true");
+    const blocked = await background();
+    await pointerClick(page, action);
+    await expect(notice).toBeVisible();
+    await expect(notice).toContainText("中文字体");
+
+    // Fix the missing pick without closing the notice manually.
+    await pickWenkaiRow(page);
+    await expect(action).toHaveAttribute("aria-disabled", "false");
+    await expect(notice).toBeHidden();
+    await expect.poll(background).not.toBe(blocked);
+    const locate = page.locator(".kit-modebar [data-role='goto']");
+    await pointerClick(page, locate);
+    await expect(locate).toBeFocused();
+    await page.keyboard.type("A");
+    await page.keyboard.press("Enter");
+    const selected = page.locator(".charmap-grid .cur[data-cp='U+0041']");
+    await expect(selected).toHaveAttribute("data-winner", "base");
+
+    // Removing a font changes the button back without reviving old advice.
+    await pickAlloySans(page);
+    await expect(action).toHaveAttribute("aria-disabled", "true");
+    await expect.poll(background).toBe(blocked);
+    await expect(notice).toBeHidden();
+    await expectDisabledNotice(page, "中文字体");
+  });
 });

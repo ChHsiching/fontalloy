@@ -874,14 +874,3 @@ export async function saveBuildAs(id: string): Promise<void> {
     failInline(err instanceof Error ? err.message : String(err));
   }
 }
-
-/** True when the synthesize action should be enabled. */
-export function synthesizeReady(): boolean {
-  const service = synthStore.get().service;
-  const { selected } = store.get();
-  return (
-    service.status === "connected" &&
-    selected.en !== null &&
-    selected.cjk !== null
-  );
-}

@@ -126,15 +126,23 @@ async function exercise(profile, target, alone) {
     await choose.waitForClickable(wait);
     await choose.click();
     await choose.waitForDisplayed({ ...wait, reverse: true });
-    if (!alone) await pick(browser, "en", english);
+    const build = browser.$(".topbar [data-role='synthesize']");
+    const notice = browser.$(".synthesize-notice");
+    if (!alone) {
+      await pick(browser, "en", english);
+      await build.click();
+      await notice.waitForDisplayed(wait);
+    }
     await pick(browser, "cjk", alone ? target : chinese);
+    await notice.waitForDisplayed({ ...wait, reverse: true });
+    await browser.waitUntil(async () => await build.getAttribute("aria-disabled") === String(alone), wait);
     const sample = await inspect(browser, alone);
     console.log(label, sample.map(({ pixels, ...entry }) => entry));
     await browser.saveScreenshot(join(output, label + ".png"));
     const terminal = await browser.$(".kit-term").saveScreenshot(join(output, label + "-term.png"));
     assert.ok(terminal.length > 1000, "The terminal screenshot is empty");
     if (!alone) {
-      await browser.$(".topbar [data-role='synthesize']").click();
+      await build.click();
       const saved = browser.$("[data-build-saved-path]");
       await saved.waitForDisplayed({ timeout: 240_000 });
       assert.equal(await saved.getAttribute("title"), target);

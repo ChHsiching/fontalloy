@@ -1,6 +1,6 @@
 import { store } from "../state";
 import { synthStore } from "../service/state";
-import { synthesize, synthesizeReady } from "../service/synthesize";
+import { synthesize } from "../service/synthesize";
 import { mountTopBar, type TopBar } from "../kit/topBar";
 import { icon } from "../kit/icons";
 import { applyStoredThemePreference } from "../kit/theme";
@@ -86,7 +86,7 @@ export function mountTopbar(root: HTMLElement): TopBar {
     onSynthesize: () => {
       const reason = disabledReason();
       if (reason !== null) {
-        notice.querySelector<HTMLElement>(".notice-text")!.textContent = reason;
+        noticeText.textContent = reason;
         notice.hidden = false;
         // Without a service the flow offers the CLI alternative (the
         // absorbed #22 builder): copy-CLI command + recipe YAML
@@ -131,6 +131,7 @@ export function mountTopbar(root: HTMLElement): TopBar {
     <button class="notice-close" aria-label="关闭" type="button">${icon("close")}</button>
     <span class="notice-text"></span>
   `;
+  const noticeText = notice.querySelector<HTMLElement>(".notice-text")!;
   document.body.appendChild(notice);
   notice
     .querySelector<HTMLButtonElement>(".notice-close")!
@@ -154,8 +155,11 @@ export function mountTopbar(root: HTMLElement): TopBar {
       return font ? variantDisplayName(font) : "";
     };
     topBar.setPair(label(selected.en), label(selected.cjk));
-    // The service state and the pick pair both feed the enablement.
-    synthesizeEl.setAttribute("aria-disabled", String(!synthesizeReady()));
+    // Keep the explanation clickable until the pair and service are ready.
+    const reason = disabledReason();
+    synthesizeEl.setAttribute("aria-disabled", String(reason !== null));
+    synthesizeEl.classList.toggle("pri", reason === null);
+    if (!notice.hidden && noticeText.textContent !== reason) notice.hidden = true;
   };
   store.subscribe(render);
   synthStore.subscribe(render);
