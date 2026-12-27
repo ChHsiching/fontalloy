@@ -347,6 +347,7 @@ class FaceScan:
     raster_profile: str | None = None
     hinted: bool = False
     cubic: bool = False
+    upem: int | None = None
 
     @property
     def placeholder(self) -> bool:
@@ -633,6 +634,7 @@ def _face_entry(family: str, file: str, sha256: str, scan: FaceScan) -> dict[str
         "raster_profile": scan.raster_profile,
         "hinted": scan.hinted,
         "cubic": scan.cubic,
+        "upem": scan.upem,
         "coverage": {
             "codepoints": scan.codepoints,
             "placeholders": scan.placeholders,
@@ -713,6 +715,7 @@ def face_scan_to_json(scan: FaceScan) -> dict[str, Any]:
         "raster_profile": scan.raster_profile,
         "hinted": scan.hinted,
         "cubic": scan.cubic,
+        "upem": scan.upem,
         "intervals": [[start, end] for start, end in scan.intervals],
         "placeholder_intervals": [
             [start, end] for start, end in scan.placeholder_intervals
@@ -741,6 +744,7 @@ def face_scan_from_json(row: dict[str, Any]) -> FaceScan:
         raster_profile=row.get("raster_profile"),
         hinted=bool(row.get("hinted")),
         cubic=bool(row.get("cubic")),
+        upem=row.get("upem"),
         intervals=tuple((int(a), int(b)) for a, b in row["intervals"]),
         placeholder_intervals=tuple(
             (int(a), int(b)) for a, b in row["placeholder_intervals"]

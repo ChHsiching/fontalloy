@@ -1505,7 +1505,10 @@ class _ServeHandler(BaseHTTPRequestHandler):
         try:
             parse_profile(profile)
             chars = parse_chars(selection)
-            size = parse_size(query.get("em", [""])[0], query.get("scale", [""])[0], chars)
+            size = parse_size(
+                query.get("em", [""])[0], query.get("scale", [""])[0], chars,
+                query.get("grid", [""])[0],
+            )
         except ValueError:
             self._send_error(400, "invalid preview raster settings")
             return

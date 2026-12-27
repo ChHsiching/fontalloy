@@ -484,6 +484,45 @@ test.describe("preview and output use the same picked faces", () => {
     await expect(ink).toHaveCSS("font-family", /Preview/);
   });
 
+  test("a long adjusted paragraph wraps at the same glyph when the TTF opens alone", async ({ page }) => {
+    test.setTimeout(60_000);
+    await upload(page, "en", service.baseFont);
+    await upload(page, "cjk", service.donorFont);
+    const row = page.locator(".settings-rows [data-setting='baseline']");
+    await pointerClick(page, row.locator(".kit-csel"));
+    await pointerClick(page, row.locator(".kit-cso[data-value='auto']"));
+
+    const paragraph = async () => {
+      await pointerClick(page, page.locator(".kit-modebar button[data-value='scene']"));
+      await page.locator('[data-role="preview-text"]').fill("中".repeat(60));
+      const line = page.locator(".kit-doc p").first();
+      const glyphs = line.locator('[data-cp="U+4E2D"][data-winner="donor-0"]');
+      await expect(glyphs).toHaveCount(60, { timeout: 12_000 });
+      // At 13.5 px, 60 wide advances of 1.2 em need exactly 972 px.
+      // Rounding a CSS box and rounding an hmtx advance differ by 1/64 px
+      // here, enough to move the last glyph onto the next line.
+      const width = await line.evaluate(el => el.getBoundingClientRect().width);
+      await page.setViewportSize({ width: page.viewportSize()!.width + 972 - Math.round(width), height: 800 });
+      await waitForFontsReady(page);
+      return line.evaluate(el => {
+        const box = el.getBoundingClientRect();
+        const spans = [...el.querySelectorAll("[data-cp]")];
+        const first = spans[0]!.getBoundingClientRect();
+        const last = spans.at(-1)!.getBoundingClientRect();
+        return { width: box.width, height: box.height, advance: first.width,
+          lastX: last.x - first.x, lastY: last.y - first.y };
+      });
+    };
+    const paired = await paragraph();
+    await build(page, "ttf");
+    await page.reload();
+    await upload(page, "cjk", saved[0]!);
+    const reopened = await paragraph();
+    expect(reopened.width).toBe(972);
+    expect(reopened.advance).toBeCloseTo(16.2, 1);
+    expect(paired).toEqual(reopened);
+  });
+
   test("the live terminal agrees with the advances of the saved font", async ({ page }) => {
     test.setTimeout(90_000);
     await upload(page, "en", service.baseFont);

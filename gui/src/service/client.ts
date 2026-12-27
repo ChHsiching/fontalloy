@@ -158,6 +158,8 @@ export interface PreviewFace {
   graft?: string;
   subset?: boolean;
   target_em?: number;
+  /** Opaque advance grid for preview subsets that carry the exported hmtx. */
+  grid?: string;
   intervals: Array<[number, number]>;
   placeholder_intervals: Array<[number, number]>;
 }

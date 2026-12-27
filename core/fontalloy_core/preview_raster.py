@@ -8,6 +8,7 @@ from typing import Any
 
 from fontTools.ttLib import TTFont, newTable
 
+from fontalloy_core.normalize import AdvanceGrid
 from fontalloy_core.quota import run_worker
 
 
@@ -63,6 +64,7 @@ def has_hints(font: TTFont) -> bool:
 def raster_settings(font: TTFont) -> dict[str, Any]:
     return {
         "raster_profile": raster_profile(font),
+        "upem": font["head"].unitsPerEm,
         "hinted": has_hints(font),
         "cubic": "CFF " in font or "CFF2" in font,
     }
@@ -82,13 +84,26 @@ def parse_chars(chars: str) -> list[int]:
     return points
 
 
-def parse_size(em: str, scale: str, chars: list[int]) -> tuple[int, float] | None:
-    if not em and not scale:
+PreviewSize = tuple[int, float, AdvanceGrid | None]
+
+
+def parse_size(em: str, scale: str, chars: list[int], grid: str = "") -> PreviewSize | None:
+    if not em and not scale and not grid:
         return None
     upem, k = int(em), float(scale)
     if not chars or not 16 <= upem <= 16384 or not 0 < k <= 65535:
         raise ValueError
-    return upem, k
+    advances = None
+    if grid:
+        if len(grid) > 13:
+            raise ValueError
+        narrow, wide, full_quotes = map(int, grid.split("."))
+        if not (0 < narrow <= 65535 and 0 < wide <= 65535 and full_quotes in (0, 1)):
+            raise ValueError
+        if grid != f"{narrow}.{wide}.{full_quotes}":
+            raise ValueError
+        advances = AdvanceGrid(narrow, wide, bool(full_quotes))
+    return upem, k, advances
 
 
 def _preview_source(job: dict[str, Any]) -> TTFont:
@@ -116,7 +131,8 @@ def write_preview(job: dict[str, Any]) -> None:
         if job.get("size"):
             from fontalloy_core.graft import normalized_preview
 
-            font = normalized_preview(source, job["chars"], *job["size"])
+            em, scale, grid = job["size"]
+            font = normalized_preview(source, job["chars"], em, scale, AdvanceGrid(*grid) if grid else None)
         elif job["chars"]:
             from fontTools.subset import Subsetter
             from fontalloy_core.graft import convert_cff_to_glyf
@@ -148,7 +164,7 @@ _lock = Lock()
 
 def prepare_preview(
     path: Path, index: int, profile: str, chars: list[int], out: Path,
-    *, size: tuple[int, float] | None = None,
+    *, size: PreviewSize | None = None,
 ) -> bool:
     with _lock:
         result = run_worker({

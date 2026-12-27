@@ -178,6 +178,7 @@ export function bindPreviewFaces(
     if (face.target_em !== undefined) {
       url.searchParams.set("em", String(face.target_em));
       url.searchParams.set("scale", String(face.scale));
+      if (face.grid) url.searchParams.set("grid", face.grid);
     }
     let binding = active.get(url.href);
     if (!binding) {

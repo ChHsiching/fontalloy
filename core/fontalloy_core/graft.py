@@ -59,8 +59,8 @@ from fontTools.ttLib import TTFont, newTable
 from fontTools.ttLib.tables._g_l_y_f import USE_MY_METRICS
 
 from fontalloy_core.errors import BuildCancelled, BuildError
-from fontalloy_core.normalize import NormalizationPlan
-from fontalloy_core.precedence import EffectiveEntry
+from fontalloy_core.normalize import AdvanceGrid, NormalizationPlan
+from fontalloy_core.precedence import VIA_DEFAULT, EffectiveEntry
 
 #: Prefix separating the donor index from the donor's own glyph name.
 _DONOR_SEPARATOR = "."
@@ -93,6 +93,21 @@ def graft_effective_glyphs(
     :class:`~fontalloy_core.errors.BuildCancelled` the moment it flips —
     the graft is where a wide CJK build spends its seconds.
     """
+    _graft(
+        base, donors, effective_table, plan.scale_for,
+        None if plan.uses_donor_advances() else plan.advance_for, cancelled,
+    )
+
+
+def _graft(
+    base: TTFont,
+    donors: Mapping[str, TTFont],
+    effective_table: Sequence[EffectiveEntry],
+    scale_for: Callable[[str], float],
+    advance_for: Callable[[int], int] | None,
+    cancelled: Callable[[], bool] | None = None,
+) -> None:
+    """Both a visible subset and an exported font must split width aliases alike."""
 
     def _check_cancelled() -> None:
         if cancelled is not None and cancelled():
@@ -121,8 +136,8 @@ def graft_effective_glyphs(
         names = closure[key]
         _collect_with_components(donors[key], key, name, names, reserved)
         target = names[name]
-        if not plan.uses_donor_advances():
-            advance = plan.advance_for(cp)
+        if advance_for is not None:
+            advance = advance_for(cp)
             if advances.setdefault(target, advance) != advance:
                 # Two codepoints may share ink but occupy different cells.
                 alias = (target, advance)
@@ -150,7 +165,7 @@ def graft_effective_glyphs(
         if not names:
             continue
         donor = donors[key]
-        scale = plan.scale_for(key)
+        scale = scale_for(key)
         for name, target in names.items():
             grafted.append(target)
             if len(grafted) % _CANCEL_CADENCE == 0:
@@ -229,30 +244,27 @@ def _copy_glyph(
     base["hmtx"][out_name] = (advance, lsb)
 
 
-def normalized_preview(donor: TTFont, chars: Sequence[int], upem: int, k: float) -> TTFont:
-    """Graft just the requested ink. The UI lays out each advance separately.
+def normalized_preview(
+    donor: TTFont, chars: Sequence[int], upem: int, k: float,
+    grid: AdvanceGrid | None = None,
+) -> TTFont:
+    """Graft the visible glyphs into an empty face in the output em.
 
-    Scaling a CSS font size changes the pixels-per-em rounding *before*
-    rasterization. A saved font instead rounds the scaled outline in the
-    base em and always rasterizes at the surrounding text size.
+    CSS box widths and native text advances round differently. The subset
+    needs both the saved outlines and the saved hmtx to wrap at the same point.
     """
     cmap = donor.getBestCmap()
-    names: dict[str, str] = {}
-    reserved = {".notdef"}
-    mapping = {}
-    for cp in chars:
-        if cp in cmap:
-            _collect_with_components(donor, "donor-0", cmap[cp], names, reserved)
-            mapping[cp] = names[cmap[cp]]
-
+    entries = [EffectiveEntry(cp, "donor-0", VIA_DEFAULT, "fill") for cp in chars if cp in cmap]
     builder = FontBuilder(upem)
-    builder.setupGlyphOrder([".notdef", *names.values()])
-    builder.setupCharacterMap(mapping)
+    builder.setupGlyphOrder([".notdef"])
+    builder.setupCharacterMap({})
     builder.setupGlyf({".notdef": TTGlyphPen(None).glyph()}, calcGlyphBounds=False)
     builder.setupHorizontalMetrics({".notdef": (upem, 0)})
     units = upem / donor["head"].unitsPerEm
-    for name, target in names.items():
-        _copy_glyph(builder.font, donor, names, name, target, units * k, None)
+    _graft(
+        builder.font, {"donor-0": donor}, entries, lambda _: units * k,
+        grid.advance_for if grid else None,
+    )
     ascent = otRound(donor["hhea"].ascent * units)
     descent = otRound(donor["hhea"].descent * units)
     builder.setupHorizontalHeader(ascent=ascent, descent=descent)
@@ -260,7 +272,7 @@ def normalized_preview(donor: TTFont, chars: Sequence[int], upem: int, k: float)
     builder.setupOS2(sTypoAscender=ascent, sTypoDescender=descent,
                      usWinAscent=max(0, ascent), usWinDescent=max(0, -descent))
     builder.setupPost(keepGlyphNames=False)
-    _grow_win_metrics(builder.font, list(names.values()))
+    _grow_win_metrics(builder.font, builder.font.getGlyphOrder()[1:])
     return builder.font
 
 

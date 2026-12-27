@@ -47,7 +47,14 @@ class Preview:
                 "placeholder_intervals": face.placeholder_intervals,
             }
             if key != "base" and self.grid is not None:
-                row.update(graft=profile, subset=True, target_em=self.upem)
+                grid = self.grid.advances
+                row.update(
+                    graft=profile, subset=True, target_em=self.upem,
+                    grid=f"{grid.narrow}.{grid.wide}.{int(grid.full_quotes)}",
+                )
+            elif key != "base" and face.upem != self.faces["base"].upem:
+                # Plain mode still rounds advances and outlines to base units.
+                row.update(graft=profile, subset=True, target_em=self.faces["base"].upem)
             elif len(self.faces) > 1 and face.cubic:
                 row.update(graft=profile, subset=True)
             elif key != "base" and (face.hinted or face.raster_profile != profile):
@@ -127,7 +134,7 @@ def plan_preview(
     # faces' small raster settings on first use, never rescan the catalog.
     if recipe.donors:
         for key, face in selected.items():
-            if face.raster_profile is None:
+            if face.raster_profile is None or face.upem is None:
                 with _measure_lock:
                     settings = _measure_file("raster", *_source(face))
                 selected[key] = replace(face, **settings)

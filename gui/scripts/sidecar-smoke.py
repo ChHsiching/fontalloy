@@ -95,9 +95,10 @@ def check_raster_preview(service: str, root: Path, latin: str) -> None:
             assert "glyf" in font and set(font.getBestCmap()) == {0x4E2D}
             glyph = font["glyf"][font.getBestCmap()[0x4E2D]]
             height = glyph.yMax - glyph.yMin
-    with urllib.request.urlopen(url + "&em=2048&scale=1.125", timeout=60) as response:
+    with urllib.request.urlopen(url + "&em=2048&scale=1.125&grid=1229.1844.0", timeout=60) as response:
         with TTFont(io.BytesIO(response.read())) as font:
             assert font["head"].unitsPerEm == 2048
+            assert font["hmtx"][font.getBestCmap()[0x4E2D]][0] == 1844
             glyph = font["glyf"][font.getBestCmap()[0x4E2D]]
             assert glyph.yMax - glyph.yMin == round(height * 2.048 * 1.125)
     assert source.read_bytes()[:4] == b"OTTO"

@@ -59,6 +59,8 @@ import unicodedata
 from collections.abc import Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
+from functools import cached_property
+from typing import NamedTuple
 
 from fontTools.misc.fixedTools import otRound
 from fontTools.pens.boundsPen import BoundsPen
@@ -167,6 +169,21 @@ class DonorScale:
     scale: float  # s0 * (k or 1) — the per-glyph transform factor
 
 
+class AdvanceGrid(NamedTuple):
+    """The two output advances, in base units, and the punctuation policy."""
+
+    narrow: int
+    wide: int
+    full_quotes: bool
+
+    def advance_for(self, codepoint: int) -> int:
+        if self.full_quotes and codepoint in QUOTE_DASH_CODEPOINTS:
+            return self.wide
+        if unicodedata.east_asian_width(chr(codepoint)) in _WIDE_CLASSES:
+            return self.wide
+        return self.narrow
+
+
 @dataclass(frozen=True)
 class NormalizationPlan:
     """Everything the graft needs to land donors on the base's metrics."""
@@ -189,6 +206,14 @@ class NormalizationPlan:
         """
         return self.options.mode == PLAIN
 
+    @cached_property
+    def advances(self) -> AdvanceGrid:
+        return AdvanceGrid(
+            self.latin_advance,
+            otRound(self.options.width_factor * self.latin_advance),
+            self.options.quote_dash_width == FULLWIDTH,
+        )
+
     def advance_for(self, codepoint: int) -> int:
         """The output advance for a donor-supplied ``codepoint``.
 
@@ -198,13 +223,7 @@ class NormalizationPlan:
         leaves ambiguous — to the same wide advance. (Not consulted in
         plain mode — the donor's own advance lands scaled by s0.)
         """
-        wide = (
-            self.options.quote_dash_width == FULLWIDTH
-            and codepoint in QUOTE_DASH_CODEPOINTS
-        ) or unicodedata.east_asian_width(chr(codepoint)) in _WIDE_CLASSES
-        if wide:
-            return otRound(self.options.width_factor * self.latin_advance)
-        return self.latin_advance
+        return self.advances.advance_for(codepoint)
 
 
 def apply_quote_dash_policy(

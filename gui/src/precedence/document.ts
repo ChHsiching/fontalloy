@@ -161,9 +161,9 @@ export function glyphStyle(
     fontSynthesis: "none",
   };
   if (binding) style.fontFamily = binding.family;
-  if (run.advance_em !== undefined) {
-    // A normalized subset already carries the output contours. Keep
-    // the CSS scale only for sources that cannot serve a subset.
+  if (run.advance_em !== undefined && !(binding && face.grid)) {
+    // Current subsets carry native advances. Reserve space in CSS only
+    // for an older service or when the subset failed to load.
     const scale = binding && face.target_em !== undefined ? 1 : face.scale;
     style.display = "inline-block";
     style.width = `${run.advance_em / scale}em`;

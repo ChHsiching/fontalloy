@@ -397,7 +397,8 @@ def test_normalized_preview_scales_visible_outlines_in_output_units(prec_service
     assert face["subset"] and face["target_em"] == 2048
     assert face["scale"] != 1
     url = href + "&graft=" + face["graft"]
-    sizing = f'&em={face["target_em"]}&scale={face["scale"]}'
+    assert face["grid"] == "1229.1844.0"
+    sizing = f'&em={face["target_em"]}&scale={face["scale"]}&grid={face["grid"]}'
     preview = prec_service.get(url + "&chars=4E2D" + sizing)
     assert preview.status == 200
     with TTFont(io.BytesIO(preview.data)) as derived, TTFont(base) as out, TTFont(donor) as src:
@@ -410,14 +411,67 @@ def test_normalized_preview_scales_visible_outlines_in_output_units(prec_service
         assert set(derived.getBestCmap()) == {0x4E2D}
         a, b = derived.getBestCmap()[0x4E2D], out.getBestCmap()[0x4E2D]
         assert derived["glyf"][a].coordinates == out["glyf"][b].coordinates
-        assert derived["hmtx"][a][1] == out["hmtx"][b][1]
+        assert derived["hmtx"][a] == out["hmtx"][b]
+    narrower = prec_service.get(url + "&chars=4E2D" + sizing.replace("1844", "1536"))
+    assert narrower.status == 200 and narrower.headers["ETag"] != preview.headers["ETag"]
+    with TTFont(io.BytesIO(narrower.data)) as font:
+        assert font["hmtx"][font.getBestCmap()[0x4E2D]][0] == 1536
     other = prec_service.get(url + "&chars=4E2D&em=2048&scale=1.125")
     assert other.status == 200 and preview.headers["ETag"] != other.headers["ETag"]
     for bad in ("&em=1000", "&scale=1", "&em=1&scale=1", "&em=1000&scale=0",
                 "&em=16385&scale=1", "&em=1000&scale=nan", "&em=1000&scale=inf"):
         assert prec_service.get(url + "&chars=4E2D" + bad).status == 400
     assert prec_service.get(url + sizing).status == 400
+    for grid in ("0.1.0", "600.65536.0", "600.900.2", "600.900", "600.900.0.1", "a.b.c"):
+        assert prec_service.get(url + "&chars=4E2D&em=1000&scale=1&grid=" + grid).status == 400
+    assert prec_service.get(url + "&chars=4E2D&grid=600.900.0").status == 400
     assert donor.read_bytes() == original
+
+
+def test_grid_preview_preserves_different_advances_for_one_shared_outline(prec_service, tmp_path):
+    base = synth_font(tmp_path / "base.ttf", family="Latin", codepoints=(0x41,))
+    donor = synth_font(tmp_path / "donor.ttf", family="Han", codepoints=(0x4E2D,))
+    with TTFont(donor) as font:
+        for table in font["cmap"].tables:
+            table.cmap[0x42] = table.cmap[0x2014] = table.cmap[0x4E2D]
+        font.save(donor)
+    scanned = prec_service.post("/local-fonts", {"paths": [str(donor)]}).json()
+    href = scanned["families"][0]["cuts"][0]["faces"][0]["href"]
+    for policy, dash in (("halfwidth", 600), ("fullwidth", 1200)):
+        doc = prec_service.post("/precedence-resolve", {
+            "picks": {"base": str(base), "donors": [str(donor)]},
+            "preview": {"normalization": {"mode": "grid", "quote_dash_width": policy}},
+        }).json()
+        face = doc["preview"]["faces"]["donor-0"]
+        result = prec_service.get(
+            href + f'&graft={face["graft"]}&chars=42.2014.4E2D'
+            f'&em={face["target_em"]}&scale={face["scale"]}&grid={face["grid"]}'
+        )
+        assert result.status == 200
+        with TTFont(io.BytesIO(result.data)) as preview:
+            names = [preview.getBestCmap()[cp] for cp in (0x42, 0x2014, 0x4E2D)]
+            assert [preview["hmtx"][n][0] for n in names] == [600, dash, 1200]
+            assert preview["glyf"][names[0]].coordinates == preview["glyf"][names[2]].coordinates
+
+
+def test_plain_preview_rounds_mixed_em_advances_in_the_exported_units(prec_service, tmp_path):
+    base = synth_font(tmp_path / "base.ttf", family="Latin", codepoints=(65,), upem=1000)
+    donor = synth_font(tmp_path / "donor.ttf", family="Han", codepoints=(0xFF0C,),
+                       upem=1024, advance=999)
+    scanned = prec_service.post("/local-fonts", {"paths": [str(donor)]}).json()
+    href = scanned["families"][0]["cuts"][0]["faces"][0]["href"]
+    doc = prec_service.post("/precedence-resolve", {
+        "picks": {"base": str(base), "donors": [str(donor)]}, "preview": {},
+    }).json()
+    face = doc["preview"]["faces"]["donor-0"]
+    assert "grid" not in face and face["target_em"] == 1000 and face["scale"] == 1
+    result = prec_service.get(
+        href + f'&graft={face["graft"]}&chars=FF0C&em={face["target_em"]}&scale={face["scale"]}'
+    )
+    assert result.status == 200
+    with TTFont(io.BytesIO(result.data)) as preview:
+        assert preview["head"].unitsPerEm == 1000
+        assert preview["hmtx"][preview.getBestCmap()[0xFF0C]][0] == 976
 
 
 def test_older_catalog_documents_need_only_selected_raster_headers(tmp_path, monkeypatch):
@@ -442,7 +496,7 @@ def test_older_catalog_documents_need_only_selected_raster_headers(tmp_path, mon
         result = []
         for scan in scan_file_faces(path):
             row = face_scan_to_json(scan)
-            del row["raster_profile"], row["hinted"], row["cubic"]
+            del row["raster_profile"], row["hinted"], row["cubic"], row["upem"]
             result.append(face_scan_from_json(row))
         return result
 
