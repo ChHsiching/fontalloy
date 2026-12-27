@@ -298,9 +298,7 @@ async function pickFlagshipPair(page: Page): Promise<void> {
 /* The journey                                                          */
 /* ------------------------------------------------------------------ */
 
-// Round 12 (owner item 8): the flagship pair builds the family's whole
-// weight matrix as a ttc collection — a multi-minute build, twice
-// (the merge, then the download run).
+// Run one full-family build and inspect the collection it downloads.
 test.setTimeout(2_400_000);
 
 test("J11 Web 目标 — detection, picks, preset, live merge, report, download, degrade", async ({
@@ -528,27 +526,19 @@ test("J11 Web 目标 — detection, picks, preset, live merge, report, download,
       await expect(panel).not.toContainText("fontalloy/verification-report", {
         timeout: UI_WAIT_MS,
       });
-      // Round 12 (owner item 8): the matrix is the family's own — the
-      // JetBrainsMono NF cut's every face (100–800, upright + italic).
-      // Round 16: the grid — one row per weight ascending, a ✓ in
-      // every style cell, the source stated once above.
+      // JetBrains Mono provides 16 faces. The staged Maple family has
+      // only Regular, so only the upright 400 cell is an exact match.
+      await expect(panel).toContainText("首个字面 100 常规", { timeout: UI_WAIT_MS });
       const weightSection = panel
         .locator(".report-section")
         .filter({ hasText: "字重档位" });
       await expect(weightSection).toBeVisible({ timeout: UI_WAIT_MS });
       const matrix = weightSection.locator(".report-mtable");
-      expect(await matrix.locator("tbody tr th").allTextContents()).toEqual([
-        "100",
-        "200",
-        "300",
-        "400",
-        "500",
-        "600",
-        "700",
-        "800",
-      ]);
-      expect(await matrix.locator("tbody td").allTextContents()).toEqual(
-        Array.from({ length: 16 }, () => "✓"),
+      const weights = ["100", "200", "300", "400", "500", "600", "700", "800"];
+      await expect(matrix.locator("tbody tr th")).toHaveText(weights, { timeout: UI_WAIT_MS });
+      await expect(matrix.locator("tbody td")).toHaveText(
+        weights.flatMap(weight => [weight === "400" ? "✓" : "中文 400", "中文 400 常规"]),
+        { timeout: UI_WAIT_MS },
       );
     });
 
