@@ -45,7 +45,7 @@ import { inIntervals, intersectIntervals, intervalIndex, intervalPage, subtractI
 import { mountCharPopup, type CharPopupFacts } from "../kit/charPopup";
 import { mountRangePopup } from "../kit/rangePopup";
 import { mountCategoryChips, type CategoryChips } from "../kit/categoryChips";
-import { mountActionBar, type ActionBar, type FontSide } from "../kit/actionBar";
+import { mountActionBar, type ActionBar, type ActionBarProps, type FontSide } from "../kit/actionBar";
 import { mountMessageStack, type MessageStack } from "../kit/messages";
 import { mountCharGrid, type CharGrid, type GridCellData } from "../kit/grid";
 import type { IconName } from "../kit/icons";
@@ -1133,34 +1133,33 @@ export function mountCharmap(root: HTMLElement): void {
     last: number,
     selection: readonly number[],
   ): void {
-    // The missing view replaces both segments with its notice.
+    const common = {
+      multi: multiMode,
+      showCodepoints,
+      canUndo: canUndoRules(),
+      onUndo: () => undoRules(),
+      onToggleMulti: toggleMultiMode,
+      onToggleCodepoints: () => {
+        showCodepoints = !showCodepoints;
+        render();
+      },
+    };
+    // Resize and coverage changes can shrink the number of pages.
+    // Both pagers must step from the page currently shown.
+    const go = (number: number) => store.set({ page: Math.min(Math.max(number, 1), last) });
+    const browse: ActionBarProps = {
+      ...common,
+      page: {
+        page: safePage - 1,
+        count: last,
+        onPage: delta => go(safePage + delta),
+        onJump: target => go(target + 1),
+      },
+      adjustedLegend: true,
+      onLocate: locate,
+    };
     if (categoryId === MISSING_CATEGORY_ID) {
-      actionBar.render({
-        missingView: true,
-        multi: multiMode,
-        showCodepoints,
-        canUndo: canUndoRules(),
-        onUndo: () => undoRules(),
-        onToggleMulti: toggleMultiMode,
-        onToggleCodepoints: () => {
-          showCodepoints = !showCodepoints;
-          render();
-        },
-        page: {
-          page: safePage - 1,
-          count: last,
-          onPage: (delta) => {
-            const { page: current } = store.get();
-            store.set({ page: Math.min(Math.max(current + delta, 1), last) });
-          },
-          onJump: (target) => {
-            store.set({ page: Math.min(Math.max(target + 1, 1), last) });
-          },
-        },
-        adjustedLegend: true,
-        onLocate: locate,
-        onRangeSpecify: () => rangePopup.open(),
-      });
+      actionBar.render({ ...browse, missingView: true, onRangeSpecify: () => rangePopup.open() });
       return;
     }
 
@@ -1173,15 +1172,7 @@ export function mountCharmap(root: HTMLElement): void {
 
     if (multiMode && selection.length > 0 && !painting) {
       actionBar.render({
-        multi: multiMode,
-        showCodepoints,
-        canUndo: canUndoRules(),
-        onUndo: () => undoRules(),
-        onToggleMulti: toggleMultiMode,
-        onToggleCodepoints: () => {
-          showCodepoints = !showCodepoints;
-          render();
-        },
+        ...common,
         batch: {
           count: selection.length,
           canUndoPick: canUndoSelection(),
@@ -1231,23 +1222,7 @@ export function mountCharmap(root: HTMLElement): void {
                 aggregate: true,
                 count: categorySize(categoryId),
               },
-      multi: multiMode,
-      showCodepoints,
-      canUndo: canUndoRules(),
-      onUndo: () => undoRules(),
-      onToggleMulti: toggleMultiMode,
-      onToggleCodepoints: () => {
-        showCodepoints = !showCodepoints;
-        render();
-      },
-      page: { page: safePage - 1, count: last, onPage: (delta) => {
-        const { page: current } = store.get();
-        store.set({ page: Math.min(Math.max(current + delta, 1), last) });
-      }, onJump: (target) => {
-        store.set({ page: Math.min(Math.max(target + 1, 1), last) });
-      } },
-      adjustedLegend: true,
-      onLocate: locate,
+      ...browse,
       onRangeSpecify: () => rangePopup.toggle(),
     });
   }

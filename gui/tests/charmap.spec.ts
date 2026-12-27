@@ -127,17 +127,38 @@ test.describe("character map", () => {
     }
   });
 
+  async function pageSizeAt(page: import("@playwright/test").Page, width: number) {
+    await page.setViewportSize({ width, height: 800 });
+    await expect.poll(async () => {
+      const { columns, pageSize } = await gridGeometry(page);
+      return pageSize === Math.floor(1024 / columns) * columns;
+    }).toBe(true);
+    return (await gridGeometry(page)).pageSize;
+  }
+
+  test("the previous button moves from the displayed last page after a resize", async ({ page }) => {
+    const size = categorySize(ALL_CATEGORY_ID);
+    const wide = await pageSizeAt(page, 1440);
+    const narrow = await pageSizeAt(page, 960);
+    const last = Math.ceil(size / Math.min(wide, narrow));
+    const nextLast = Math.ceil(size / Math.max(wide, narrow));
+    expect(nextLast).toBeLessThan(last);
+    await pageSizeAt(page, wide < narrow ? 1440 : 960);
+    const pager = page.locator(".kit-toolrow [data-pager-label]");
+    await pointerClick(page, pager);
+    const input = page.locator(".kit-toolrow [data-pager-input]");
+    await input.fill(String(last));
+    await input.press("Enter");
+    await expect(pager).toHaveText(`第 ${last}/${last} 页`);
+    await page.setViewportSize({ width: wide < narrow ? 960 : 1440, height: 800 });
+    await expect(pager).toHaveText(`第 ${nextLast}/${nextLast} 页`);
+    await pointerClick(page, page.locator(".kit-toolrow [data-pager-arrow='prev']"));
+    await expect(pager).toHaveText(`第 ${nextLast - 1}/${nextLast} 页`);
+  });
+
   test("a located character stays in view when resizing changes its page", async ({ page }) => {
-    const measure = async (width: number) => {
-      await page.setViewportSize({ width, height: 800 });
-      await expect.poll(async () => {
-        const { columns, pageSize } = await gridGeometry(page);
-        return pageSize === Math.floor(1024 / columns) * columns;
-      }).toBe(true);
-      return (await gridGeometry(page)).pageSize;
-    };
-    const wide = await measure(1440);
-    const narrow = await measure(960);
+    const wide = await pageSizeAt(page, 1440);
+    const narrow = await pageSizeAt(page, 960);
     expect(wide).not.toBe(narrow);
     // The first character of the shorter layout's second page still
     // belongs to page 1 in the longer layout.
@@ -149,7 +170,7 @@ test.describe("character map", () => {
     await expect(cursor).toHaveAttribute("data-cp", cp);
     await expect(cursor).toBeInViewport({ ratio: 0.98 });
     for (const width of [1440, 960]) {
-      const size = await measure(width);
+      const size = await pageSizeAt(page, width);
       const pageNo = size === Math.min(wide, narrow) ? 2 : 1;
       await expect(page.locator(".kit-toolrow [data-pager-label]")).toContainText(`第 ${pageNo}/`);
       await expect(cursor).toHaveAttribute("data-cp", cp);
