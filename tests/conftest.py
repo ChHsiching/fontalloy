@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 from fontTools.fontBuilder import FontBuilder
+from fontTools.misc.psCharStrings import T2CharString
 from fontTools.pens.t2CharStringPen import T2CharStringPen
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.ttLib import TTCollection, TTFont
@@ -370,6 +371,7 @@ def synth_cff_font(
     family: str,
     upem: int = 1000,
     advance: int = 600,
+    accented: bool = False,
 ) -> Path:
     """Write a CFF (OTF) donor covering 0x4E2D and 0x56FD.
 
@@ -377,16 +379,24 @@ def synth_cff_font(
     ``Glyph`` objects do not compile into CFF). Distinct ink heights per
     codepoint keep glyphs traceable to the donor, like the TTF fixtures.
     """
-    glyph_names = [".notdef", "uni4E2D", "uni56FD"]
+    cmap = {0x4E2D: "uni4E2D", 0x56FD: "uni56FD"}
     glyphs = {
         ".notdef": _t2_box_glyph(0, 0, 500, 700, advance),
         "uni4E2D": _t2_box_glyph(40, 0, advance - 40, 400, advance),
         "uni56FD": _t2_box_glyph(40, 0, advance - 40, 500, advance),
     }
 
+    if accented:
+        # Legacy Type 2 endchar combines StandardEncoding A + acute.
+        # Neither component has its own entry in this donor's cmap.
+        glyphs["A"] = _t2_box_glyph(40, 0, 540, 590, advance)
+        glyphs["acute"] = _t2_box_glyph(0, 0, 70, 50, advance)
+        glyphs["Aacute"] = T2CharString(program=[advance, 280, 700, 65, 194, "endchar"])
+        cmap[0xC1] = "Aacute"
+    glyph_names = list(glyphs)
     builder = FontBuilder(unitsPerEm=upem, isTTF=False)
     builder.setupGlyphOrder(glyph_names)
-    builder.setupCharacterMap({0x4E2D: "uni4E2D", 0x56FD: "uni56FD"})
+    builder.setupCharacterMap(cmap)
     builder.setupCFF(family, {"FullName": family}, glyphs, {})
     builder.setupHorizontalMetrics({name: (advance, 40) for name in glyph_names})
     builder.setupHorizontalHeader(ascent=800, descent=-200)

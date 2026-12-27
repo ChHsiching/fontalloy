@@ -187,6 +187,20 @@ class TestCompositeGraft:
         assert out_bounds == (84, 84, 564, 504)
 
 
+def test_cff_accent_uses_the_donors_unmapped_components(tmp_path):
+    synth_cff_font(tmp_path / "accent.otf", family="Accent", accented=True)
+    synth_font(tmp_path / "base.ttf", family="Base", codepoints=(0x41, 0x48), upem=2000)
+    recipe = tmp_path / "recipe.yaml"
+    recipe.write_text("base: base.ttf\ndonors: [accent.otf]\n", encoding="utf-8")
+
+    result = build(recipe, tmp_path / "out.ttf")
+    with TTFont(result.font_path) as out:
+        name = out.getBestCmap()[0xC1]
+        assert out["glyf"][name].numberOfContours == 2
+        assert _bounds(out, name) == (80, 0, 1080, 1500)
+        assert out["hmtx"][name] == (1200, 80)
+
+
 @pytest.mark.parametrize("cff_base", [True, False])
 def test_cff_curve_control_point_does_not_move_the_ink(tmp_path, cff_base):
     cff = synth_cff_font(tmp_path / "input.otf", family="Curve")

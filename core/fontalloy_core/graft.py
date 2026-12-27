@@ -50,6 +50,7 @@ from collections.abc import Callable, Mapping, Sequence
 
 from fontTools.fontBuilder import FontBuilder, buildCmapSubTable
 from fontTools.misc.fixedTools import otRound
+from fontTools.pens.basePen import DecomposingPen
 from fontTools.pens.cu2quPen import Cu2QuPen
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.pens.transformPen import TransformPen
@@ -273,13 +274,25 @@ def _convert_cff_base(base: TTFont, check_cancelled: Callable[[], None]) -> None
     _persist_glyph_names(base)
 
 
+class _CFFTransformPen(DecomposingPen, TransformPen):
+    """Draw legacy endchar accents from the source before scaling.
+
+    The output may lack the components or already have unrelated glyphs
+    with the same names. Only their actual contours can travel with us.
+    """
+
+    skipMissingComponents = False
+
+
 def _convert_cff_glyph(donor: TTFont, name: str, scale: float):
     """Draw a CFF glyph into scaled quadratic TrueType outlines
     (OTF in, TTF out); the stage-4 scale rides the pen chain."""
     max_err = donor["head"].unitsPerEm / 1000  # ~1 unit at 1000 upem
     pen = TTGlyphPen(None)
-    donor.getGlyphSet()[name].draw(
-        TransformPen(
+    source = donor.getGlyphSet()
+    source[name].draw(
+        _CFFTransformPen(
+            source,
             Cu2QuPen(pen, max_err, reverse_direction=True),
             Transform().scale(scale, scale),
         )
