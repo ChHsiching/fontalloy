@@ -405,18 +405,12 @@ function collectGrid(
   });
 }
 
-/**
- * Item 1a's rendering sanity (round 7): every EFFECTIVE cell on the
- * current page renders in its WINNER's own face — the computed
- * font-family's first name equals the winning pick's family (read off
- * the rail card headers, which self-render each pick in its own face).
- * The DATA layer (data-winner) saying one thing while the GLYPH layer
- * paints another would be a real bug; this closes that blind spot.
- */
+/** Inspect the glyph itself. A derived outline can override its parent's family. */
 async function assertWinnerGlyphs(page: Page): Promise<void> {
-  const mismatches = await page.evaluate(() => {
-    const first = (list: string): string =>
-      list.split(",")[0]!.replace(/["']/g, "").trim().toLowerCase();
+  await waitForFontsReady(page);
+  const { mismatches, count } = await page.evaluate(() => {
+    const clean = (name: string) => name.replace(/["']/g, "").trim().toLowerCase();
+    const first = (list: string) => clean(list.split(",")[0]!);
     const cardFamily = (role: string): string =>
       first(
         document
@@ -429,21 +423,28 @@ async function assertWinnerGlyphs(page: Page): Promise<void> {
       base: cardFamily("en"),
       "donor-0": cardFamily("cjk"),
     };
-    const bad: string[] = [];
-    for (const cell of document.querySelectorAll<HTMLElement>(
-      ".charmap-grid .kit-cell[data-winner]",
-    )) {
-      const want = expected[cell.dataset.winner ?? ""];
-      if (!want) continue;
-      const got = first(getComputedStyle(cell).fontFamily);
-      if (got !== want) {
-        bad.push(
-          `${cell.dataset.cp}: winner=${cell.dataset.winner} painted=${got} expected=${want}`,
-        );
+    const loaded = new Set([...document.fonts].filter(f => f.status === "loaded")
+      .map(f => [clean(f.family), f.weight, f.style].join("/")));
+    const mismatches: string[] = [];
+    const cells = document.querySelectorAll<HTMLElement>(".charmap-grid .kit-cell[data-winner]");
+    for (const cell of cells) {
+      const winner = cell.dataset.winner!;
+      const want = expected[winner];
+      const glyph = cell.querySelector<HTMLElement>(".ch")!;
+      const css = getComputedStyle(glyph);
+      const [family, fallback] = css.fontFamily.split(",").map(clean);
+      const matches = winner === "base"
+        ? family === want
+        : fallback === want && family?.startsWith(want + " preview ");
+      const key = [family, css.fontWeight, css.fontStyle].join("/");
+      if (!want || !matches || first(cell.style.fontFamily) !== want || !loaded.has(key) ||
+          css.fontWeight !== "400" || css.fontStyle !== "normal" || css.fontSynthesis !== "none") {
+        mismatches.push(`${cell.dataset.cp}: winner=${winner} painted=${key} expected=${want}`);
       }
     }
-    return bad;
+    return { mismatches, count: cells.length };
   });
+  expect(count).toBeGreaterThan(0);
   expect(
     mismatches,
     `cells whose painted face differs from their winner font:\n${mismatches
@@ -2183,48 +2184,59 @@ test.describe("user journey", () => {
         );
         expect(codeFont).toBe(enCard);
         expect(codeFont).not.toContain("consolas");
-        // Round 9 (owner item 4): the WHOLE document sample renders on
-        // the effective fonts — headings, list items, and table cells
-        // carry per-character spans like the terminal/code cards (every
-        // text node in the sample sits in a resolved span; the doc's
-        // own table lines/weights stay CSS).
-        const docFonts = await page.evaluate(() => {
-          const strip = (n: string): string =>
-            n.replace(/["']/g, "").trim().toLowerCase();
-          const card = document.querySelector<HTMLElement>(
-            ".kit-sc[data-scene='document'] .kit-doc",
-          );
-          if (!card) return { bare: -1, resolved: -1, latins: new Set<string>(), cjk: new Set<string>() };
-          let bare = 0;
-          let resolved = 0;
-          const walker = document.createTreeWalker(card, NodeFilter.SHOW_TEXT);
-          const latins = new Set<string>();
-          const cjk = new Set<string>();
-          for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-            const text = n.textContent;
-            const parent = (n.parentElement ?? { tagName: "" }).tagName;
-            if (parent === "SCRIPT" || parent === "STYLE") continue;
-            if (text.trim() === "" && !text.includes(" ")) continue;
-            // A whitespace-only text node between spans is layout
-            // filler; everything else must live inside a styled span.
-            if (parent !== "SPAN") bare += 1;
-          }
-          for (const span of card.querySelectorAll<HTMLElement>("span")) {
-            const ch = span.textContent ?? "";
-            if (ch.length !== 1) continue;
-            resolved += 1;
-            const fam = span.style.fontFamily;
-            if (/[A-Za-z0-9]/.test(ch)) latins.add(strip(fam.split(",")[0] ?? ""));
-            if (/[一-鿿]/.test(ch)) cjk.add(strip(fam.split(",")[0] ?? ""));
-          }
-          return { bare, resolved, latins: [...latins], cjk: [...cjk] };
-        });
-        expect(docFonts.bare, "no UI-font text nodes remain in the sample").toBe(0);
+        // Each base weight has its own CJK graft. The only Maple face
+        // in this catalog is Regular, even in the 600 and 700 samples.
+        const cjkCard = stripQuotes(
+          await page
+            .locator("[data-role='picker-cjk'] .kit-hd .kit-hdc b")
+            .evaluate((el) => el.style.fontFamily.split(",")[0] ?? ""),
+        );
+        expect(cjkCard).not.toBe(enCard);
+        await waitForFontsReady(page);
+        const docFonts = await page.locator(".kit-sc[data-scene='document'] .kit-doc")
+          .evaluate((card, { en, cjk }) => {
+            const clean = (s: string) => s.replace(/["']/g, "").trim().toLowerCase();
+            const loaded = new Set([...document.fonts].filter(f => f.status === "loaded")
+              .map(f => [clean(f.family), f.weight, f.style].join("/")));
+            const failures: string[] = [];
+            const grafts = new Map<number, string>();
+            const baseWeights = new Set<number>();
+            let resolved = 0;
+            const walker = document.createTreeWalker(card, NodeFilter.SHOW_TEXT);
+            for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+              const ch = n.textContent ?? "";
+              if (!ch || ch === "\n") continue;
+              const span = n.parentElement!;
+              if (!span.matches("span[data-cp]") || [...ch].length !== 1) {
+                failures.push(`unresolved text: ${ch}`);
+                continue;
+              }
+              resolved++;
+              const han = /[一-鿿]/.test(ch);
+              if (!han && !/[A-Za-z0-9]/.test(ch)) continue;
+              const slot = span.closest("h2, strong") ? 700 : span.closest("h3, th") ? 600 : 400;
+              const css = getComputedStyle(span);
+              const [family, fallback] = css.fontFamily.split(",").map(clean);
+              const key = [family, css.fontWeight, css.fontStyle].join("/");
+              const sourceMatches = han
+                ? span.dataset.winner === "donor-0" && fallback === cjk &&
+                  family?.startsWith(cjk + " preview ") &&
+                  (!grafts.has(slot) || grafts.get(slot) === family)
+                : span.dataset.winner === "base" && family === en;
+              if (!sourceMatches || !loaded.has(key) || css.fontWeight !== String(han ? 400 : slot) ||
+                  css.fontStyle !== "normal" || css.fontSynthesis !== "none") {
+                failures.push(`${slot}: ${ch} (${span.dataset.winner}) painted using ${key}`);
+              }
+              if (han) grafts.set(slot, family!);
+              else baseWeights.add(slot);
+            }
+            return { failures, resolved, bases: [...baseWeights].sort(), grafts: [...grafts] };
+          }, { en: enCard, cjk: cjkCard });
+        expect(docFonts.failures).toEqual([]);
         expect(docFonts.resolved).toBeGreaterThan(80);
-        expect(docFonts.latins.length).toBe(1);
-        expect(docFonts.cjk.length).toBe(1);
-        expect(docFonts.latins[0]).toBe(enCard);
-        expect(docFonts.cjk[0]).not.toBe(enCard);
+        expect(docFonts.bases).toEqual([400, 700]);
+        expect(docFonts.grafts.map(([slot]) => slot).sort()).toEqual([400, 600, 700]);
+        expect(new Set(docFonts.grafts.map(([, face]) => face)).size).toBe(3);
       });
 
       await step("J7.3 per-card theme dropdowns: 14 terminal / 10 editor palettes", async () => {
