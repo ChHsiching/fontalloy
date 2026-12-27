@@ -94,8 +94,8 @@ export const SETTINGS_TOPICS: readonly SettingsTopic[] = [
       // harmonization schools stay as opt-ins.
       { value: "plain", label: "直接组合，不调整", badge: "默认" },
       { value: "auto", label: "自动对齐" },
-      { value: "grid", label: "中文字和英文底边一样高" },
-      { value: "optical", label: "中文字缩小一点更匀称" },
+      { value: "grid", label: "按英文字符宽度缩放" },
+      { value: "optical", label: "按中英文字形高度缩放" },
     ],
     topic: {
       id: "baseline",
@@ -106,16 +106,16 @@ export const SETTINGS_TOPICS: readonly SettingsTopic[] = [
         const wrap = document.createElement("div");
         wrap.append(
           helpNote(
-            "一行文字里，中文字和英文字的底边不一定在同一个高度，大小比例也不一样。这个设置决定要不要调整中文：",
+            "中英文共用一条基线。缩放时保留基线位置，并限制字形高度，避免超出行距。",
           ),
           workedTable(["选项", "效果"], [
             [
               "直接组合 · 默认",
-              "中文一个笔画都不动，宽度也用中文字体自己的；合成前的预览就是合成后的样子",
+              "保留中文字体原有的大小和字宽，只换算两款字体的坐标单位",
             ],
-            ["自动对齐", "按两款字体自带的尺寸数据自动缩放对齐"],
-            ["底边一样高", "中文的底边精确落在英文的底线上"],
-            ["缩小一点更匀称", "中文稍微缩小，中英混排不会显得中文偏大"],
+            ["自动对齐", "比较按字宽和按字形高度计算的结果，取较小的缩放比例"],
+            ["按英文字符宽度缩放", "按选定的字符宽度缩放，适合等宽排版"],
+            ["按中英文字形高度缩放", "参照英文大写字母的高度调整汉字大小，字宽可另选"],
           ]),
           helpNote(
             "选“直接组合”时，“中文字符宽度”设置不生效——宽度完全跟随中文字体本身。",

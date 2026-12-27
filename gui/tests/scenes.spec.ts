@@ -466,8 +466,8 @@ test.describe("scene previews and synthesis settings", () => {
     expect(await baseline.locator(".kit-cso").allTextContents()).toEqual([
       "直接组合，不调整 默认",
       "自动对齐",
-      "中文字和英文底边一样高",
-      "中文字缩小一点更匀称",
+      "按英文字符宽度缩放",
+      "按中英文字形高度缩放",
     ]);
     await page.keyboard.press("Escape");
     await pointerClick(page, width.locator(".kit-csel"));
@@ -531,7 +531,7 @@ test.describe("scene previews and synthesis settings", () => {
     await expect(baselinePop.locator("table")).toContainText(
       "直接组合 · 默认",
     );
-    await expect(baselinePop.locator("table")).toContainText("底边一样高");
+    await expect(baselinePop.locator("table")).toContainText("按英文字符宽度缩放");
     await expect(baselinePop).toContainText(
       "选“直接组合”时，“中文字符宽度”设置不生效——宽度完全跟随中文字体本身。",
     );
@@ -658,7 +658,7 @@ test.describe("scene previews and synthesis settings", () => {
 
       // Optical baseline + the 1.8x width factor: the normalization
       // block (the prototype's compacter width setting as a real knob).
-      await pickSetting(page, "baseline", "中文字缩小一点更匀称");
+      await pickSetting(page, "baseline", "按中英文字形高度缩放");
       await pickSetting(page, "cjkWidth", "1.8 倍英文宽");
       await pointerClick(page, synthesize);
       await expect(page.locator(".build-row").nth(1)).toBeVisible({

@@ -125,8 +125,11 @@ test.describe("preview and output use the same picked faces", () => {
       await pointerClick(page, row.locator(`.kit-cso[data-value='${option}']`));
     };
     await expect(han).toBeVisible({ timeout: 12_000 });
+    const widthNote = page.getByText("直接组合时保留原宽", { exact: true });
+    await expect(widthNote).toBeVisible();
     const original = await widths();
     await choose("baseline", "grid");
+    await expect(widthNote).toBeHidden();
     await expect.poll(widths, { timeout: 12_000 }).toBeCloseTo(2, 1);
     await choose("cjkWidth", "1.5");
     await expect.poll(widths, { timeout: 12_000 }).toBeCloseTo(1.5, 1);
@@ -141,6 +144,7 @@ test.describe("preview and output use the same picked faces", () => {
     }, (await readFile(saved[0]!)).toString("base64"));
     expect(actual).toBeCloseTo(await widths(), 1);
     await choose("baseline", "plain");
+    await expect(widthNote).toBeVisible();
     await expect.poll(widths, { timeout: 12_000 }).toBeCloseTo(original, 1);
   });
 

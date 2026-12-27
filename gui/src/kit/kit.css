@@ -667,6 +667,12 @@
   font-size: 12px;
 }
 
+.kit-setnote {
+  margin-left: auto;
+  color: var(--ink2);
+  font-size: 11px;
+}
+
 /* Worked-example table — chrome carried verbatim from the prototype. */
 .kit-wtab {
   border-collapse: collapse;

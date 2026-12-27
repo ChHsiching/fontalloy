@@ -2349,7 +2349,7 @@ test.describe("user journey", () => {
             key: "weightMode",
             pick: "仅保留英文字体提供的字重",
           },
-          { key: "baseline", pick: "中文字和英文底边一样高" },
+          { key: "baseline", pick: "按英文字符宽度缩放" },
           { key: "cjkWidth", pick: "1.8 倍英文宽" },
           { key: "outputFormat", pick: "WOFF2" },
         ] as const;
