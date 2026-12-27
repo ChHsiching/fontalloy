@@ -248,15 +248,8 @@ export function startCatalogServe(): void {
   }
   const unsubscribe = synthStore.subscribe(() => {
     const service = synthStore.get().service;
-    // The sidecar never came up (serve_url -> null after the shell's
-    // 120 s budget): close the connecting screen and land the honest
-    // failure — the picker footer shows the string verbatim through
-    // the existing unavailable branch, and local fonts never cared.
-    // The subscription STAYS ARMED: the CLI panel's 重新检测 calls
-    // connectService() again (the shell's serve_url gets a fresh 120 s
-    // budget per invoke), and a late sidecar must still light the
-    // catalog poller up — unsubscribing here stranded the catalog at
-    // unavailable while synthesize kept working.
+    // A missing address or failed initial probe must release the screen.
+    // Keep listening so a later successful retry can still start the catalog.
     if (service.status === "sidecar-timeout") {
       patchCatalog({
         status: "unavailable",

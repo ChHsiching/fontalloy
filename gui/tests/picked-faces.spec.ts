@@ -38,6 +38,7 @@ test.describe("preview and output use the same picked faces", () => {
       Object.assign(window, {
         __FONTALLOY_CONFIG__: {
           serveUrl,
+          readFontPath: async (path: string) => ({ isDirectory: false, paths: [path] }),
           saveArtifactAs: async (name: string) => {
             document.body.dataset.exportName = name;
             return { saved: false, path: null };
@@ -57,6 +58,42 @@ test.describe("preview and output use the same picked faces", () => {
     await rm(root, { recursive: true, force: true });
     assertNoJsErrors(errors);
   });
+
+  for (const [request, action] of [
+    ["health", "upload"],
+    ["fonts", "path"],
+  ] as const) {
+    test(`an early ${action} survives a pending /${request} at startup`, async ({ page }) => {
+      // Delay the real response. Never replace the service, scan or file.
+      let resume!: () => void;
+      const hold = new Promise<void>((resolve) => { resume = resolve; });
+      const target = service.url + "/" + request;
+      await page.route(target, async (route) => {
+        await hold;
+        await route.continue();
+      });
+      const pending = page.waitForRequest(target);
+      const popup = page.locator('[data-picker-popup="en"]');
+      try {
+        await page.reload({ waitUntil: "domcontentloaded" });
+        await pending;
+        await page.locator('[data-role="picker-en"] .kit-hd').click();
+        if (action === "upload") {
+          await page.locator("input[data-role='font-file']").setInputFiles(service.baseFont);
+          resume();
+        } else {
+          const input = popup.locator("input[data-role='font-path']");
+          await input.fill(service.baseFont);
+          await input.press("Enter");
+          // The optional /fonts index must not hold a local path hostage.
+        }
+        await expect(popup).toBeHidden({ timeout: 10_000 });
+        await expect(page.locator(".topbar [data-pair='base']")).toHaveText("AlloyBase");
+      } finally {
+        resume();
+      }
+    });
+  }
 
   async function upload(page: Page, role: string, files: string | string[]) {
     await pointerClick(page, page.locator(`[data-role="picker-${role}"] .kit-hd`));

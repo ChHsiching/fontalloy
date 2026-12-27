@@ -20,7 +20,7 @@
  */
 
 import { store, type LoadedFont, type CpIntervals } from "../state";
-import { synthStore } from "../service/state";
+import { SIDECAR_TIMEOUT_ERROR, synthStore } from "../service/state";
 import {
   registerCatalogUrlFaces,
   availableCssFamily,
@@ -67,15 +67,32 @@ export interface LocalLoadOptions {
   ) => void;
 }
 
+/** Keep a pick made during the initial address lookup or health probe.
+ * The probe has its own deadline. Never retry an explicitly absent service. */
+async function localClient() {
+  if (synthStore.get().service.status === "connecting") {
+    await new Promise<void>((resolve) => {
+      const unsubscribe = synthStore.subscribe(({ service }) => {
+        if (service.status === "connecting") return;
+        unsubscribe();
+        resolve();
+      });
+    });
+  }
+  const { client, status } = synthStore.get().service;
+  if (client === null) {
+    if (status === "sidecar-timeout") throw new Error(SIDECAR_TIMEOUT_ERROR);
+    throw new Error("本地字体加载需要本地服务，当前未连接。");
+  }
+  return client;
+}
+
 /** Let the service group the exact files submitted in the native dialog. */
 export async function registerLocalFontPaths(
   paths: readonly string[],
   options: LocalLoadOptions = {},
 ): Promise<LocalLoadOutcome> {
-  const client = synthStore.get().service.client;
-  if (client === null) {
-    throw new Error("本地字体加载需要本地服务，当前未连接。");
-  }
+  const client = await localClient();
   if (paths.length > 0) options.onProgress?.(0, paths.length, "reading");
   const document = await client.localFonts(paths);
   return registerScannedFamilies(document, options);
@@ -94,10 +111,7 @@ export async function registerLocalFontFiles(
   files: readonly File[],
   options: LocalLoadOptions = {},
 ): Promise<LocalLoadOutcome> {
-  const client = synthStore.get().service.client;
-  if (client === null) {
-    throw new Error("本地字体加载需要本地服务，当前未连接。");
-  }
+  const client = await localClient();
   const failures: string[] = [];
   if (files.length > 0) options.onProgress?.(0, files.length, "reading");
   let read = 0;

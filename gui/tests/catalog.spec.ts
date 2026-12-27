@@ -1123,6 +1123,30 @@ test.describe("the serve-backed catalog", () => {
     }
   });
 
+  test("a desktop service that exits after announcing its URL releases the startup screen", async ({
+    page,
+  }) => {
+    const url = "http://127.0.0.1:17777";
+    await page.route(url + "/health", (route) => route.abort("connectionrefused"));
+    await page.addInitScript((address) => {
+      Object.assign(window, {
+        __TAURI_INTERNALS__: {
+          invoke: async (cmd: string) => {
+            if (cmd === "serve_url") return address;
+            throw new Error(`unexpected native call: ${cmd}`);
+          },
+        },
+      });
+    }, url);
+    const attempted = page.waitForEvent("requestfailed", (req) => req.url() === url + "/health");
+    await page.goto("/");
+    await attempted;
+    await expect(screen(page)).toBeHidden({ timeout: 5_000 });
+    await pointerClick(page, page.locator('[data-role="picker-en"] .kit-hd'));
+    await expect(pickerNote(page)).toContainText("字体服务未能启动");
+    await expect(pickerNote(page)).not.toContainText("仍可加载本地字体");
+  });
+
   test("a sidecar that never comes up: the honest timeout state, screen closed, footer carries the reason", async ({
     page,
   }) => {

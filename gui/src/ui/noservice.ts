@@ -153,9 +153,8 @@ export function mountCliPanel(): void {
     }
     if (service.status === "sidecar-timeout") {
       // The desktop shell's own service never came up — its own copy,
-      // verbatim from the shared constant (not the probe-failure text:
-      // nothing was probed here).
-      notice.textContent = `${SIDECAR_TIMEOUT_ERROR}。可使用下方的“复制 CLI 命令”方案，在本地完成同一次合并。`;
+      // verbatim from the shared constant.
+      notice.textContent = `${SIDECAR_TIMEOUT_ERROR}可使用下方的“复制 CLI 命令”方案，在本地完成同一次合并。`;
       return;
     }
     notice.textContent =

@@ -28,13 +28,7 @@ export type ServiceStatus =
   | "connected"
   /** Configured but the probe failed (sidecar crash, early launch). */
   | "unavailable"
-  /**
-   * The Tauri sidecar never printed its startup line within the
-   * shell's 120 s budget (`serve_url` resolved to null with no
-   * injected address). Distinct from "none": the app EXPECTED a
-   * service here — the honest copy says the local fonts are unaffected
-   * and a restart may fix it.
-   */
+  /** The desktop service failed to start or never answered its initial probe. */
   | "sidecar-timeout";
 
 /**

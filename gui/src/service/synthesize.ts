@@ -97,72 +97,40 @@ async function probeHealth(url: string): Promise<boolean> {
  * page text; the no-service CLI panel offers the copy-CLI alternative).
  */
 export async function connectService(): Promise<void> {
-  const url = await resolveServiceUrl();
-  if (url === null) {
-    // Null has exactly two sources, distinguishable HERE: an injected
-    // `serveUrl: null` is the honest no-service page (tests, the CLI
-    // fallback — the terminal "none" of before, byte for byte); with
-    // nothing injected the null can only be the Tauri sidecar timing
-    // out (the web probe path never returns null), which deserves its
-    // own failure copy instead of masquerading as "no service".
-    if (readConfig().serveUrl === null) {
-      patchService({ status: "none" });
-      return;
-    }
-    patchService({
-      status: "sidecar-timeout",
-      client: null,
-      error: SIDECAR_TIMEOUT_ERROR,
-    });
+  if (synthStore.get().service.status === "connecting") return;
+  patchService({ status: "connecting", client: null, url: null, error: undefined });
+  const native = isTauri() && readConfig().serveUrl === undefined;
+  const url = await resolveServiceUrl().catch(() => null);
+  if (url === null && !native) {
+    patchService({ status: "none" });
     return;
   }
-  patchService({ status: "connecting", url });
-  if (!(await probeHealth(url))) {
-    patchService({
+  patchService({ url });
+  if (url === null || !(await probeHealth(url))) {
+    // The shell can announce an address and then exit before the probe.
+    // Both native failures must dismiss the same startup screen.
+    patchService(native ? {
+      status: "sidecar-timeout",
+      error: SIDECAR_TIMEOUT_ERROR,
+    } : {
       status: "unavailable",
-      client: null,
       error: `未检测到本地服务——${url} 无响应：连接被拒绝、超时或被 CORS 拦截`,
     });
     return;
   }
   const client = new ServeClient(url);
-  let fontsIndex = null;
-  try {
-    fontsIndex = await client.fonts();
-  } catch {
-    // /health answered but /fonts failed: builds still work for fonts
-    // with known paths; path resolution will report what it misses.
-  }
-  let catalogIndex = null;
-  try {
-    const doc = await client.catalog();
-    // A serve still scanning its font dir answers with an EMPTY
-    // families list; caching that at connect time would pin the miss
-    // for the page's lifetime (round 31: the coloring serve's lazy
-    // boot raced the connect, and every later catalog-form pick
-    // resolve silently no-opped). Leave it null when empty — the
-    // lazy path re-fetches, the same discipline the fonts index's
-    // quiet-poll carries.
-    if (doc.families.length > 0) catalogIndex = doc;
-  } catch {
-    // Same tolerance: without the catalog index, catalog picks resolve
-    // through the path flow (the basename match against /fonts).
-  }
+  // Local files have their own paths. They are usable as soon as /health
+  // answers, independent of the directory scan and the catalog index.
   patchService({
     status: "connected",
     client,
-    fontsIndex,
-    fontsIndexAt: fontsIndex === null ? null : Date.now(),
-    catalogIndex,
+    fontsIndex: null,
+    fontsIndexAt: null,
+    catalogIndex: null,
     error: undefined,
   });
-  // Spec #25 review P1-1: the serve scans the font directories on a
-  // background thread and answers ready:false until it lands — the
-  // same quiet-poll discipline the system-font enumeration uses
-  // (nothing holds a request open; the index refreshes when it does).
-  if (fontsIndex !== null && !fontsIndex.ready) {
-    void pollFontsUntilReady(client);
-  }
+  void refreshFontsIndex();
+  void ensureCatalogIndex();
   // Round 24 (owner item 3): the installed system fonts enumerate in
   // the background — the scan walks the platform's font directories
   // and may take seconds on a full install; the rows land when it
@@ -252,6 +220,7 @@ async function refreshFontsIndex(): Promise<void> {
   if (client === null) return;
   try {
     const doc = await client.fonts();
+    if (client !== synthStore.get().service.client) return;
     patchService({
       fontsIndex: doc,
       fontsIndexAt: Date.now(),
@@ -277,6 +246,7 @@ async function pollFontsUntilReady(client: ServeClient): Promise<void> {
     } catch {
       return; // transport gone: the stale index stands
     }
+    if (client !== synthStore.get().service.client) return;
     if (doc.ready) {
       patchService({ fontsIndex: doc, fontsIndexAt: Date.now() });
       return;
@@ -318,6 +288,7 @@ async function ensureCatalogIndex(): Promise<CatalogDocument | null> {
   }
   try {
     const doc = await client.catalog();
+    if (client !== synthStore.get().service.client) return null;
     // A serve still scanning its font dir answers with an EMPTY
     // families list; caching that would pin the miss for the page's
     // lifetime (round 31: the coloring serve's lazy boot raced the
