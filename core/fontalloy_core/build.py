@@ -87,6 +87,7 @@ from fontalloy_core.matrix import DonorPool, MatrixSlot, plan_matrix
 from fontalloy_core.normalize import (
     HAN_COMMON_FIRST,
     HAN_COMMON_LAST,
+    DonorMetrics,
     NormalizationPlan,
     apply_quote_dash_policy,
     latin_advance,
@@ -527,12 +528,13 @@ def _build_staged(
         base_snapshots = [_face_snapshot(slot.base.font) for slot in slots]
         completed: list[TTFont] = []
         slot_normalization: list[tuple[DonorNormalizationRecord, ...]] = []
+        measured_donors: dict[TTFont, DonorMetrics] = {}
         for slot, resolution in zip(slots, resolutions):
             donor_fonts = {
                 match.donor_id: match.face.font for match in slot.donors
             }
             plan = plan_normalization(
-                slot.base.font, donor_fonts, recipe.normalization
+                slot.base.font, donor_fonts, recipe.normalization, measured=measured_donors
             )
             slot_normalization.append(_normalization_records(plan, donor_fonts))
             graft_effective_glyphs(

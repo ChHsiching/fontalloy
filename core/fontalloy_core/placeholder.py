@@ -35,9 +35,7 @@ and compared as recorded charstring ops. An EMPTY ``.notdef`` outline
 carries no box evidence — rule 2 never fires for it, so a font with a
 blank ``.notdef`` does not flag its blank glyphs (space, ZWSP).
 
-The GUI preview path (``gui/src/fonts/sfnt.ts``) mirrors all three
-rules (counting per glyph id there — ids and names are one-to-one) so
-the live coverage numbers match the report's.
+Preview and build both use this coverage, including Han ink measurements.
 
 The result feeds every downstream stage through
 :func:`fontalloy_core.build`'s coverage seam: codepoints in the
@@ -163,7 +161,7 @@ def _notdef_outline_suspects(
     return _cff_suspects(font, charstrings, notdef, names)
 
 
-def _glyf_shape_key(glyf, name: str) -> tuple[int, int, int, int, int, int]:
+def glyf_shape_key(glyf, name: str) -> tuple[int, int, int, int, int, int]:
     """The cheap pre-filter key: contours, bbox, and point count.
 
     Identical outlines necessarily share the key, so key inequality is
@@ -200,7 +198,7 @@ def _glyf_shape_key(glyf, name: str) -> tuple[int, int, int, int, int, int]:
 
 
 def _glyf_suspects(font: TTFont, glyf, notdef: str, names: set[str]) -> set[str]:
-    notdef_key = _glyf_shape_key(glyf, notdef)
+    notdef_key = glyf_shape_key(glyf, notdef)
     if notdef_key[0] <= 0:
         # An empty (or composite) .notdef carries no simple box
         # evidence — an empty one would flag every blank glyph (space,
@@ -213,7 +211,7 @@ def _glyf_suspects(font: TTFont, glyf, notdef: str, names: set[str]) -> set[str]
     notdef_ops: tuple | None = None
     suspects: set[str] = set()
     for name in names:
-        if _glyf_shape_key(glyf, name) != notdef_key:
+        if glyf_shape_key(glyf, name) != notdef_key:
             continue
         if notdef_ops is None:
             notdef_ops = _recorded_outline(glyph_set, notdef)

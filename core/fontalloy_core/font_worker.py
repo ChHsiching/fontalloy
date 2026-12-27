@@ -214,26 +214,20 @@ def _scan_local_files(job: dict[str, Any]) -> None:
 
 
 def _measure_preview(job: dict[str, Any]) -> None:
-    """Compute the actual normalization plan without grafting any outlines."""
-    from contextlib import ExitStack
+    """Measure a source face without grafting any outlines."""
     from dataclasses import asdict
 
     from fontalloy_core.errors import FontAlloyError
     from fontalloy_core.load import load_face
-    from fontalloy_core.normalize import NormalizationOptions, plan_normalization
+    from fontalloy_core.normalize import measure_base, measure_donor
     from fontalloy_core.recipe import FontRef
 
     out = Path(job["out"])
     try:
-        with ExitStack() as opened:
-            fonts = {}
-            for key, path, index in job["sources"]:
-                face = load_face(FontRef(path=Path(path), face=index), role=key)
-                opened.callback(face.font.close)
-                fonts[key] = face.font
-            base = fonts.pop("base")
-            plan = plan_normalization(base, fonts, NormalizationOptions(**job["options"]))
-            _write_json(out, {"upem": base["head"].unitsPerEm, "plan": asdict(plan)})
+        ref = FontRef(path=Path(job["path"]), face=job["index"])
+        with load_face(ref, role=job["role"]).font as font:
+            metrics = measure_base(font) if job["role"] == "base" else measure_donor(font)
+            _write_json(out, asdict(metrics))
     except FontAlloyError as exc:
         _write_json(out, {"error": str(exc)})
 

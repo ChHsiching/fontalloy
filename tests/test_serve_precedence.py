@@ -296,6 +296,37 @@ def test_invalid_preview_samples(prec_service, prec_fonts, samples):
     assert prec_service.post("/precedence-resolve", body).status == 400
 
 
+def test_width_changes_reuse_measurements_until_the_source_changes(tmp_path, monkeypatch):
+    from fontalloy_core import quota
+    from fontalloy_core.precedence_api import resolve_document
+
+    measured = []
+    worker = quota.run_worker
+
+    def watch(job, *args, **kwargs):
+        if job["command"] == "measure-preview":
+            measured.append(job["role"])
+        return worker(job, *args, **kwargs)
+
+    monkeypatch.setattr(quota, "run_worker", watch)
+    base = synth_font(tmp_path / "base.ttf", family="Latin", codepoints=(0x41,))
+    donor = synth_font(tmp_path / "donor.ttf", family="CJK", codepoints=(0x4E2D,))
+
+    def advance(factor):
+        doc = resolve_document({
+            "picks": {"base": str(base), "donors": [str(donor)]},
+            "preview": {"normalization": {"mode": "grid", "width_factor": factor}},
+        }, root=tmp_path)
+        return lookup_run(doc["runs"], 0x4E2D)["advance_em"]
+
+    assert advance(2) == 1.2
+    assert advance(1.5) == 0.9
+    assert measured == ["base", "donor-0"]
+    synth_font(base, family="Latin", codepoints=(0x41, 0x42), advance=500)
+    assert advance(1.5) == 0.75
+    assert measured == ["base", "donor-0", "base"]
+
+
 def test_preview_matches_grid_and_punctuation_policy(prec_service, tmp_path):
     base = synth_font(tmp_path / "base.ttf", family="Latin", codepoints=(0x41, 0x2014))
     donor = synth_font(tmp_path / "CJK.ttf", family="Chinese", codepoints=(0x4E2D, 0x2014))

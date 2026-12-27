@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 import tempfile
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from fontalloy_core.errors import BuildError
@@ -16,7 +17,8 @@ from fontalloy_core.local_fonts import LocalFonts
 from fontalloy_core.matrix import matrix_keys, nearest_info
 from fontalloy_core.normalize import (
     PLAIN,
-    DonorScale,
+    BaseMetrics,
+    DonorMetrics,
     NormalizationOptions,
     NormalizationPlan,
 )
@@ -137,18 +139,34 @@ def plan_preview(
     return Preview(len(slots), weight, italic, selected, scales, grid, upem)
 
 
-@lru_cache(maxsize=32)
+# Cache scalar measurements only. Parallel setting changes share the cold
+# read; open fonts and file handles stay in the quota-bound worker.
+_measure_lock = Lock()
+
+
 def _measure(
-    sources: tuple[tuple[str, str, int, int, int], ...], options: NormalizationOptions
+    sources: tuple[tuple[str, str, int, int, int], ...], options: NormalizationOptions,
 ) -> tuple[int, NormalizationPlan]:
+    with _measure_lock:
+        measured = {source[0]: _measure_file(*source) for source in sources}
+    base = BaseMetrics(**measured.pop("base"))
+    donors = {key: DonorMetrics(**values) for key, values in measured.items()}
+    return base.upem, base.plan(donors, options)
+
+
+@lru_cache(maxsize=64)
+def _measure_file(
+    role: str, path: str, index: int, mtime_ns: int, size: int,
+) -> dict[str, Any]:
     from fontalloy_core.quota import run_worker
 
     with tempfile.TemporaryDirectory(prefix="fontalloy-measure-") as folder:
         out = Path(folder) / "measure.json"
         run_worker({
             "command": "measure-preview",
-            "sources": [[key, path, index] for key, path, index, _, _ in sources],
-            "options": asdict(options),
+            "role": role,
+            "path": path,
+            "index": index,
             "out": str(out),
         })
         try:
@@ -157,9 +175,4 @@ def _measure(
             raise BuildError("the preview measurement worker did not finish") from None
     if "error" in values:
         raise BuildError(values["error"])
-    plan = values["plan"]
-    plan["options"] = options
-    plan["donor_scales"] = {
-        key: DonorScale(**value) for key, value in plan["donor_scales"].items()
-    }
-    return values["upem"], NormalizationPlan(**plan)
+    return values

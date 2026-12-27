@@ -65,6 +65,7 @@ from fontTools.pens.boundsPen import BoundsPen
 from fontTools.ttLib import TTFont
 
 from fontalloy_core.errors import BuildError
+from fontalloy_core.placeholder import face_coverage, glyf_shape_key
 from fontalloy_core.precedence import (
     VIA_DEFAULT,
     VIA_POLICY,
@@ -270,54 +271,73 @@ def apply_quote_dash_policy(
     )
 
 
+@dataclass(frozen=True)
+class DonorMetrics:
+    upem: int
+    han_ink_height: float | None
+
+
+@dataclass(frozen=True)
+class BaseMetrics:
+    upem: int
+    advance: int
+    cap_height: float
+    typo_span: float
+
+    def plan(
+        self, donors: Mapping[str, DonorMetrics], options: NormalizationOptions,
+    ) -> NormalizationPlan:
+        """The scale depends on the settings; the font measurements do not."""
+        return NormalizationPlan(
+            latin_advance=self.advance,
+            cap_height=self.cap_height,
+            typo_span=self.typo_span,
+            options=options,
+            donor_scales={
+                key: _donor_scale(key, donor, self, options)
+                for key, donor in donors.items()
+            },
+        )
+
+
+def measure_base(base: TTFont) -> BaseMetrics:
+    return BaseMetrics(
+        base["head"].unitsPerEm, latin_advance(base), _cap_height(base), _typo_span(base),
+    )
+
+
+def measure_donor(donor: TTFont, *, plain: bool = False) -> DonorMetrics:
+    return DonorMetrics(
+        donor["head"].unitsPerEm, None if plain else _han_ink_height(donor),
+    )
+
+
 def plan_normalization(
     base: TTFont,
     donors: Mapping[str, TTFont],
     options: NormalizationOptions,
+    *,
+    measured: dict[TTFont, DonorMetrics] | None = None,
 ) -> NormalizationPlan:
-    """Compute the normalization plan for one build.
-
-    ``donors`` maps donor ids ("donor-<index>") to loaded fonts. The base
-    font is only read, never modified.
-    """
-    upem = base["head"].unitsPerEm
-    advance = latin_advance(base)
-    cap_height = _cap_height(base)
-    typo_span = _typo_span(base)
-
-    donor_scales = {
-        donor_id: _donor_scale(
-            donor_id, donor, base, options,
-            upem=upem,
-            latin_advance=advance,
-            cap_height=cap_height,
-            typo_span=typo_span,
-        )
-        for donor_id, donor in donors.items()
-    }
-    return NormalizationPlan(
-        latin_advance=advance,
-        cap_height=cap_height,
-        typo_span=typo_span,
-        options=options,
-        donor_scales=donor_scales,
+    """Measure each donor once per build, even across borrowed slots."""
+    if measured is None:
+        measured = {}
+    for font in donors.values():
+        if font not in measured:
+            measured[font] = measure_donor(font, plain=options.mode == PLAIN)
+    return measure_base(base).plan(
+        {key: measured[font] for key, font in donors.items()}, options,
     )
 
 
 def _donor_scale(
     donor_id: str,
-    donor: TTFont,
-    base: TTFont,
+    donor: DonorMetrics,
+    base: BaseMetrics,
     options: NormalizationOptions,
-    *,
-    upem: int,
-    latin_advance: int,
-    cap_height: float,
-    typo_span: float,
 ) -> DonorScale:
     """Scale one donor by s0 = U/u and (when measurable) by k."""
-    donor_upem = donor["head"].unitsPerEm
-    s0 = upem / donor_upem
+    s0 = base.upem / donor.upem
     if options.mode == PLAIN:
         # Round 26 (owner ruling): direct combination — the donor's
         # glyphs land verbatim, unit conversion only. No k, no guard,
@@ -326,7 +346,7 @@ def _donor_scale(
             donor_id=donor_id, upem_scale=s0, han_ink_height=None,
             k=1.0, scale=s0,
         )
-    han_ink = _han_ink_height(donor)
+    han_ink = donor.han_ink_height
 
     if han_ink is None:
         if options.mode == OPTICAL:
@@ -347,9 +367,9 @@ def _donor_scale(
     # H_ink measured in donor units; the guard and the targets are all
     # in base units, so bring the ink across first.
     han_ink_in_base = han_ink * s0
-    guard = 0.95 * typo_span / han_ink_in_base
-    grid_term = options.width_factor * latin_advance / upem
-    optical_term = options.optical_ratio * cap_height / han_ink_in_base
+    guard = 0.95 * base.typo_span / han_ink_in_base
+    grid_term = options.width_factor * base.advance / base.upem
+    optical_term = options.optical_ratio * base.cap_height / han_ink_in_base
     if options.mode == OPTICAL:
         target = optical_term
     elif options.mode == AUTO:
@@ -431,25 +451,28 @@ def _han_ink_height(donor: TTFont) -> float | None:
     """
     cmap = donor.getBestCmap()
     glyf = donor.get("glyf")
+    glyph_set = donor.getGlyphSet() if glyf is None else None
     heights: list[int] = []
-    for codepoint in sorted(cmap):
+    for codepoint in face_coverage(donor).codepoints:
         if not HAN_COMMON_FIRST <= codepoint <= HAN_COMMON_LAST:
             continue
         name = cmap[codepoint]
         if glyf is not None:
-            glyph = glyf[name]
-            if glyph.numberOfContours == 0:
-                continue  # empty outlines carry no ink
-            y_max, y_min = getattr(glyph, "yMax", None), getattr(glyph, "yMin", None)
-            if y_max is None or y_min is None:
+            # The compact record already carries the bounding box, including
+            # for composites. Expanding every outline here dominated previews.
+            contours, _, y_min, _, y_max, _ = glyf_shape_key(glyf, name)
+            if not contours:
                 continue
-            heights.append(y_max - y_min)
-        else:  # CFF donor: measure through the glyph set
-            pen = BoundsPen(donor.getGlyphSet())
-            donor.getGlyphSet()[name].draw(pen)
-            if pen.bounds is not None:
-                _x_min, y_min, _x_max, y_max = pen.bounds
-                heights.append(otRound(y_max - y_min))
+            height = y_max - y_min
+        else:
+            assert glyph_set is not None
+            pen = BoundsPen(glyph_set)
+            glyph_set[name].draw(pen)
+            if pen.bounds is None:
+                continue
+            height = otRound(pen.bounds[3] - pen.bounds[1])
+        if height > 0:
+            heights.append(height)
     if not heights:
         return None
     return _percentile(heights, INK_PERCENTILE)
