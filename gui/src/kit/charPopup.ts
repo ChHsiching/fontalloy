@@ -227,6 +227,7 @@ export function mountCharPopup(): CharPopup {
     if (facts === null) return; // nothing open to refresh
     facts = next;
     render(next);
+    if (anchorCell?.isConnected) fitPopup(popup, anchorCell.getBoundingClientRect());
   };
 
   baseBtn.addEventListener("click", () => {

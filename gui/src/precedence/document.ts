@@ -188,7 +188,7 @@ export async function documentFor(
 ): Promise<PrecedenceDocument | null> {
   const slots = await resolveSlots();
   if (slots === null) return null;
-  return (await fetchDocument(bodyFor(slots.en, slots.cjk, rules))).document;
+  return (await resolvePreview(slots, rules)).document;
 }
 
 /* ------------------------------ refresh ------------------------------ */
@@ -210,7 +210,7 @@ async function refresh(): Promise<void> {
     return;
   }
   if (mine !== pullSeq) return;
-  const { document, error } = await fetchDocument(bodyFor(slots.en, slots.cjk, rules));
+  const { document, error } = await resolvePreview(slots, rules);
   if (mine !== pullSeq) return;
   // The deeper-layer document — only while codepoint overrides exist.
   const deeperRules = rules.filter(
@@ -218,7 +218,7 @@ async function refresh(): Promise<void> {
   );
   const deeper =
     deeperRules.length !== rules.length
-      ? (await fetchDocument(bodyFor(slots.en, slots.cjk, deeperRules))).document
+      ? (await resolvePreview(slots, deeperRules)).document
       : null;
   if (mine !== pullSeq) return;
   apply({ document, deeper, error });
@@ -233,7 +233,7 @@ async function refresh(): Promise<void> {
  */
 function pullSignature(): string {
   const picks = pickRefs();
-  if (picks.base === null) return "none"; // picks.base is required
+  if (!picks.refs.length) return "none";
   return JSON.stringify([
     selectionId(picks.base), selectionId(picks.donor), previewOptions(picks.donor !== null),
     rulesSig(store.get().rules, picks.donor !== null),
@@ -263,23 +263,55 @@ function rulesSig(rules: readonly EditorRule[], hasDonor: boolean): string {
 }
 
 /** The pick slots a build submission would resolve (null: unresolvable). */
-async function resolveSlots(): Promise<{
+interface PreviewSlots {
   en: FontSlot;
   cjk: FontSlot | null;
-} | null> {
+  loneDonor: boolean;
+}
+
+async function resolveSlots(): Promise<PreviewSlots | null> {
   const picks = pickRefs();
-  if (picks.base === null) return null; // a lone donor has no request
+  if (picks.refs.length === 0) return null;
   if (synthStore.get().service.client === null) return null;
   // The synthesize module owns slot resolution (and imports the UI's
   // message surfaces); the dynamic import keeps this module's graph
   // acyclic at load time.
   const { resolvePickSlot } = await import("../service/synthesize");
+  if (picks.base === null) {
+    const only = await resolvePickSlot(picks.donor!, "donor");
+    return only && { en: only, cjk: null, loneDonor: true };
+  }
   const en = await resolvePickSlot(picks.base, "base");
   if (en === null) return null;
   const cjk =
     picks.donor !== null ? await resolvePickSlot(picks.donor, "donor") : null;
   if (picks.donor !== null && cjk === null) return null;
-  return { en, cjk };
+  return { en, cjk, loneDonor: false };
+}
+
+// The core treats a single face set as a base. Keep its actual coverage,
+// metrics and chosen slot, changing only the label for the CJK picker.
+async function resolvePreview(
+  slots: PreviewSlots,
+  rules: readonly EditorRule[],
+): Promise<Resolution> {
+  const result = await fetchDocument(bodyFor(
+    slots.en, slots.cjk, slots.loneDonor ? [] : rules,
+  ));
+  const doc = result.document;
+  if (!slots.loneDonor || !doc) return result;
+  const face = doc.preview?.faces.base;
+  return {
+    ...result,
+    document: {
+      ...doc,
+      fonts: ["donor-0"],
+      runs: doc.runs.map((run) => ({ ...run, winner: "donor-0" })),
+      ...(doc.preview && face ? {
+        preview: { ...doc.preview, faces: { "donor-0": face } },
+      } : {}),
+    },
+  };
 }
 
 /** The request body over resolved slots (picks/rules/sets, recipe schema). */
@@ -384,7 +416,7 @@ synthStore.subscribe((state) => {
   }`;
   if (sig === lastServiceSig) return;
   lastServiceSig = sig;
-  if (precedenceStore.get().document === null && pickRefs().base !== null) {
+  if (precedenceStore.get().document === null && pickRefs().refs.length > 0) {
     pullKey = null; // force the next render's pull to re-key
     void refresh();
   }
@@ -407,7 +439,7 @@ store.subscribe((state) => {
     .join(",")}`;
   if (sig === lastCatalogSig) return;
   lastCatalogSig = sig;
-  if (precedenceStore.get().document === null && pickRefs().base !== null) {
+  if (precedenceStore.get().document === null && pickRefs().refs.length > 0) {
     pullKey = null; // force the next render's pull to re-key
     void refresh();
   }
@@ -441,7 +473,7 @@ function scheduleRetry(): void {
   retryTimer = setTimeout(() => {
     retryTimer = null;
     if (precedenceStore.get().document !== null) return;
-    if (pickRefs().base === null) return;
+    if (!pickRefs().refs.length) return;
     pullKey = null; // force the next render's pull to re-key
     void refresh();
   }, RETRY_MS);

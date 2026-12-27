@@ -7,6 +7,7 @@ import {
 import {
   fontDisplayName,
   evictCssFamily,
+  FontLoadBudgetError,
   loadDefaultSlotWithBudget,
 } from "../fonts/registry";
 import {
@@ -625,9 +626,11 @@ export function mountPicker(
       if (action !== intent) return false;
       store.set({ selected: { ...store.get().selected, [options.role]: cssKey } });
       return true;
-    } catch {
+    } catch (err) {
       if (action === intent) {
-        error = `无法载入 ${family}，请重试。`;
+        error = err instanceof FontLoadBudgetError
+          ? `无法载入目录字体 ${family}，等待超时，请重试。`
+          : `无法载入 ${family}，请重试。`;
         appMessages().push({ icon: "warn", title: error });
         rerender();
       }

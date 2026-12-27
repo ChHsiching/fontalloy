@@ -66,7 +66,10 @@ test("the picker states its catalog loading window", async ({ page }) => {
     await expect(
       popup.locator(".kit-fp", { hasText: "内置目录准备中…" }),
     ).toBeHidden({ timeout: 15_000 });
-    await expect(popup.locator("[data-picker-note]")).toContainText("404");
+    const note = popup.locator("[data-picker-note]");
+    await expect(note).toContainText("字体目录下载失败，请检查网络连接");
+    await expect(note).toContainText("仍可加载本地字体");
+    await expect(note).not.toContainText("404");
 
     // The deliberate 404 logs one browser resource error — everything
     // else must be clean.

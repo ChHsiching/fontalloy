@@ -225,6 +225,36 @@ test.describe("missing glyph scope", () => {
     );
   });
 
+  test("a pending resolution does not tell the user a covered A is missing", async ({ page }) => {
+    let unblock!: () => void;
+    const held = new Promise<void>((resolve) => { unblock = resolve; });
+    await page.route("**/precedence-resolve", async (route) => {
+      await held;
+      await route.continue();
+    });
+    try {
+      await openWithOneFont(page, "en", makeLocalFixtures().base);
+      await pointerClick(page, page.locator(".kit-cell[data-cp='U+0041']"));
+      const popup = page.locator("[data-char-popup]");
+      await expect(popup).toBeVisible();
+      await expect(popup).not.toContainText("不含该字形");
+      await expect(popup).toContainText("正在");
+    } finally {
+      unblock();
+    }
+    await expect(page.locator("[data-char-popup]")).toContainText("来自");
+  });
+
+  test("a file opened alone on the Chinese side previews its own glyphs", async ({ page }) => {
+    await openWithOneFont(page, "cjk", makeLocalFixtures().base);
+    const cell = page.locator(".kit-cell[data-cp='U+0041']");
+    await pointerClick(page, cell);
+    const popup = page.locator("[data-char-popup]");
+    await expect(popup).toContainText("来自");
+    await expect(cell).toHaveAttribute("data-winner", "donor-0");
+    await expect(popup).not.toContainText("不含该字形");
+  });
+
   test("a lone EN pick judges the universe: missing = universe − its cmap", async ({
     page,
   }) => {

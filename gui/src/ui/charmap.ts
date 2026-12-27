@@ -20,6 +20,7 @@ import {
   deeperWinner,
   glyphStyle,
   previewPicks,
+  precedenceError,
   precedenceVersion,
   documentFor,
   liveDocument,
@@ -584,11 +585,24 @@ function charFacts(cp: number): CharPopupFacts {
   const entry = doc !== null ? lookupEntry(doc, cp) : null;
   const classification = classificationOf(cp);
 
+  if (doc === null) {
+    return {
+      glyph: ch,
+      code: formatCp(cp),
+      classification,
+      from: !effective ? "请先选择字体" : precedenceError()
+        ? "无法读取字形，请重新选择字体。"
+        : "正在读取字形…",
+      showBase: false,
+      showDonor: false,
+      showReset: false,
+    };
+  }
   if (entry === null) {
     const missingCopy =
       cp >= 0xe000 && cp <= 0xf8ff
         ? "这是一个 Nerd Font 图标字符，位于专用区编码。合成时保留包含它的字体的图标。"
-        : "两个字体均不含该字形";
+        : picks.refs.length > 1 ? "两个字体均不含该字形" : "此字体不含该字形";
     return {
       glyph: ch,
       missing: true,
