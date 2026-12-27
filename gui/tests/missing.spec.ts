@@ -317,19 +317,34 @@ test.describe("missing glyph scope", () => {
 
   for (const side of ["en", "cjk"] as const) {
     test(`a single file in ${side} shows the resolver failure until the retry succeeds`, async ({ page }) => {
-      let attempts = 0;
+      // Local uploads do not depend on the startup /fonts listing.
+      // Let it land after the first error, while the retry is pending.
+      const target = service!.url + "/fonts";
+      let release!: () => void;
+      const hold = new Promise<void>((resolve) => { release = resolve; });
+      await page.route(target, async (route) => {
+        await hold;
+        await route.continue();
+      });
+      const starts: number[] = [];
       await page.route("**/precedence-resolve", async (route) => {
-        attempts++;
-        if (attempts <= 2) {
-          await route.fulfill({ status: 400, json: { error: "Cold scan " + attempts } });
+        starts.push(performance.now());
+        if (starts.length <= 2) {
+          await route.fulfill({ status: 400, json: { error: "Cold scan " + starts.length } });
         } else {
           await route.continue();
         }
       });
-      await openWithOneFont(page, side, makeLocalFixtures().base);
       const alert = page.locator(".statsbar [role='alert']");
-      await expect(alert).toContainText("Cold scan 1");
-      await expect(alert).toBeVisible();
+      try {
+        await openWithOneFont(page, side, makeLocalFixtures().base);
+        await expect(alert).toContainText("Cold scan 1");
+        await expect(alert).toBeVisible();
+      } finally {
+        const index = page.waitForResponse(target);
+        release();
+        await index;
+      }
       // A failed retry must remain visible. Rendering the error must
       // not itself start another resolve or clear the failure.
       await expect(alert).toContainText("Cold scan 2", { timeout: 6_000 });
@@ -337,13 +352,15 @@ test.describe("missing glyph scope", () => {
       const cell = page.locator(".kit-cell[data-cp='U+0041']");
       await pointerClick(page, cell);
       await expect(page.locator("[data-char-popup]")).toContainText("无法读取字形");
-      expect(attempts).toBe(2);
+      expect(starts.length).toBe(2);
+      // Allow for timer precision around the three-second heartbeat.
+      expect(starts[1]! - starts[0]!).toBeGreaterThanOrEqual(2_900);
       await expect(cell).toHaveAttribute(
         "data-winner", side === "en" ? "base" : "donor-0", { timeout: 6_000 },
       );
       await expect(alert).toBeHidden();
       await expect(page.locator("[data-char-popup]")).toContainText("来自");
-      expect(attempts).toBe(3);
+      expect(starts.length).toBe(3);
     });
   }
 

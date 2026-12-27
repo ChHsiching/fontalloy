@@ -469,26 +469,28 @@ function fetchDocument(body: Record<string, unknown>): Promise<Resolution> {
 
 // A retry is for the same inputs. Invalidating the key here would make
 // rendering the result clear it and immediately issue another request.
-function retryPending(): void {
-  if (precedenceStore.get().document || !pickRefs().refs.length) return;
+function retryPending(signal?: "index" | "catalog"): void {
+  if (precedenceStore.get().document) return;
+  const { base, donor } = pickRefs();
+  if (!base && !donor) return;
+  // A late directory listing cannot change an explicit file path.
+  // An unrelated catalog download cannot unblock a local pick either.
+  if (signal && ![base, donor].some((font) => font && (
+    signal === "index" ? font.path === undefined : font.origin === "catalog"
+  ))) return;
   if (pullKey === pullSignature()) void refresh();
   else liveDocument();
 }
 
-/**
- * A pick made before the service connected (local files load without
- * one) has no slot until the connect-time `/fonts` index lands; the
- * pull key would gate its retry away. Service-state changes re-arm the
- * pull whenever picks exist but no document ever landed.
- */
-let lastServiceSig = "";
-synthStore.subscribe((state) => {
-  const sig = `${state.service.status}:${state.service.client !== null}:${
-    state.service.fontsIndexAt ?? ""
-  }`;
-  if (sig === lastServiceSig) return;
-  lastServiceSig = sig;
-  retryPending();
+// Connection changes can unblock any pick. Only consult a fresh
+// /fonts index for a pick that still needs a path lookup.
+let lastService = synthStore.get().service;
+synthStore.subscribe(({ service }) => {
+  const previous = lastService;
+  lastService = service;
+  if (service.client === null) return;
+  if (service.client !== previous.client) retryPending();
+  else if (service.fontsIndex !== previous.fontsIndex) retryPending("index");
 });
 
 /**
@@ -508,7 +510,7 @@ store.subscribe((state) => {
     .join(",")}`;
   if (sig === lastCatalogSig) return;
   lastCatalogSig = sig;
-  retryPending();
+  retryPending("catalog");
 });
 
 /**
