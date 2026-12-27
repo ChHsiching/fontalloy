@@ -544,8 +544,8 @@ export function mountPicker(
   const registerLocal = async <T,>(
     files: T[],
     load: (files: T[], config: LocalLoadOptions) => Promise<LocalLoadOutcome>,
+    action = beginPick(),
   ): Promise<void> => {
-    const action = beginPick();
     loading = { loaded: 0, total: files.length, phase: "reading" };
     rerender();
     let outcome: LocalLoadOutcome;
@@ -588,7 +588,6 @@ export function mountPicker(
     rerender();
   };
   const registerPicked = (files: File[]) => registerLocal(files, registerLocalFontFiles);
-  const registerPickedPaths = (paths: string[]) => registerLocal(paths, registerLocalFontPaths);
   localFlows.set(options.role, registerPicked);
 
   /**
@@ -598,17 +597,19 @@ export function mountPicker(
    * on the picker's error line.
    */
   const commitPathInput = async (path: string): Promise<void> => {
-    error = null;
+    const action = beginPick();
     rerender();
     try {
       const read = await readFontPathInput(path);
+      if (action !== intent) return;
       if (read.paths.length === 0) {
         error = `路径下没有字体文件：${path}`;
       } else {
-        await registerPickedPaths(read.paths);
-        return; // registerPickedPaths owns error/close/rerender.
+        await registerLocal(read.paths, registerLocalFontPaths, action);
+        return;
       }
     } catch (err) {
+      if (action !== intent) return;
       error = `无法读取 ${path}：${
         err instanceof Error ? err.message : String(err)
       }`;
@@ -622,13 +623,16 @@ export function mountPicker(
     // IPC). A dialog that errors (no DBus file manager) falls back to
     // the picker's own error line — the typed path stays the fallback.
     if (canPickWithDialog()) {
+      const action = beginPick();
       try {
         const picked = await pickLocalFonts();
+        if (action !== intent) return;
         if (picked !== null && picked.length > 0) {
-          await registerPickedPaths(picked);
+          await registerLocal(picked, registerLocalFontPaths, action);
         }
         return;
       } catch (err) {
+        if (action !== intent) return;
         error = `无法打开文件对话框：${
           err instanceof Error ? err.message : String(err)
         }`;

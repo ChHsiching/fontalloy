@@ -152,6 +152,44 @@ test.describe("preview and output use the same picked faces", () => {
     }>;
   }
 
+  test("a slow path lookup cannot replace a later font choice", async ({ page }) => {
+    const held = await page.evaluateHandle(() => {
+      let release!: () => void;
+      const first = new Promise<void>(resolve => { release = resolve; });
+      let reads = 0;
+      const config = (window as unknown as { __FONTALLOY_CONFIG__: Record<string, unknown> })
+        .__FONTALLOY_CONFIG__;
+      config.readFontPath = async (path: string) => {
+        if (++reads === 1) await first;
+        return { isDirectory: false, paths: [path] };
+      };
+      return release;
+    });
+    const scans: string[][] = [];
+    page.on("request", request => {
+      if (request.url() === service.url + "/local-fonts" && request.method() === "POST") {
+        scans.push(request.postDataJSON().paths);
+      }
+    });
+    const enter = async (role: string, path: string) => {
+      const input = page.locator(`[data-picker-popup="${role}"] input[data-role="font-path"]`);
+      await input.fill(path);
+      await input.press("Enter");
+    };
+    const base = page.locator(".topbar [data-pair='base']");
+    await page.locator('[data-role="picker-en"] .kit-hd').click();
+    await enter("en", service.donorFont);
+    await enter("en", service.baseFont);
+    await expect(base).toHaveText("AlloyBase");
+    await held.evaluate(release => release());
+    await held.dispose();
+    await page.locator('[data-role="picker-cjk"] .kit-hd').click();
+    await enter("cjk", service.donorFont);
+    await expect(page.locator('[data-picker-popup="cjk"]')).toBeHidden();
+    expect(scans).toEqual([[service.baseFont], [service.donorFont]]);
+    await expect(base).toHaveText("AlloyBase");
+  });
+
   test("changing fonts updates the same visible cells without stale winners or labels", async ({ page }) => {
     const animations = await page.evaluateHandle(() => {
       const cells = new Set<EventTarget>();
