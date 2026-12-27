@@ -17,9 +17,9 @@ gives that container a coherent identity of its own:
   research note).
 - nameID 16/17 follow the classic rule: a RIBBI subfamily (Regular,
   Bold, Italic, Bold Italic) needs no typographic pair, and a stale one
-  from the base is removed; anything else splits — nameID 1 carries
-  family + subfamily, nameID 2 carries the RIBBI style derived from the
-  base's bold/italic bits, and 16/17 carry the typographic pair.
+  from the base is removed. Extended weights share a legacy family
+  across upright and italic, with the slant in nameID 2. Names 16/17
+  carry the typographic pair.
   Emitting both pairs inconsistently makes Windows synthesize bogus
   weights — the trap the old storefront hit. The subfamily itself is
   the base's TYPographic one (nameID 17) first, the legacy nameID 2
@@ -173,8 +173,14 @@ def apply_output_identity(font: TTFont, naming: OutputNaming) -> None:
         legacy_subfamily = canonical
         typographic: tuple[str, str] | None = None
     else:
-        legacy_family = f"{family} {subfamily}"
         legacy_subfamily = _ribbi_from_style_bits(font)
+        # A legacy style menu finds Medium Italic by looking for Italic
+        # in the same name ID 1 family as Medium. Keep the complete
+        # style in IDs 4, 6 and 17.
+        group = subfamily
+        if "Italic" in legacy_subfamily:
+            group = re.sub(r"\s+(?:Italic|Oblique)$", "", group, flags=re.IGNORECASE)
+        legacy_family = f"{family} {group}"
         typographic = (family, subfamily)
 
     full_name = f"{family} {subfamily}"

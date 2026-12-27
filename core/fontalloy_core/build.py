@@ -129,6 +129,7 @@ from fontalloy_core.rewrite import (
     OutputNaming,
     apply_os2_corrections,
     apply_output_identity,
+    apply_weight_identity,
 )
 
 
@@ -426,6 +427,16 @@ def _build_staged(
             "declare a single weights slot, or use output.format ttc"
         )
     _facts({"slots": len(slots)})
+
+    # Some families label several weights "Regular" even in the
+    # typographic name. Such faces would have identical PostScript
+    # names and be indistinguishable after installation. Use the actual
+    # matrix identities for the entire set when source names collide.
+    styles = {slot.base.info.subfamily.replace(" ", "").casefold() for slot in slots}
+    if len(styles) != len(slots):
+        for slot in slots:
+            info = slot.base.info
+            apply_weight_identity(slot.base.font, info.weight, info.italic)
 
     try:
         timestamp = output_timestamp([slot.base.font for slot in slots])

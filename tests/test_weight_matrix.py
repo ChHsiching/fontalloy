@@ -879,6 +879,41 @@ class TestMatrixPackaging:
         assert _name(medium, 6) == "ChHsich-Medium"
         assert (_name(medium, 16), _name(medium, 17)) == ("ChHsich", "Medium")
 
+    def test_extended_weight_links_italic_with_upright(self, tmp_path):
+        base = synth_ttc(
+            tmp_path / "extended.ttc",
+            faces=[
+                dict(family="Pair", codepoints=BASE_CODEPOINTS, weight=500,
+                     subfamily="Medium"),
+                dict(family="Pair", codepoints=BASE_CODEPOINTS, weight=500,
+                     italic=True, subfamily="Medium Italic"),
+            ],
+        )
+        recipe = _recipe(tmp_path, f"base: {base.name}\ndonors: []\noutput:\n  format: ttc\n")
+        result = build(recipe, tmp_path / "extended-out.ttc")
+        with TTCollection(result.font_path) as ttc:
+            upright, italic = ttc.fonts
+            assert _name(upright, 1) == _name(italic, 1) == "ChHsich Medium"
+            assert (_name(upright, 2), _name(italic, 2)) == ("Regular", "Italic")
+            assert _name(italic, 17) == "Medium Italic"
+            assert _name(italic, 6) == "ChHsich-MediumItalic"
+
+    def test_duplicate_regular_names_do_not_hide_distinct_weights(self, tmp_path):
+        base = synth_ttc(
+            tmp_path / "regular.ttc",
+            faces=[
+                dict(family="Pair", codepoints=BASE_CODEPOINTS, weight=weight)
+                for weight in (400, 500)
+            ],
+        )
+        recipe = _recipe(tmp_path, f"base: {base.name}\ndonors: []\noutput:\n  format: ttc\n")
+        result = build(recipe, tmp_path / "distinct-out.ttc")
+        with TTCollection(result.font_path) as ttc:
+            assert [_name(face, 6) for face in ttc.fonts] == [
+                "ChHsich-Regular", "ChHsich-Medium"
+            ]
+            assert [_name(face, 1) for face in ttc.fonts] == ["ChHsich", "ChHsich Medium"]
+
     def test_selected_slot_ttc_report_keeps_the_face_records(
         self, tmp_path, matrix_base, weighty_donor
     ):
