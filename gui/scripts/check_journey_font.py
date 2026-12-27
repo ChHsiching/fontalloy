@@ -20,6 +20,31 @@ def ink(font: TTFont, cp: int) -> tuple:
     return tuple(coords), tuple(ends), bytes(f & 1 for f in flags), font["hmtx"][name]
 
 
+def check_regular(target: Path, fonts: Path) -> None:
+    """Compare the actual desktop file to the two pinned Regular faces."""
+    with (
+        TTFont(fonts / "JetBrainsMonoNerdFont-Regular.ttf") as base,
+        TTFont(fonts / "MapleMonoCN-Regular.ttf") as donor,
+        TTFont(target) as saved,
+    ):
+        assert style(saved) == style(base) == style(donor) == (400, False)
+        assert saved["name"].getDebugName(1) == "ChHsich"
+        assert saved["head"].unitsPerEm == base["head"].unitsPerEm == donor["head"].unitsPerEm
+        for name in ("ascent", "descent", "lineGap"):
+            assert getattr(saved["hhea"], name) == getattr(base["hhea"], name)
+        latin, han, merged = (font.getBestCmap() for font in (base, donor, saved))
+        assert merged.keys() == latin.keys() | han.keys()
+        for cp, name in merged.items():
+            font = base if cp in latin else donor
+            source = (latin if cp in latin else han)[cp]
+            assert saved["hmtx"][name] == font["hmtx"][source], hex(cp)
+            if font["glyf"][source].numberOfContours == 0:
+                assert saved["glyf"][name].numberOfContours == 0, hex(cp)
+            else:
+                assert ink(saved, cp) == ink(font, cp), hex(cp)
+        print(f"Matched {len(merged):,} mappings, outlines and advances in {target.name}")
+
+
 def check(target: Path, fonts: Path, medium_pair: bool, subset: bool) -> None:
     pattern = "Medium*" if medium_pair else "*"
     sources = {}
@@ -70,5 +95,11 @@ if __name__ == "__main__":
     parser.add_argument("fonts", type=Path)
     parser.add_argument("--medium-pair", action="store_true")
     parser.add_argument("--subset", action="store_true")
+    parser.add_argument("--regular", action="store_true", help="Check the desktop TTF against both Regular files")
     args = parser.parse_args()
-    check(args.target, args.fonts, args.medium_pair, args.subset)
+    if args.regular:
+        if args.medium_pair or args.subset:
+            parser.error("--regular requires the complete pair of Regular fonts")
+        check_regular(args.target, args.fonts)
+    else:
+        check(args.target, args.fonts, args.medium_pair, args.subset)

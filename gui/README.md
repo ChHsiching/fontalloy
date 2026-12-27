@@ -60,6 +60,10 @@ The separate journeys use `FONTALLOY_RUN_ASSETS`, which defaults to `assets/`. I
 
 ## Desktop acceptance after browser tests
 
+The [packaged Linux test](../.github/workflows/desktop-smoke.yml) runs the application extracted from a Debian bundle under Xvfb. WebdriverIO selects two local Regular files, saves to the default Downloads directory, clicks the window close control and reopens only the resulting TTF in another profile. The test compares the live terminal screenshots, checks glyph positions and pixels at four sizes and waits for the frozen service to clean up on both exits. A separate fontTools check compares every saved character against its source. The driver and its dependencies live in `desktop-smoke/` and stay out of the application.
+
+Follow the workflow for the Linux prerequisites and commands. To stage the same fixtures offline, run `uv run python gui/scripts/stage-real-fonts.py <test-directory> --archives <archive-directory>` from the repository root with the pinned JetBrainsMono and MapleMono-NF-CN ZIPs. Use a new test directory. The complete desktop acceptance run also covers the following cases.
+
 1. Start the packaged executable with an isolated profile. Choose on-demand mode and verify local selection without a successful catalog download.
 2. Pick two real single-weight files. Compare mixed text in the terminal and document previews. Add a known missing character and check the fallback indicator.
 3. Save the TTF and open it in a separate font viewer. Start a fresh workspace and load only the output. Verify both scripts, the baseline and character spacing with the same sample.
