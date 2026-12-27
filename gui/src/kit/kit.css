@@ -2133,6 +2133,19 @@
   color: var(--ink2);
 }
 
+/* The merger freezes the default optical size. Letting the browser
+ * pick a display instance changes both outlines and advances. */
+.kit-fp .kit-nm,
+.kit-hdc b,
+.kit-cell .ch,
+.kit-pop-glyph,
+.kit-term [data-cp],
+.kit-code [data-cp],
+.kit-doc [data-cp] {
+  font-optical-sizing: none;
+  font-synthesis: none;
+}
+
 /* The scene controls line spacing. Giving each character its own full
  * leading makes a mixed line inherit the tallest ascent and deepest
  * descent from different fonts. Keep the shared baseline and ink size. */

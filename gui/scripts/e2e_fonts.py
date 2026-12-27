@@ -27,8 +27,8 @@ from typing import BinaryIO
 from fontTools.fontBuilder import FontBuilder
 from fontTools.pens.t2CharStringPen import T2CharStringPen
 from fontTools.pens.ttGlyphPen import TTGlyphPen
-from fontTools.ttLib import TTCollection, TTFont, newTable
-from fontTools.ttLib.tables._f_v_a_r import Axis
+from fontTools.ttLib import TTCollection, TTFont
+from fontTools.ttLib.tables.TupleVariation import TupleVariation
 
 #: Fixed head timestamps (2026-01-01 UTC): deterministic, no wall clock.
 FIXED_TIMESTAMP = 1767225600
@@ -321,19 +321,20 @@ def synth_vf(outdir: Path, *, family: str, stem: str) -> Path:
     names.setName(f"{family.replace(' ', '')}-Thin", 6, 3, 1, 0x409)
     names.setName(family, 16, 3, 1, 0x409)
     names.setName("Thin", 17, 3, 1, 0x409)
-    # The variable axis: wght 100..900, default 100 — the instance the
-    # legacy pair names. The GUI reads only the table's presence (a
-    # variable face IS the whole family); the axis name id is 256.
-    fvar = newTable("fvar")
-    axis = Axis()
-    axis.axisTag = "wght"
-    axis.minValue = 100
-    axis.defaultValue = 100
-    axis.maxValue = 900
-    axis.axisNameID = 256
-    names.setName("Weight", 256, 3, 1, 0x409)
-    fvar.axes = [axis]
-    font.tables["fvar"] = fvar
+    # The default Thin face has a 600-unit advance. An optical-size axis
+    # widens both its ink and its advance by 200 units at the display end.
+    builder = FontBuilder(font=font)
+    builder.setupFvar(
+        [("wght", 100, 100, 900, "Weight"), ("opsz", 8, 12, 48, "Optical size")],
+        [],
+    )
+    builder.setupGvar({
+        name: [TupleVariation(
+            {"opsz": (0, 1, 1)},
+            [(0, 0), (200, 0), (200, 0), (0, 0), (0, 0), (200, 0), (0, 0), (0, 0)],
+        )]
+        for name in font.getBestCmap().values()
+    })
     font.save(path)
     font.close()
     return path

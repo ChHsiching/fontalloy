@@ -8,6 +8,7 @@ import {
   generateFamily,
   generateFonts,
   generateTtc,
+  generateVfFace,
   generateWeightedFace,
   startServeFixture,
   type ServeFixture,
@@ -191,6 +192,61 @@ test.describe("preview and output use the same picked faces", () => {
     await pointerClick(page, preferBase);
     await expect(preferBase).toHaveAttribute("aria-pressed", "true");
     await expect(page.locator('[data-role="rule-row"][data-kind="block"]')).toHaveCount(1);
+  });
+
+  test("the optical size stays at the exported instance at every display size", async ({ page }) => {
+    test.setTimeout(60_000);
+    const variable = await generateVfFace(root, "Optical Sample", "Optical");
+    await upload(page, "en", variable);
+    await upload(page, "cjk", service.donorFont);
+    const row = page.locator(".settings-rows [data-setting='weightMode']");
+    await pointerClick(page, row.locator(".kit-csel"));
+    await pointerClick(page, row.locator(".kit-cso[data-value='base']"));
+    await build(page, "ttf");
+    const cell = page.locator('.kit-grid [data-cp="U+0052"][data-winner="base"]');
+    await pointerClick(page, cell);
+    await expect(page.locator("[data-role='char-glyph']")).toHaveText("R");
+    const gridSizing = await cell.locator(".ch").evaluate((el) => getComputedStyle(el).fontOpticalSizing);
+    const detailSizing = await page.locator("[data-role='char-glyph']")
+      .evaluate((el) => getComputedStyle(el).fontOpticalSizing);
+    await page.keyboard.press("Escape");
+    await pointerClick(page, page.locator(".kit-modebar .kit-mseg button[data-value='scene']"));
+    const source = page.locator('.kit-term [data-cp="U+0052"][data-winner="base"]').first();
+    const samples = await source.evaluate(async (glyph, encoded) => {
+      const bytes = Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0));
+      const face = await new FontFace("StaticOptical", bytes).load();
+      document.fonts.add(face);
+      const probe = document.createElement("div");
+      probe.style.cssText = "position:fixed;visibility:hidden;white-space:nowrap";
+      const preview = glyph.cloneNode(true) as HTMLElement;
+      const control = preview.cloneNode(true) as HTMLElement;
+      control.style.fontVariationSettings = '"opsz" 48';
+      const output = preview.cloneNode(true) as HTMLElement;
+      output.style.fontFamily = "StaticOptical";
+      probe.append(preview, control, output);
+      glyph.parentElement!.append(probe);
+      try {
+        await document.fonts.ready;
+        return [13, 24, 48].map((size) => {
+          probe.style.fontSize = size + "px";
+          return {
+            size,
+            preview: preview.getBoundingClientRect().width,
+            output: output.getBoundingClientRect().width,
+            control: control.getBoundingClientRect().width,
+          };
+        });
+      } finally {
+        probe.remove();
+        document.fonts.delete(face);
+      }
+    }, (await readFile(saved[0]!)).toString("base64"));
+    for (const { size, preview, output, control } of samples) {
+      expect(control, "display instance").toBeCloseTo(size * 0.8, 1);
+      expect(output, "static instance").toBeCloseTo(size * 0.6, 1);
+      expect(preview, `preview at ${size}px`).toBeCloseTo(output, 1);
+    }
+    expect([gridSizing, detailSizing]).toEqual(["none", "none"]);
   });
 
   test("the live terminal agrees with the advances of the saved font", async ({ page }) => {
