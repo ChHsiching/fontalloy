@@ -243,6 +243,12 @@ test.describe("missing glyph scope", () => {
     });
     try {
       await openWithOneFont(page, "en", makeLocalFixtures().base);
+      // The aggregate includes U+02B0 even though it is outside the
+      // category counters. Only A–Z can use this font while we wait.
+      const family = (cp: string) => page.locator(`.kit-cell[data-cp='${cp}']`)
+        .evaluate((cell) => getComputedStyle(cell).fontFamily);
+      expect(await family("U+0041")).not.toBe(await family("U+0021"));
+      expect(await family("U+02B0")).toBe(await family("U+0021"));
       await pointerClick(page, page.locator(".kit-cell[data-cp='U+0041']"));
       const popup = page.locator("[data-char-popup]");
       await expect(popup).toBeVisible();

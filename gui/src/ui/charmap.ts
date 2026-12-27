@@ -1258,10 +1258,14 @@ export function mountCharmap(root: HTMLElement): void {
       }
       return null;
     };
-    const pendingStack = [
-      ...[picks.base, picks.donor].flatMap((font) => font ? [cssFamily(font.cssFamily)] : []),
-      '"Segoe UI","Microsoft YaHei",monospace',
-    ].join(",");
+    // The aggregate extends beyond the curated blocks counted by the
+    // missing chip. Use the picks' own coverage until resolution lands.
+    const pending = doc ? [] : [picks.base, picks.donor].flatMap((font) =>
+      font ? [{
+        intervals: font.intervals,
+        family: `${cssFamily(font.cssFamily)}, "Segoe UI", "Microsoft YaHei", monospace`,
+      }] : [],
+    );
 
     const cells: GridCellData[] = [];
     const pageCps = categoryId === MISSING_CATEGORY_ID
@@ -1304,7 +1308,7 @@ export function mountCharmap(root: HTMLElement): void {
         glyphStyle: glyphStyle(doc, entry, cp, "grid"),
         fontFamily: winnerFont
           ? `${cssFamily(winnerFont.cssFamily)}, sans-serif`
-          : judged && !inIntervals(missing.intervals, cp) ? pendingStack : undefined,
+          : pending.find((font) => inIntervals(font.intervals, cp))?.family,
         cp: formatCp(cp),
         attrs: entry
           ? { winner: entry.winner, via: entry.via, kind: entry.kind }
