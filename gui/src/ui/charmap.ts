@@ -547,6 +547,17 @@ function classificationOf(cp: number): string | undefined {
   return `${group.name} \u00B7 ${block.name}`;
 }
 
+// Treat a suspected placeholder as missing, but show the pick's own
+// shape in both the grid and its detail. Join order breaks ties.
+function placeholderFamilyOf(cp: number, picks: PickRefs): string | null {
+  for (const font of [picks.base, picks.donor]) {
+    if (font && inIntervals(font.placeholderIntervals ?? [], cp)) {
+      return cssFamily(font.cssFamily);
+    }
+  }
+  return null;
+}
+
 /**
  * The character popup facts (the kit's CharPopup renders them
  * verbatim): the 44px glyph in the winning font, the `U+XXXX` code,
@@ -579,15 +590,17 @@ function charFacts(cp: number): CharPopupFacts {
     };
   }
   if (entry === null) {
-    const missingCopy =
-      cp >= 0xe000 && cp <= 0xf8ff
-        ? "这是一个 Nerd Font 图标字符，位于专用区编码。合成时保留包含它的字体的图标。"
-        : picks.refs.length > 1 ? "两个字体均不含该字形" : "此字体不含该字形";
+    const icon = isIconCodepoint(cp);
+    const placeholder = placeholderFamilyOf(cp, picks);
+    const missingCopy = icon
+      ? "这是一个 Nerd Font 图标字符，位于专用区编码。合成时保留包含它的字体的图标。"
+      : picks.refs.length > 1 ? "两个字体均不含该字形" : "此字体不含该字形";
     return {
-      glyph: ch,
+      glyph: icon && placeholder === null ? "" : ch,
+      ...(placeholder !== null ? { glyphFamily: placeholder } : {}),
       missing: true,
       code: formatCp(cp),
-      from: effective ? missingCopy : "",
+      from: missingCopy,
       ...(classification !== undefined ? { classification } : {}),
       showBase: false,
       showDonor: false,
@@ -1248,18 +1261,6 @@ export function mountCharmap(root: HTMLElement): void {
     const judged = picks.base !== null || picks.donor !== null;
     const doc = judged ? liveDocument() : null;
     const selectionSet = new Set(selection);
-    // The picks' suspected-placeholder sets (round 20): a cell whose
-    // codepoint a pick maps to a placeholder glyph keeps rendering that
-    // font's own glyph under the missing style. Join order decides.
-    const placeholderFamilyOf = (cp: number): string | null => {
-      for (const font of [picks.base, picks.donor]) {
-        if (font === null) continue;
-        if (inIntervals(font.placeholderIntervals ?? [], cp)) {
-          return cssFamily(font.cssFamily);
-        }
-      }
-      return null;
-    };
     // The aggregate extends beyond the curated blocks counted by the
     // missing chip. Use the picks' own coverage until resolution lands.
     const pending = doc ? [] : [picks.base, picks.donor].flatMap((font) =>
@@ -1279,7 +1280,7 @@ export function mountCharmap(root: HTMLElement): void {
       const ch = String.fromCodePoint(cp);
       const entry = doc && !missingView ? lookupEntry(doc, cp) : null;
       if (missingView || (entry === null && doc !== null)) {
-        const placeholderFamily = placeholderFamilyOf(cp);
+        const placeholderFamily = placeholderFamilyOf(cp, picks);
         cells.push({
           ch,
           state: "none",

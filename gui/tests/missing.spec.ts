@@ -414,6 +414,32 @@ test.describe("missing glyph scope", () => {
     ).toHaveClass(/cur/);
   });
 
+  test("missing icon details follow the curated ranges without inventing a glyph", async ({ page }) => {
+    await openWithOneFont(page, "en", makeLocalFixtures().base);
+    const input = page.locator(".kit-modebar [data-role='goto']");
+    const popup = page.locator("[data-char-popup]");
+    const glyph = popup.locator("[data-role='char-glyph']");
+    for (const code of ["F0001", "E0A0", "E500", "2603"]) {
+      const cp = "U+" + code;
+      await input.fill(cp);
+      await input.press("Enter");
+      const cell = page.locator(`.kit-cell.cur[data-cp='${cp}']`);
+      await expect(cell).toHaveClass(/miss/);
+      await pointerClick(page, cell);
+      await expect(popup.locator("[data-role='char-code']")).toHaveText(cp);
+      if (code === "E0A0" || code === "F0001") {
+        await expect(popup.locator("[data-role='char-from']")).toContainText("Nerd Font");
+        await expect(glyph).toHaveText("");
+        await expect(glyph).toBeHidden();
+      } else {
+        await expect(popup.locator("[data-role='char-from']")).toHaveText("此字体不含该字形");
+        await expect(glyph).toBeVisible();
+        await expect(glyph).toHaveText(String.fromCodePoint(parseInt(code, 16)));
+      }
+      await page.keyboard.press("Escape");
+    }
+  });
+
   test("unmapped icon cells count as missing: no fallback tofu in the 图标 ranges", async ({
     page,
   }) => {

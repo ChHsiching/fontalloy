@@ -34,12 +34,9 @@
 import { fitPopup } from "./position";
 
 export interface CharPopupFacts {
-  /** The character (rendered large in `glyphFamily`). */
+  /** Empty for unmapped icons, where a system fallback would invent ink. */
   glyph: string;
-  /**
-   * Font stack for the glyph; omitted for the missing treatment (the
-   * dim 'Microsoft YaHei' system reference face, like the prototype).
-   */
+  /** Use the actual source for covered glyphs and known placeholders. */
   glyphFamily?: string;
   glyphStyle?: Partial<CSSStyleDeclaration>;
   /** True when no pick covers the glyph (the dim missing treatment). */
@@ -185,19 +182,11 @@ export function mountCharPopup(): CharPopup {
     note.style.display = next.note ? "block" : "none";
     ink.removeAttribute("style");
     if (next.glyphStyle) Object.assign(ink.style, next.glyphStyle);
-    if (next.missing || !next.glyphFamily) {
-      glyph.style.fontFamily = "'Microsoft YaHei',serif";
-      // The missing treatment stays a DISTINCT tier below a covered
-      // glyph's --ink, but legible: measured on --sf, --ink3 reads
-      // 4.4:1 (dark) — nominally AA-large, practically illegible for a
-      // thin-stroke 44px glyph outline (the owner's r31v2 verdict);
-      // --ink2 reads 7.1:1 dark / 7.9:1 light against --ink's 14.6/17.9,
-      // so missing-vs-covered stays obvious at reading strength.
-      glyph.style.color = next.missing ? "var(--ink2)" : "";
-    } else {
-      glyph.style.fontFamily = next.glyphFamily;
-      glyph.style.color = "";
-    }
+    glyph.style.display = next.glyph ? "" : "none";
+    glyph.style.fontFamily = next.glyphFamily ?? "'Microsoft YaHei',serif";
+    // --ink2 keeps the missing treatment distinct and legible even
+    // on the thin strokes of a 44px glyph (round 31v2).
+    glyph.style.color = next.missing ? "var(--ink2)" : "";
     baseBtn.style.display = next.showBase ? "" : "none";
     donorBtn.style.display = next.showDonor ? "" : "none";
     // Round 8: a side whose font lacks this codepoint disables its

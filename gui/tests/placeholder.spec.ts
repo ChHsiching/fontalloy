@@ -110,6 +110,16 @@ test.describe("placeholder coverage", () => {
       const family = await cell.evaluate((el) => getComputedStyle(el).fontFamily);
       expect(family).toContain("AlloyDonor");
 
+      // A placeholder remains missing, but its detail should show the
+      // same shape as the grid, even if the OS maps this private code.
+      await pointerClick(page, cell);
+      const detail = page.locator("[data-role='char-glyph']");
+      await expect(detail).toBeVisible();
+      await expect(detail).toHaveCSS("font-family", family);
+      await expect(detail).toHaveText(String.fromCodePoint(0xe000));
+      await expect(page.locator("[data-role='char-donor']")).toBeHidden();
+      await page.keyboard.press("Escape");
+
       // The missing counters include the mass-duplicated run: the pair
       // covers the base's 26 letters and the donor's 64 hanzi — nothing
       // else of the universe.
