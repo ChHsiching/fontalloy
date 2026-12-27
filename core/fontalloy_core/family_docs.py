@@ -348,6 +348,7 @@ class FaceScan:
     hinted: bool = False
     cubic: bool = False
     upem: int | None = None
+    has_layout: bool | None = None
 
     @property
     def placeholder(self) -> bool:
@@ -632,6 +633,7 @@ def _face_entry(family: str, file: str, sha256: str, scan: FaceScan) -> dict[str
         "variable": scan.info.variable,
         "glyphs": scan.glyphs,
         "raster_profile": scan.raster_profile,
+        "has_layout": scan.has_layout,
         "hinted": scan.hinted,
         "cubic": scan.cubic,
         "upem": scan.upem,
@@ -713,6 +715,7 @@ def face_scan_to_json(scan: FaceScan) -> dict[str, Any]:
         "cjk": scan.cjk,
         "glyphs": scan.glyphs,
         "raster_profile": scan.raster_profile,
+        "has_layout": scan.has_layout,
         "hinted": scan.hinted,
         "cubic": scan.cubic,
         "upem": scan.upem,
@@ -742,6 +745,7 @@ def face_scan_from_json(row: dict[str, Any]) -> FaceScan:
         cjk=bool(row["cjk"]),
         glyphs=int(row["glyphs"]),
         raster_profile=row.get("raster_profile"),
+        has_layout=row.get("has_layout"),
         hinted=bool(row.get("hinted")),
         cubic=bool(row.get("cubic")),
         upem=row.get("upem"),

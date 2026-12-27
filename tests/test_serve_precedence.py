@@ -407,6 +407,44 @@ def test_paired_preview_inherits_only_the_selected_base_size_program(
     assert prec_service.get(urls[1]).status == 200
 
 
+def test_paired_donor_cannot_keep_substitutions_or_kerning(prec_service, tmp_path):
+    from fontTools.feaLib.builder import addOpenTypeFeaturesFromString
+
+    base = synth_font(tmp_path / "latin.ttf", family="Base", codepoints=(0x41,))
+    donor = synth_font(
+        tmp_path / "layout.ttf", family="Han", codepoints=(0x4E2D, 0x6587, 0x65B0),
+    )
+    with TTFont(donor) as font:
+        addOpenTypeFeaturesFromString(font, """
+            languagesystem DFLT dflt;
+            languagesystem hani dflt;
+            feature ccmp { sub uni4E2D by uni65B0; } ccmp;
+            feature kern { pos uni65B0 uni6587 -230; } kern;
+        """)
+        font.save(donor)
+    original = donor.read_bytes()
+    scanned = prec_service.post("/local-fonts", {"paths": [str(donor)]}).json()
+    href = scanned["families"][0]["cuts"][0]["faces"][0]["href"]
+    doc = prec_service.post("/precedence-resolve", {
+        "picks": {"base": str(base), "donors": [str(donor)]}, "preview": {},
+    }).json()
+    face = doc["preview"]["faces"]["donor-0"]
+    result = prec_service.get(href + "&graft=" + face["graft"])
+    assert result.status == 200
+    with TTFont(io.BytesIO(result.data)) as preview, TTFont(donor) as source:
+        assert "GSUB" in source and "GPOS" in source
+        assert "GSUB" not in preview and "GPOS" not in preview
+        assert preview.getBestCmap() == source.getBestCmap()
+        assert preview["glyf"]["uni4E2D"].yMax == 400
+        assert preview["glyf"]["uni65B0"].yMax == 600
+        assert preview["hmtx"].metrics == source["hmtx"].metrics
+    assert prec_service.get(href).data == original
+    swapped = prec_service.post("/precedence-resolve", {
+        "picks": {"base": str(donor), "donors": [str(base)]}, "preview": {},
+    }).json()
+    assert "graft" not in swapped["preview"]["faces"]["base"]
+
+
 def test_cff_preview_converts_only_requested_characters_on_either_side(prec_service, tmp_path):
     ttf = synth_font(tmp_path / "base.ttf", family="Latin", codepoints=(0x41,))
     cff = synth_cff_font(tmp_path / "donor.otf", family="Han", advance=880, accented=True)
@@ -420,6 +458,8 @@ def test_cff_preview_converts_only_requested_characters_on_either_side(prec_serv
         face = doc["preview"]["faces"][role]
         assert face["subset"]
         url = href + "&graft=" + face["graft"]
+        if role == "donor-0":
+            url += f'&em={face["target_em"]}&scale={face["scale"]}'
         preview = prec_service.get(url + "&chars=4E2D.C1")
         assert preview.status == 200
         assert preview.headers["Content-Type"] == "font/ttf"
@@ -557,7 +597,9 @@ def test_older_catalog_documents_need_only_selected_raster_headers(tmp_path, mon
         result = []
         for scan in scan_file_faces(path):
             row = face_scan_to_json(scan)
-            del row["raster_profile"], row["hinted"], row["cubic"], row["upem"]
+            del row["has_layout"]
+            if path == base:
+                del row["raster_profile"], row["hinted"], row["cubic"], row["upem"]
             result.append(face_scan_from_json(row))
         return result
 

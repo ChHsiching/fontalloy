@@ -30,7 +30,9 @@ from functools import partial
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 from pathlib import Path
 
-from fontTools.ttLib import TTFont
+from fontTools.ttLib import TTFont, newTable
+from fontTools.ttLib.scaleUpem import scale_upem
+from fontTools.ttLib.tables.ttProgram import Program
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # scripts/
 from e2e_fonts import synth_cff_donor, synth_font  # noqa: E402
@@ -84,25 +86,39 @@ def check_raster_preview(service: str, root: Path, latin: str) -> None:
 
     scan = post("/local-fonts", {"paths": [str(source)]})
     href = scan["families"][0]["cuts"][0]["faces"][0]["href"]
-    plan = post("/precedence-resolve", {
-        "picks": {"base": latin, "donors": [str(source)]}, "preview": {},
-    })
-    donor = plan["preview"]["faces"]["donor-0"]
-    assert donor["subset"]
-    url = service + href + "&graft=" + donor["graft"] + "&chars=4E2D"
-    with urllib.request.urlopen(url, timeout=60) as response:
+
+    def preview_url(base: str, em: int, scale: float) -> str:
+        plan = post("/precedence-resolve", {
+            "picks": {"base": base, "donors": [str(source)]}, "preview": {},
+        })
+        donor = plan["preview"]["faces"]["donor-0"]
+        assert donor["subset"] and donor["target_em"] == em
+        return service + href + f'&graft={donor["graft"]}&chars=4E2D&em={em}&scale={scale}'
+
+    with urllib.request.urlopen(preview_url(latin, 1000, 1), timeout=60) as response:
         with TTFont(io.BytesIO(response.read())) as font:
             assert "glyf" in font and set(font.getBestCmap()) == {0x4E2D}
             glyph = font["glyf"][font.getBestCmap()[0x4E2D]]
             height = glyph.yMax - glyph.yMin
-    with urllib.request.urlopen(url + "&em=2048&scale=1.125&grid=1229.1844.0", timeout=60) as response:
+    scaled = root / "scaled.ttf"
+    with TTFont(latin) as font:
+        scale_upem(font, 2048)
+        font["prep"] = newTable("prep")
+        font["prep"].program = Program()
+        font["prep"].program.fromAssembly(["PUSHW[ ] 1 273 SCANCTRL[ ] SCANTYPE[ ]"])
+        font["maxp"].maxStackElements = 2
+        program = font.getTableData("prep")
+        font.save(scaled)
+    url = preview_url(str(scaled), 2048, 1.125) + "&grid=1229.1844.0"
+    with urllib.request.urlopen(url, timeout=60) as response:
         with TTFont(io.BytesIO(response.read())) as font:
             assert font["head"].unitsPerEm == 2048
+            assert font.getTableData("prep") == program
             assert font["hmtx"][font.getBestCmap()[0x4E2D]][0] == 1844
             glyph = font["glyf"][font.getBestCmap()[0x4E2D]]
             assert glyph.yMax - glyph.yMin == round(height * 2.048 * 1.125)
     assert source.read_bytes()[:4] == b"OTTO"
-    print("SMOKE RASTER OK: the frozen worker converted the requested CFF glyph")
+    print("SMOKE RASTER OK: the frozen worker converted CFF and preserved the base size program")
 
 
 with tempfile.TemporaryDirectory(prefix="sidecar-smoke-") as tmp:

@@ -49,18 +49,19 @@ class Preview:
                 "intervals": face.intervals,
                 "placeholder_intervals": face.placeholder_intervals,
             }
-            if key != "base" and self.grid is not None:
+            if key == "base":
+                if len(self.faces) > 1 and face.cubic:
+                    row.update(graft=profile, subset=True)
+            elif self.grid is not None:
                 grid = self.grid.advances
                 row.update(
                     graft=graft, subset=True, target_em=self.upem,
                     grid=f"{grid.narrow}.{grid.wide}.{int(grid.full_quotes)}",
                 )
-            elif key != "base" and face.upem != self.faces["base"].upem:
-                # Plain mode still rounds advances and outlines to base units.
+            elif face.cubic or face.upem != self.faces["base"].upem:
+                # Convert cubic outlines and round to the base em in the graft.
                 row.update(graft=graft, subset=True, target_em=self.faces["base"].upem)
-            elif len(self.faces) > 1 and face.cubic:
-                row.update(graft=profile if key == "base" else graft, subset=True)
-            elif key != "base" and (self.base_key or face.hinted or face.raster_profile != profile):
+            elif self.base_key or face.has_layout or face.hinted or face.raster_profile != profile:
                 row["graft"] = graft
         return {"slots": self.slots, "weight": self.weight, "italic": self.italic, "faces": faces}
 
@@ -138,7 +139,7 @@ def plan_preview(
     # faces' small raster settings on first use, never rescan the catalog.
     if recipe.donors:
         for key, face in selected.items():
-            if face.raster_profile is None or face.upem is None:
+            if face.raster_profile is None or face.upem is None or face.has_layout is None:
                 with _measure_lock:
                     settings = _measure_file("raster", *_source(face))
                 selected[key] = replace(face, **settings)

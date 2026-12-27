@@ -56,6 +56,7 @@ def raster_profile(font: TTFont) -> str:
 
 _STRIKES = ("EBLC", "EBDT", "EBSC", "CBLC", "CBDT", "sbix")
 _PROGRAMS = ("fpgm", "prep", "cvt ")
+_LAYOUT = ("GSUB", "GPOS", "GDEF", "kern", "kerx", "mort", "morx", "trak")
 
 
 def has_hints(font: TTFont) -> bool:
@@ -71,6 +72,7 @@ def raster_settings(font: TTFont) -> dict[str, Any]:
         "raster_profile": raster_profile(font),
         "upem": font["head"].unitsPerEm,
         "hinted": has_hints(font),
+        "has_layout": any(tag in font for tag in _LAYOUT),
         "cubic": "CFF " in font or "CFF2" in font,
     }
 
@@ -195,8 +197,14 @@ def write_preview(job: dict[str, Any]) -> None:
             subset.populate(unicodes=job["chars"])
             subset.subset(font)
             convert_cff_to_glyf(font, lambda: None)
-        elif "glyf" in font and has_hints(font):
-            font["glyf"].removeHinting()
+        else:
+            # A same-em donor can reuse its outlines, but its layout tables
+            # would reshape or position glyphs that the output grafts alone.
+            for tag in _LAYOUT:
+                if tag in font:
+                    del font[tag]
+            if "glyf" in font and has_hints(font):
+                font["glyf"].removeHinting()
         font.flavor = None
         font.recalcTimestamp = False
         for tag in (*_STRIKES, *_PROGRAMS, "cvar", "hdmx", "LTSH", "VDMX", "DSIG", "gasp"):
