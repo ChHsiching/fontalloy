@@ -16,6 +16,7 @@
  */
 
 import { store, type LoadedFont } from "../state";
+import { fontDisplayName } from "../fonts/registry";
 import { defaultDraft, type FontSlot } from "../recipe/model";
 import { normalizeFamilyName, recipeJson } from "../recipe/json";
 import { applySettingsToDraft } from "../recipe/settings";
@@ -530,7 +531,8 @@ export async function synthesize(): Promise<void> {
   // whatever they cost. A failure settles this row like any build
   // error; the same-name gate drops it and hands off to the card.
   const workspace = store.get();
-  const pendingRow = newBuildRow(workspace.outputFamily || "ChHsich");
+  const pendingRow = newBuildRow(normalizeFamilyName(workspace.outputFamily || "ChHsich"));
+  pendingRow.sourceNames = { base: fontDisplayName(en), "donor-0": fontDisplayName(cjk) };
   addBuild(pendingRow);
 
   // Resolve both picks to recipe slots BEFORE anything builds — catalog
@@ -555,7 +557,6 @@ export async function synthesize(): Promise<void> {
   }
 
   const draft = buildWorkspaceDraft({ en: enSlot, cjk: cjkSlot }, { en, cjk }, workspace);
-  patchBuild(pendingRow.id, { family: draft.output.family });
 
   // The GATE: does a file already sit at the target this name resolves
   // to? No collision → build as today. A collision → NO build starts;
@@ -573,7 +574,7 @@ export async function synthesize(): Promise<void> {
   if (synthStore.get().builds.find((row) => row.id === pendingRow.id)?.status !== "queued") return;
   if (probe.exists) {
     removeBuild(pendingRow.id);
-    askRenameOrBuild(draft, probe);
+    askRenameOrBuild(draft, probe, pendingRow.sourceNames);
     return;
   }
   await runBuild(draft, probe, pendingRow);
@@ -592,18 +593,13 @@ export async function synthesize(): Promise<void> {
 async function runBuild(
   draft: ReturnType<typeof defaultDraft>,
   target: ArtifactProbe,
-  existingRow?: BuildRow,
+  row: BuildRow,
 ): Promise<void> {
   const client = synthStore.get().service.client;
-  if (client === null) return;
-  // The click-time pending row (round 24) carries over when present;
-  // the rename/overwrite re-entries still create their own.
-  const row = existingRow ?? newBuildRow(draft.output.family);
-  if (existingRow === undefined) addBuild(row);
-
   const fail = (message: string): void => {
     patchBuild(row.id, { status: "error", error: message });
   };
+  if (client === null) return fail("本地服务已断开，请重新连接后再合成。");
 
   let submitted;
   try {
@@ -774,6 +770,7 @@ async function settleSaved(
 function askRenameOrBuild(
   draft: ReturnType<typeof defaultDraft>,
   target: ArtifactProbe,
+  sourceNames: BuildRow["sourceNames"],
 ): void {
   appMessages().push({
     icon: "warn",
@@ -788,7 +785,9 @@ function askRenameOrBuild(
         label: "直接覆盖",
         tone: "danger",
         onClick: () => {
-          void runBuild(draft, target);
+          const row = { ...newBuildRow(draft.output.family), sourceNames };
+          addBuild(row);
+          void runBuild(draft, target, row);
         },
       },
     ],

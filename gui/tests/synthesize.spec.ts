@@ -527,6 +527,7 @@ test.describe("sidecar synthesize", () => {
       const slotPop = await openHelp("字重档位是什么");
       await expect(slotPop).toContainText("常规 / 斜体");
       await expect(slotPop).toContainText("这一档的中文字形取自来源行写的字体");
+      await expect(slotPop).toContainText("中文 400 常规");
       await expect(slotPop).toContainText("自动取最近");
       await expect(slotPop).toContainText("锁定");
       await page.keyboard.press("Escape");
@@ -1099,7 +1100,7 @@ test.describe("sidecar synthesize", () => {
       ).toEqual(["400", "700"]);
       expect(
         await weightGrid.locator("tbody td").allTextContents(),
-      ).toEqual(["✓", "✓", "✓", "无"]);
+      ).toEqual(["✓", "中文 400 常规", "中文 400", "无"]);
 
       // Reopen every face and require both sides of the pair.
       const savedPath = saved[0]!;
@@ -1705,6 +1706,14 @@ test.describe("sidecar synthesize", () => {
       }]);
       expect(body.output).toEqual({ format: "ttc", family: "ChHsich" });
 
+      // Unload the base before the real service returns. The finished
+      // report still belongs to the pair selected at submission.
+      await pointerClick(page, page.locator('[data-role="picker-en"] .kit-hd'));
+      const selectedBase = page.locator('[data-picker-popup="en"] .kit-fp', { hasText: baseName2 }).first();
+      await expect(selectedBase.locator(".kit-chk")).toHaveCount(1);
+      await pointerClick(page, selectedBase);
+      await expect(page.locator('[data-pair="base"]')).toBeHidden();
+
       const panel = page.locator('[data-testid="build-panel"]');
       await expect(panel).toBeVisible();
       await expect(
@@ -1727,6 +1736,9 @@ test.describe("sidecar synthesize", () => {
       // CN」) names the sentence — the same donor swap countertruth's
       // conversion accepted.
       await expect(weightSection).toContainText("2 档全部取自 Maple Mono NF CN");
+      const names = panel.locator(".report-section").filter({ hasText: "来源字体" });
+      await expect(names.locator(".report-fact-label")).toHaveText([baseName2!, donorName2!]);
+      await expect(panel).toContainText("首个字面 400 常规");
       await expect(
         weightSection
           .locator('[data-role="report-tag"]')
@@ -1738,7 +1750,7 @@ test.describe("sidecar synthesize", () => {
       ).toEqual(["400", "700"]);
       expect(
         await weightGrid.locator("tbody td").allTextContents(),
-      ).toEqual(["✓", "无", "✓", "无"]);
+      ).toEqual(["✓", "无", "中文 400", "无"]);
 
       // Both weights must include Han and the Nerd Font powerline glyph.
       const savedPath = saved[0]!;

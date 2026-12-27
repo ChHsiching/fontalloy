@@ -92,6 +92,8 @@ export interface BuildRow {
   id: string;
   /** Exact input paths protected by native save and save-as. */
   sourcePaths?: string[];
+  /** Names from the picks at submission, even after a replacement or unload. */
+  sourceNames?: Readonly<Record<string, string>>;
   /** Output family of the submitted recipe (row heading). */
   family: string;
   status: BuildRowStatus;

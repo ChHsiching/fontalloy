@@ -2760,7 +2760,7 @@ test.describe("user journey", () => {
           ).toEqual(["400", "500"]);
           expect(
             await journeyGrid.locator("tbody td").allTextContents(),
-          ).toEqual(["✓", "无", "✓", "✓"]);
+          ).toEqual(["英文 500", "无", "中文 400", "中文 400 常规"]);
           // The output is the family collection, not a single face —
           // the format word plus its qualifier TAG (round 17, owner
           // item 2: tags, never bracket text).

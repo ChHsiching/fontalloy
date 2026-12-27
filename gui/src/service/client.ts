@@ -222,6 +222,7 @@ export interface ReportDocument {
     weight?: number;
     style?: string;
     base_face?: number;
+    base_borrow?: number;
     borrows?: Array<{
       donor?: string;
       family?: string;

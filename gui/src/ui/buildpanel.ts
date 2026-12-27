@@ -160,6 +160,7 @@
  * ruling trims the ?-popovers to one per section heading.
  */
 
+import type { ReportDocument } from "../service/client";
 import { synthStore, removeBuild, type BuildRow } from "../service/state";
 import { cancelBuild, saveBuildAs } from "../service/synthesize";
 import { appMessages } from "./charmap";
@@ -171,8 +172,6 @@ import {
 } from "../kit/helpPopover";
 import { brandMark } from "../kit/topBar";
 import { icon } from "../kit/icons";
-import { store } from "../state";
-import { variantDisplayName } from "./picker";
 
 /**
  * The pipeline stages (report-copy §1): the key drives the serve's
@@ -428,26 +427,6 @@ function userFacingError(raw: string): string {
 }
 
 /**
- * One report source's display name (round 9, owner item 2): the picked
- * font's OWN name-table string (「Maple Mono NF CN」) whenever the
- * source maps onto a pick (its file basename matches, or its role names
- * the current pick); the serve's file basename otherwise.
- */
-function sourceName(id: string | undefined, path: string | undefined): string {
-  const { fonts, selected } = store.get();
-  const byFile = fonts.find(
-    (font) => font.path !== undefined && basename(font.path) === basename(path),
-  );
-  const roleKey =
-    id === "base" ? selected.en : id === "donor-0" ? selected.cjk : null;
-  const byRole =
-    roleKey !== null ? fonts.find((f) => f.cssFamily === roleKey) : undefined;
-  const font = byFile ?? byRole;
-  if (font !== undefined) return variantDisplayName(font);
-  return basename(path);
-}
-
-/**
  * One report section's ?-popover content (round 11, owner items 4–5):
  * the section title's explanation (`note`, the report-copy §2 glossary
  * sentence) plus EVERY sub-item the section renders, as a compact
@@ -493,7 +472,7 @@ const SECTION_HELP: Record<string, SectionHelp> = {
     note: "英文字体作合并容器，中文字体提供补充字形。",
     headers: ["项目", "是什么"],
     rows: [
-      ["英文字体", "作为合并容器的字体；成品沿用它的字体名和行高"],
+      ["英文字体", "作为合并容器的字体。成品沿用它的行高，采用你填写的字体名"],
       ["中文字体", "提供补充字形的字体"],
       ["N 个码位", "这款字体在本次合并里提供的码位数量"],
     ],
@@ -560,7 +539,9 @@ const SECTION_HELP: Record<string, SectionHelp> = {
       headers: ["写法", "意思"],
       rows: [
         ["常规 / 斜体", "这一档的样式：不倾斜 / 向右倾斜"],
-        ["✓", "这一档的中文字形取自来源行写的字体"],
+        ["✓", "这一档的中文字形取自来源行写的字体，字重和样式均与表中一致"],
+        ["英文 500", "英文字形借用 500 字重，保留原来的笔画"],
+        ["中文 400 常规", "中文字形借用 400 字重的常规样式，不做人工倾斜"],
         ["无", "成品里没有这一档"],
       ],
     },
@@ -816,6 +797,27 @@ function metricTable(
  */
 type WeightCell = string | { text: string; tags: readonly string[] };
 
+type WeightSlot = NonNullable<ReportDocument["weights"]>[number];
+
+// ADR-0006 keeps each borrowed outline at its original weight and style.
+// Spell out exceptions even when the family and matching policy are shared.
+function weightCell(slot: WeightSlot, shared: boolean): WeightCell {
+  const lines: string[] = [];
+  if (slot.base_borrow !== undefined) lines.push(`英文 ${fmt(slot.base_borrow)}`);
+  const borrows = slot.borrows ?? [];
+  if (!borrows.length) lines.push("没用中文字体");
+  for (const borrow of borrows) {
+    const styleDiffers = borrow.style_fallback ||
+      (borrow.style && slot.style && borrow.style !== slot.style);
+    if (shared && !styleDiffers && borrow.weight === slot.weight) continue;
+    const name = shared ? "中文" : (borrow.family ?? borrow.donor ?? "?");
+    const style = styleDiffers ? (borrow.style === "italic" ? " 斜体" : " 常规") : "";
+    lines.push(`${name} ${fmt(borrow.weight)}${style}`);
+  }
+  const text = lines.join("\n") || "✓";
+  return shared || !borrows.length ? text : { text, tags: borrows.map((b) => viaLabel(b.via)) };
+}
+
 /**
  * The weight-slot grid (round 16, owner): one row per weight, one
  * column per style — 常规 / 斜体, the words Word's Chinese UI uses for
@@ -829,7 +831,7 @@ function weightTable(
   rows: ReadonlyArray<readonly [string, WeightCell, WeightCell]>,
 ): HTMLTableElement {
   const table = document.createElement("table");
-  table.className = "report-mtable";
+  table.className = "report-mtable report-weights";
   const head = document.createElement("thead");
   const headRow = document.createElement("tr");
   const corner = document.createElement("th");
@@ -939,6 +941,12 @@ function renderReport(
     shaEl.title = report.output.sha256;
     output.append(fact("SHA-256 校验值", shaEl));
   }
+  // The flat statistics, coverage and metrics describe face zero in v2.
+  const firstFace = report.metrics?.faces?.[0];
+  if ((report.weights?.length ?? 0) > 1 && firstFace?.weight !== undefined) {
+    const style = firstFace.style === "italic" ? "斜体" : "常规";
+    output.append(fact("统计与尺寸", `首个字面 ${fmt(firstFace.weight)} ${style}`));
+  }
   body.appendChild(output);
 
   if (report.sources && report.sources.length > 0) {
@@ -957,7 +965,7 @@ function renderReport(
     let donorOrdinal = 0;
     for (const source of report.sources) {
       const id = source.id ?? source.role ?? "字体";
-      const name = sourceName(id, source.path);
+      const name = row.sourceNames?.[id] ?? basename(source.path);
       const label = plainNames
         ? name
         : id === "base"
@@ -1029,7 +1037,7 @@ function renderReport(
   // 合并前 / 合并后 columns stated once in the header, values
   // column-aligned, 「无」 for a value v2 could not compute, no ·
   // separators anywhere in the section.
-  const face = report.metrics?.faces?.[0];
+  const face = firstFace;
   if (face !== undefined) {
     const section = document.createElement("div");
     section.className = "report-section";
@@ -1051,7 +1059,7 @@ function renderReport(
     }
     if (metricRows.length > 0) section.appendChild(metricTable(metricRows));
     const untouched = face.line_height_untouched;
-    if (untouched?.hhea || untouched?.typo) {
+    if (untouched?.hhea && untouched.typo) {
       // Round 18 (owner item 5): the qualifier rides a tag like every
       // other — 「是」 + 「完全沿用英文字体」, never the colon-joined
       // value text.
@@ -1064,36 +1072,16 @@ function renderReport(
     const section = document.createElement("div");
     section.className = "report-section";
     section.appendChild(sectionHeading("字重档位", "weight-slot", helpAnchors));
-    // Round 16 (owner): the old per-slot list printed the weight twice
-    // per slot and, with one donor, the same source line for all sixteen
-    // slots. The grid states each weight once with one column per style;
-    // the source is stated ONCE above when every slot borrows from the
-    // same place, and only a differing slot carries its own source in
-    // its cell (「没用中文字体」 for a slot the donor did not feed).
-    // Round 17 (owner item 2): the via qualifier rides a TAG beside
-    // the text — the uniform sentence's brackets and the per-cell
-    // 「family · via」 dot-join are gone. The uniformity key stays a
-    // plain string (dedup only, never rendered).
-    const slotKey = (slot: (typeof report.weights)[number]): string =>
-      (slot.borrows ?? [])
-        .map((b) => `${b.family ?? b.donor ?? "?"}|${b.via ?? "?"}`)
-        .join(";");
-    const cellOf = (slot: (typeof report.weights)[number]): WeightCell => {
-      const borrows = slot.borrows ?? [];
-      if (borrows.length === 0) return "没用中文字体";
-      return {
-        text: borrows.map((b) => b.family ?? b.donor ?? "?").join("；"),
-        tags: borrows.map((b) => viaLabel(b.via)),
-      };
-    };
     const slots = [...report.weights].sort(
       (a, b) => (a.weight ?? 0) - (b.weight ?? 0),
     );
-    const fed = slots.filter((s) => (s.borrows ?? []).length > 0);
-    const sources = new Set(fed.map(slotKey));
-    const uniform = fed.length === slots.length && sources.size === 1;
+    // State a common source and matching policy only once above the grid.
+    const borrow = slots[0]?.borrows?.[0];
+    const uniform = !!borrow && slots.every(({ borrows }) =>
+      borrows?.length === 1 && borrows[0]!.family === borrow.family &&
+      borrows[0]!.donor === borrow.donor && borrows[0]!.via === borrow.via,
+    );
     if (uniform) {
-      const borrow = fed[0]!.borrows![0]!;
       section.append(
         fact(
           "中文字形来源",
@@ -1107,12 +1095,7 @@ function renderReport(
     const byWeight = new Map<number, { upright?: WeightCell; italic?: WeightCell }>();
     for (const slot of slots) {
       const row = byWeight.get(slot.weight ?? 0) ?? {};
-      const cell: WeightCell =
-        (slot.borrows ?? []).length === 0
-          ? "没用中文字体"
-          : uniform
-            ? "✓"
-            : cellOf(slot);
+      const cell = weightCell(slot, uniform);
       row[slot.style === "italic" ? "italic" : "upright"] = cell;
       byWeight.set(slot.weight ?? 0, row);
     }

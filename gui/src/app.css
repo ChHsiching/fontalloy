@@ -1408,6 +1408,11 @@ body > .kit-pop {
   color: var(--ink3);
 }
 
+.report-weights td {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
 /* The report disclosure (round 10): a settled row stays calm — the
    saved line first, the report on demand behind a 查看报告 summary. */
 .report-details > summary {
