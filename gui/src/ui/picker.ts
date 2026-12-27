@@ -1280,13 +1280,12 @@ export function mountPicker(
   function rerender(): void {
     popup.render(buildProps());
   }
-  store.subscribe(rerender);
+  const unsubscribeStore = store.subscribe(rerender);
   // Round 24: the system-font enumeration lands on the SERVICE state —
   // the rows join when it does.
-  synthStore.subscribe(rerender);
+  const unsubscribeSynth = synthStore.subscribe(rerender);
   // Live star counts landing after startup re-render the rows in place.
   const unsubscribeStars = subscribeStars(rerender);
-  const unsubscribeSynth = synthStore.subscribe(rerender);
   rerender();
 
   const picker: FontPicker = {
@@ -1298,8 +1297,10 @@ export function mountPicker(
     destroy: () => {
       localFlows.delete(options.role);
       pickerRegistry.delete(options.role);
+      unsubscribeStore();
       unsubscribeStars();
       unsubscribeSynth();
+      popup.destroy();
     },
   };
   pickerRegistry.set(options.role, picker);
