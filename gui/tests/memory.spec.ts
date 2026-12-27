@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type JSHandle, type Page } from "@playwright/test";
 import { execFile } from "node:child_process";
 import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -31,9 +31,9 @@ import {
  *   font memory where the bytes actually land, so they are never the
  *   signal here;
  * - assertions: (a) an absolute budget constant over every sample,
- *   (b) unload returns the working set to within a stated tolerance
- *   of the pre-pick baseline, (c) no monotone growth across the
- *   three pick/unload cycles.
+ *   (b) no growth across the three pick/unload cycles beyond the
+ *   allowed jitter, (c) all loaded FontFaces become unreachable and
+ *   the retained working set returns to baseline within tolerance.
  *
  * ACCEPTANCE SCOPE: the fixtures are tiny generated faces inside the
  * temp dirs (the IO discipline: the serve reads ONLY worktree-local
@@ -63,15 +63,11 @@ import {
  */
 const RENDERER_BUDGET_MB = 320;
 /**
- * Post-unload return tolerance over the pre-pick baseline (MB). The
- * sharp eviction guard is the mechanism assertion (document.fonts
- * carries none of the family after unload); this is the coarse
- * regression net — observed healthy returns land ≤ +11 MB on a quiet
- * machine and +22–26 MB after heavy suite activity (Windows keeps
- * freed-but-committed pages resident; the level is machine state, the
- * LEAK signal is cross-cycle growth, guarded separately). 30 absorbs
- * the observed healthy band with margin; the absolute budget above
- * stays the hard ceiling.
+ * Windows also checks the first raw unload against this limit. On Linux
+ * Chromium caches reclaimable pages beyond the first unload. In a Linux
+ * run RSS went from 238 MB to 286 MB on unload, finally 299 MB, then
+ * 220 MB after collection. Check retention after all raw samples, on
+ * every platform, alongside a weak reference to each original face.
  */
 const RETURN_TOLERANCE_MB = 30;
 /**
@@ -332,17 +328,21 @@ function statusesOf(page: Page, family: string): Promise<string[]> {
 }
 
 /** Force the worst case: fetch EVERY face's bytes via its URL. */
-async function forceLoadAll(page: Page, family: string): Promise<string[]> {
-  const faces = await page
-    .evaluate(async (fam) => {
-      const faces = [...document.fonts].filter((f) => f.family === fam);
-      await Promise.all(faces.map((f) => f.load()));
-      return faces.map((f) => ({
-        weight: Number(f.weight === "normal" ? 400 : f.weight === "bold" ? 700 : f.weight),
-        style: String(f.style),
-        status: String(f.status),
-      }));
-    }, family);
+async function forceLoadAll(
+  page: Page,
+  family: string,
+  observed: JSHandle<WeakRef<FontFace>[]>,
+): Promise<string[]> {
+  const faces = await page.evaluate(async ({ family, observed }) => {
+    const faces = [...document.fonts].filter((f) => f.family === family);
+    observed.push(...faces.map((face) => new WeakRef(face)));
+    await Promise.all(faces.map((f) => f.load()));
+    return faces.map((f) => ({
+      weight: Number(f.weight === "normal" ? 400 : f.weight === "bold" ? 700 : f.weight),
+      style: String(f.style),
+      status: String(f.status),
+    }));
+  }, { family, observed });
   return faces
     .sort((a, b) => a.weight - b.weight)
     .map((f) => `${f.weight}/${f.style}:${f.status}`);
@@ -475,6 +475,7 @@ test.describe("renderer memory (ticket #32: the MEMORY RED LINE)", () => {
     // the default slot 400 (the pick's explicit
     // loadDefaultSlotWithBudget) and 600 (the header card's
     // picked-name self-render); the other six stay untouched.
+    const observed = await page.evaluateHandle(() => [] as WeakRef<FontFace>[]);
     const descriptors = await facesOf(page, HEAVY_FAMILY);
     expect(descriptors).toEqual(HEAVY_WEIGHTS.map((weight) => `${weight}/normal`));
     const lazyStatuses = await statusesOf(page, HEAVY_FAMILY);
@@ -485,7 +486,7 @@ test.describe("renderer memory (ticket #32: the MEMORY RED LINE)", () => {
       expect(status, `face ${HEAVY_WEIGHTS[index]} stays lazy`).toBe("unloaded");
     }
     // The worst case: every descriptor actually loads its bytes by URL.
-    expect(await forceLoadAll(page, HEAVY_FAMILY)).toEqual(
+    expect(await forceLoadAll(page, HEAVY_FAMILY, observed)).toEqual(
       HEAVY_WEIGHTS.map((weight) => `${weight}/normal:loaded`),
     );
     await settle(page);
@@ -506,7 +507,7 @@ test.describe("renderer memory (ticket #32: the MEMORY RED LINE)", () => {
     const troughs: number[] = [];
     for (let cycle = 0; cycle < 3; cycle++) {
       await pickHeavyRow(page);
-      expect(await forceLoadAll(page, HEAVY_FAMILY)).toEqual(
+      expect(await forceLoadAll(page, HEAVY_FAMILY, observed)).toEqual(
         HEAVY_WEIGHTS.map((weight) => `${weight}/normal:loaded`),
       );
       await settle(page);
@@ -533,23 +534,30 @@ test.describe("renderer memory (ticket #32: the MEMORY RED LINE)", () => {
         RENDERER_BUDGET_MB,
       );
     }
-    // (b) Unload returns to the pre-pick baseline within tolerance.
-    // Mid-cycle TROUGH values are deliberately NOT checked against the
-    // pre-pick baseline: a trough is the working-set valley while the
-    // page still lives — Windows keeps freed-but-committed pages
-    // resident, so troughs sit naturally ~20+ MB above a pre-pick
-    // sample (two runs tripped the old shared tolerance by <1 MB on
-    // healthy pages). Trough accumulation is guarded in (c), against
-    // the trough series itself.
-    expect(unloadMb).toBeLessThanOrEqual(baselineMb + RETURN_TOLERANCE_MB);
-    // (c) No monotone growth across the cycles — peaks AND troughs
-    // against their own series (leak accumulation shows here, not in
-    // the absolute trough level).
+    // (b) All measurements so far are raw, with no forced collection.
+    if (process.platform === "win32") {
+      expect(unloadMb).toBeLessThanOrEqual(baselineMb + RETURN_TOLERANCE_MB);
+    }
     expect(peaks[2]!, "cycle-3 peak vs cycle-1 peak").toBeLessThanOrEqual(
       peaks[0]! + CYCLE_GROWTH_TOLERANCE_MB,
     );
     expect(troughs[2]!, "cycle-3 trough vs cycle-1 trough").toBeLessThanOrEqual(
       troughs[0]! + CYCLE_GROWTH_TOLERANCE_MB,
     );
+
+    // (c) Only now distinguish live references from reclaimable browser
+    // cache. Removal from document.fonts alone would miss a JS cache
+    // holding even one evicted FontFace, well below the RSS tolerance.
+    await page.requestGC();
+    const retainedMb = await rendererWorkingSetMb();
+    const witness = await observed.evaluate((refs) => ({
+      loaded: refs.length,
+      retained: refs.filter((ref) => ref.deref() !== undefined).length,
+    }));
+    await observed.dispose();
+    console.log(`[memory] retained=${retainedMb.toFixed(1)} MB, faces=${witness.retained}/${witness.loaded}`);
+    expect(witness).toEqual({ loaded: 4 * HEAVY_WEIGHTS.length, retained: 0 });
+    expect(retainedMb).toBeLessThanOrEqual(RENDERER_BUDGET_MB);
+    expect(retainedMb).toBeLessThanOrEqual(baselineMb + RETURN_TOLERANCE_MB);
   });
 });
