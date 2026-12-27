@@ -137,7 +137,7 @@ def graft_effective_glyphs(
             "limit of 65535. Choose a smaller source font."
         )
     if "glyf" not in base:
-        _convert_cff_base(base, _check_cancelled)
+        convert_cff_to_glyf(base, _check_cancelled)
     if not any(closure.values()):
         if mapping != base_cmap:
             _rebuild_cmap(base, mapping)
@@ -253,7 +253,8 @@ def _scale_glyf_glyph(glyph, scale: float) -> None:
             setattr(glyph, attr, otRound(value * scale))
 
 
-def _convert_cff_base(base: TTFont, check_cancelled: Callable[[], None]) -> None:
+def convert_cff_to_glyf(base: TTFont, check_cancelled: Callable[[], None]) -> None:
+    """Convert a full build base or a preview subset in its original em."""
     if "CFF " not in base and "CFF2" not in base:
         raise BuildError("base font has no supported outlines (neither glyf nor CFF)")
     glyphs = {}

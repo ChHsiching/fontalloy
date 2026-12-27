@@ -66,6 +66,10 @@ def main(argv: list[str]) -> int:
             _scan_local_files(job)
         elif command == "measure-preview":
             _measure_preview(job)
+        elif command == "preview-raster":
+            from fontalloy_core.preview_raster import write_preview
+
+            write_preview(job)
         else:
             print(f"font-worker: unknown command {command!r}", file=sys.stderr)
             return 2
@@ -225,6 +229,13 @@ def _measure_preview(job: dict[str, Any]) -> None:
     from fontalloy_core.recipe import FontRef
 
     out = Path(job["out"])
+    if job["role"] == "raster":
+        from fontTools.ttLib import TTFont
+        from fontalloy_core.preview_raster import raster_settings
+
+        with TTFont(job["path"], fontNumber=job["index"], lazy=True) as font:
+            _write_json(out, raster_settings(font))
+        return
     try:
         ref = FontRef(path=Path(job["path"]), face=job["index"])
         with load_face(ref, role=job["role"]).font as font:

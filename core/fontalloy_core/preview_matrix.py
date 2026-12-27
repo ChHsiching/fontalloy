@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 from threading import Lock
@@ -36,21 +36,21 @@ class Preview:
     upem: int
 
     def document(self) -> dict[str, Any]:
-        return {
-            "slots": self.slots,
-            "weight": self.weight,
-            "italic": self.italic,
-            "faces": {
-                key: {
-                    "weight": face.info.weight,
-                    "italic": face.info.italic,
-                    "scale": self.scales.get(key, 1),
-                    "intervals": face.intervals,
-                    "placeholder_intervals": face.placeholder_intervals,
-                }
-                for key, face in self.faces.items()
-            },
-        }
+        profile = self.faces["base"].raster_profile
+        faces: dict[str, dict[str, Any]] = {}
+        for key, face in self.faces.items():
+            row = faces[key] = {
+                "weight": face.info.weight,
+                "italic": face.info.italic,
+                "scale": self.scales.get(key, 1),
+                "intervals": face.intervals,
+                "placeholder_intervals": face.placeholder_intervals,
+            }
+            if len(self.faces) > 1 and face.cubic:
+                row.update(graft=profile, subset=True)
+            elif key != "base" and (face.hinted or face.raster_profile != profile):
+                row["graft"] = profile
+        return {"slots": self.slots, "weight": self.weight, "italic": self.italic, "faces": faces}
 
 
 def pick_scans(
@@ -121,22 +121,32 @@ def plan_preview(
         key: lookup[id(nearest_info(group, weight, italic))]
         for key, group in pools.items()
     }
+    # Keep old catalog documents warm (ADR-0011). Read only the selected
+    # faces' small raster settings on first use, never rescan the catalog.
+    if recipe.donors:
+        for key, face in selected.items():
+            if face.raster_profile is None:
+                with _measure_lock:
+                    settings = _measure_file("raster", *_source(face))
+                selected[key] = replace(face, **settings)
     if recipe.normalization.mode == PLAIN or not recipe.donors:
         return Preview(len(slots), weight, italic, selected, {}, None, 0)
 
     # Non-default schools need outline measurements. Rule changes reuse
     # the measurements, and a changed file invalidates them by identity.
-    sources = []
-    for key, face in selected.items():
-        info = face.info
-        try:
-            stat = info.path.stat()
-        except OSError as exc:
-            raise BuildError(f"cannot read preview source {info.path}: {exc}") from None
-        sources.append((key, str(info.path), info.face_index, stat.st_mtime_ns, stat.st_size))
-    upem, grid = _measure(tuple(sources), recipe.normalization)
+    sources = tuple((key, *_source(face)) for key, face in selected.items())
+    upem, grid = _measure(sources, recipe.normalization)
     scales = {key: scale.k or 1 for key, scale in grid.donor_scales.items()}
     return Preview(len(slots), weight, italic, selected, scales, grid, upem)
+
+
+def _source(face: FaceScan) -> tuple[str, int, int, int]:
+    info = face.info
+    try:
+        stat = info.path.stat()
+    except OSError as exc:
+        raise BuildError(f"cannot read preview source {info.path}: {exc}") from None
+    return str(info.path), info.face_index, stat.st_mtime_ns, stat.st_size
 
 
 # Cache scalar measurements only. Parallel setting changes share the cold

@@ -17,6 +17,7 @@ synchronously while ``/health`` stays live.
 from __future__ import annotations
 
 import bisect
+import io
 import json
 import sys
 import threading
@@ -25,8 +26,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fontTools.ttLib import TTFont, newTable
 
-from conftest import synth_font, synth_ttc
+from conftest import synth_cff_font, synth_font, synth_ttc
 from test_cli_assets import FAKE_OFL, entry, write_manifest
 from test_cli_serve import ALLOWED_ORIGIN, running_service, synth_wide_font
 
@@ -289,11 +291,128 @@ def test_preview_uses_the_output_slot_and_selected_weight_mode(prec_service, tmp
             assert "samples" not in doc
 
 
+@pytest.mark.parametrize("same_smoothing", [False, True])
+def test_preview_uses_grafted_hinting_only_for_the_paired_donor(
+    prec_service, tmp_path, same_smoothing
+):
+    base = synth_font(tmp_path / "base.ttf", family="Latin", codepoints=(0x41,))
+    donor = synth_font(tmp_path / "donor.ttf", family="Han", codepoints=(0x4E2D,))
+    smoothing = {8: 10, 17: 5, 65535: 15}
+    for path in (base, donor):
+        with TTFont(path) as font:
+            font["gasp"] = newTable("gasp")
+            font["head"].flags = 8 if path == base else 0
+            font["gasp"].gaspRange = (
+                smoothing if path == base or same_smoothing else {9: 2, 24: 1, 65535: 3}
+            )
+            if path == donor:
+                font["glyf"]["uni4E2D"].program.fromAssembly(["PUSHB[ ] 1", "POP[ ]"])
+                font["maxp"].maxSizeOfInstructions = 3
+            font.save(path)
+    original = donor.read_bytes()
+    scanned = prec_service.post("/local-fonts", {"paths": [str(donor)]}).json()
+    href = scanned["families"][0]["cuts"][0]["faces"][0]["href"]
+    raw = prec_service.get(href)
+    assert raw.data == original
+    picks = {"base": str(base), "donors": [str(donor)]}
+    doc = prec_service.post("/precedence-resolve", {"picks": picks, "preview": {}}).json()
+    faces = doc["preview"]["faces"]
+    assert "graft" not in faces["base"]
+    url = href + "&graft=" + faces["donor-0"]["graft"]
+    preview = prec_service.get(url)
+    assert preview.status == 200
+    assert preview.headers["ETag"] != raw.headers["ETag"]
+    with TTFont(io.BytesIO(preview.data)) as derived, TTFont(donor) as source:
+        assert derived["gasp"].gaspRange == smoothing
+        assert derived["head"].flags & 8
+        assert not source["head"].flags & 8
+        assert not derived["glyf"]["uni4E2D"].program.getBytecode()
+        assert source["glyf"]["uni4E2D"].program.getBytecode()
+        assert derived["glyf"]["uni4E2D"].coordinates == source["glyf"]["uni4E2D"].coordinates
+        assert derived["hmtx"].metrics == source["hmtx"].metrics
+    assert donor.read_bytes() == original
+    assert prec_service.get(href).data == original
+    assert prec_service.get(href + "&graft=integer-65535.16").status == 400
+    alone = prec_service.post(
+        "/precedence-resolve", {"picks": {"base": str(donor)}, "preview": {}}
+    ).json()
+    assert "graft" not in alone["preview"]["faces"]["base"]
+
+
 @pytest.mark.parametrize("samples", [{"600": 1}, {"bold": "A"}, ["A"], {"0": "A"}])
 def test_invalid_preview_samples(prec_service, prec_fonts, samples):
     body = layered_body(prec_fonts)
     body["preview"] = {"samples": samples}
     assert prec_service.post("/precedence-resolve", body).status == 400
+
+
+def test_cff_preview_converts_only_requested_characters_on_either_side(prec_service, tmp_path):
+    ttf = synth_font(tmp_path / "base.ttf", family="Latin", codepoints=(0x41,))
+    cff = synth_cff_font(tmp_path / "donor.otf", family="Han", advance=880, accented=True)
+    original = cff.read_bytes()
+    scanned = prec_service.post("/local-fonts", {"paths": [str(cff)]}).json()
+    href = scanned["families"][0]["cuts"][0]["faces"][0]["href"]
+    for base, donor, role in ((ttf, cff, "donor-0"), (cff, ttf, "base")):
+        doc = prec_service.post("/precedence-resolve", {
+            "picks": {"base": str(base), "donors": [str(donor)]}, "preview": {},
+        }).json()
+        face = doc["preview"]["faces"][role]
+        assert face["subset"]
+        url = href + "&graft=" + face["graft"]
+        preview = prec_service.get(url + "&chars=4E2D.C1")
+        assert preview.status == 200
+        assert preview.headers["Content-Type"] == "font/ttf"
+        with TTFont(io.BytesIO(preview.data)) as derived:
+            assert "glyf" in derived and "CFF " not in derived
+            cmap = derived.getBestCmap()
+            assert set(cmap) == {0x4E2D, 0xC1}
+            assert derived["hmtx"][cmap[0x4E2D]][0] == 880
+            assert derived["glyf"][cmap[0xC1]].numberOfContours == 2
+        other = prec_service.get(url + "&chars=56FD")
+        assert preview.headers["ETag"] != other.headers["ETag"]
+        assert prec_service.get(url + "&chars=110000").status == 400
+    assert prec_service.get(href).data == original
+
+
+def test_older_catalog_documents_need_only_selected_raster_headers(tmp_path, monkeypatch):
+    from fontalloy_core import quota
+    from fontalloy_core.family_docs import (
+        face_scan_from_json, face_scan_to_json, scan_file_faces,
+    )
+    from fontalloy_core.preview_matrix import plan_preview
+
+    base = synth_font(tmp_path / "base.ttf", family="Latin", codepoints=(0x41,))
+    donor = synth_ttc(tmp_path / "donor.ttc", faces=[
+        dict(family="Han", weight=400, codepoints=(0x4E2D,)),
+        dict(family="Han", weight=700, subfamily="Bold", codepoints=(0x4E2D,)),
+    ])
+    with TTFont(base) as font:
+        font["gasp"] = newTable("gasp")
+        font["gasp"].gaspRange = {65535: 15}
+        font.save(base)
+    recipe = parse_recipe({"base": str(base), "donors": [str(donor)]}, tmp_path)
+
+    def old_scans(path):
+        result = []
+        for scan in scan_file_faces(path):
+            row = face_scan_to_json(scan)
+            del row["raster_profile"], row["hinted"], row["cubic"]
+            result.append(face_scan_from_json(row))
+        return result
+
+    picks = {"base": old_scans(base), "donor-0": old_scans(donor)}
+    runs = []
+    worker = quota.run_worker
+
+    def watch(job):
+        runs.append((job["role"], job["index"]))
+        return worker(job)
+
+    monkeypatch.setattr(quota, "run_worker", watch)
+    for _ in range(2):
+        face = plan_preview(recipe, picks).document()["faces"]["donor-0"]
+        assert face["graft"] == "fractional-65535.15"
+    assert runs == [("raster", 0), ("raster", 0)]
 
 
 def test_width_changes_reuse_measurements_until_the_source_changes(tmp_path, monkeypatch):

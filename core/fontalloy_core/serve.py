@@ -72,6 +72,7 @@ removed before exit.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -1323,25 +1324,7 @@ class _ServeHandler(BaseHTTPRequestHandler):
                 404, f"not a scanned system font face: {target}#{index}"
             )
             return
-        font_path, etag, face_count = source
-        if face_count == 1 and font_path.suffix.lower() not in (".ttc", ".otc"):
-            # A plain font file: the exact bytes off disk, streamed.
-            self._send_font_file(
-                font_path,
-                FONT_CONTENT_TYPES.get(
-                    font_path.suffix.lower().lstrip("."),
-                    "application/octet-stream",
-                ),
-                etag=etag,
-            )
-            return
-        # One face of a collection: the extracted standalone font.
-        try:
-            payload, content_type = extract_face(font_path, face_index)
-        except Exception:
-            self._send_error(404, f"face is no longer readable: {font_path.name}")
-            return
-        self._send_font_bytes(payload, content_type, etag=etag)
+        self._scanned_face(*source, face_index, query)
 
     def _local_scan(self) -> None:
         """``POST /local-fonts`` (ticket #31): paths in, family documents
@@ -1479,7 +1462,15 @@ class _ServeHandler(BaseHTTPRequestHandler):
                 404, f"not a scanned local font face: {target}#{index}"
             )
             return
-        path, etag, face_count = source
+        self._scanned_face(*source, face_index, query)
+
+    def _scanned_face(
+        self, path: Path, etag: str, face_count: int, face_index: int,
+        query: dict[str, list[str]],
+    ) -> None:
+        if "graft" in query:
+            self._graft_preview(path, face_index, etag, query)
+            return
         if face_count == 1 and path.suffix.lower() not in (".ttc", ".otc"):
             # A plain font file: the exact bytes off disk, streamed.
             self._send_font_file(
@@ -1500,6 +1491,32 @@ class _ServeHandler(BaseHTTPRequestHandler):
             self._send_error(404, f"face is no longer readable: {path.name}")
             return
         self._send_font_bytes(payload, content_type, etag=etag)
+
+    def _graft_preview(
+        self, path: Path, index: int, etag: str, query: dict[str, list[str]]
+    ) -> None:
+        """Only reached after the ordinary source and face checks."""
+        from fontalloy_core.preview_raster import parse_chars, parse_profile, prepare_preview
+
+        profile = query["graft"][0]
+        selection = query.get("chars", [""])[0]
+        try:
+            parse_profile(profile)
+            chars = parse_chars(selection)
+        except ValueError:
+            self._send_error(400, "invalid preview raster settings")
+            return
+        key = hashlib.sha256(f"{profile}:{selection}".encode()).hexdigest()
+        with tempfile.TemporaryDirectory(prefix="fontalloy-preview-") as folder:
+            target = Path(folder) / "preview.sfnt"
+            try:
+                ready = prepare_preview(path, index, profile, chars, target)
+            except FontAlloyError:
+                ready = False
+            if not ready:
+                self._send_error(422, f"cannot prepare preview for {path.name}")
+                return
+            self._send_font_file(target, "font/ttf", etag=f"{etag}-graft-{key}")
 
     def _build_detail(self, build_id: str) -> None:
         job = self._find_job(build_id)
@@ -1572,11 +1589,13 @@ class _ServeHandler(BaseHTTPRequestHandler):
                 index = int(query["index"][0])
                 if index < 0:
                     raise ValueError
-                payload, content_type = extract_face(path, index)
-            except Exception:
+            except ValueError:
                 self._send_error(404, f"unknown collection face: {family}/{file}")
                 return
-            self._send_font_bytes(payload, content_type, etag=f"{sha256}-{index}")
+            self._scanned_face(path, f"{sha256}-{index}", 1, index, query)
+            return
+        if "graft" in query:
+            self._graft_preview(path, 0, sha256, query)
             return
         self._send_font_file(
             path,

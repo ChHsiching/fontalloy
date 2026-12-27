@@ -343,6 +343,10 @@ class FaceScan:
     #: The suspected-placeholder codepoints, same run shape (the
     #: grid's placeholder-styled cells — usually one run).
     placeholder_intervals: tuple[tuple[int, int], ...] = ()
+    # None identifies a cached document from before raster metadata.
+    raster_profile: str | None = None
+    hinted: bool = False
+    cubic: bool = False
 
     @property
     def placeholder(self) -> bool:
@@ -409,6 +413,8 @@ def scan_file_faces(path: Path) -> list[FaceScan]:
 
 def _coverage_summary(path: Path, face_index: int) -> dict[str, Any]:
     """The honest coverage numbers of one face of ``path``."""
+    from fontalloy_core.preview_raster import raster_settings
+
     font = TTFont(path, fontNumber=face_index)
     try:
         coverage = face_coverage(font)
@@ -419,6 +425,7 @@ def _coverage_summary(path: Path, face_index: int) -> dict[str, Any]:
             "latin": any(marker in coverage.codepoints for marker in _LATIN_MARKERS),
             "cjk": any(marker in coverage.codepoints for marker in _CJK_MARKERS),
             "glyphs": int(maxp.numGlyphs) if maxp is not None else 0,
+            **raster_settings(font),
             "intervals": runs_of(coverage.codepoints),
             "placeholder_intervals": runs_of(coverage.placeholders),
         }
@@ -623,6 +630,9 @@ def _face_entry(family: str, file: str, sha256: str, scan: FaceScan) -> dict[str
         "style_consistent": scan.info.style_consistent,
         "variable": scan.info.variable,
         "glyphs": scan.glyphs,
+        "raster_profile": scan.raster_profile,
+        "hinted": scan.hinted,
+        "cubic": scan.cubic,
         "coverage": {
             "codepoints": scan.codepoints,
             "placeholders": scan.placeholders,
@@ -700,6 +710,9 @@ def face_scan_to_json(scan: FaceScan) -> dict[str, Any]:
         "latin": scan.latin,
         "cjk": scan.cjk,
         "glyphs": scan.glyphs,
+        "raster_profile": scan.raster_profile,
+        "hinted": scan.hinted,
+        "cubic": scan.cubic,
         "intervals": [[start, end] for start, end in scan.intervals],
         "placeholder_intervals": [
             [start, end] for start, end in scan.placeholder_intervals
@@ -725,6 +738,9 @@ def face_scan_from_json(row: dict[str, Any]) -> FaceScan:
         latin=bool(row["latin"]),
         cjk=bool(row["cjk"]),
         glyphs=int(row["glyphs"]),
+        raster_profile=row.get("raster_profile"),
+        hinted=bool(row.get("hinted")),
+        cubic=bool(row.get("cubic")),
         intervals=tuple((int(a), int(b)) for a, b in row["intervals"]),
         placeholder_intervals=tuple(
             (int(a), int(b)) for a, b in row["placeholder_intervals"]

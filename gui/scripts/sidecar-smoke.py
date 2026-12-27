@@ -33,7 +33,7 @@ from pathlib import Path
 from fontTools.ttLib import TTFont
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # scripts/
-from e2e_fonts import synth_font  # noqa: E402
+from e2e_fonts import synth_cff_donor, synth_font  # noqa: E402
 
 BINARY = Path(sys.argv[1])
 
@@ -67,6 +67,34 @@ def wait_line(child: subprocess.Popen) -> str:
     line = child.stdout.readline().strip()
     assert line.startswith("http://127.0.0.1:"), f"bad startup line: {line!r}"
     return line
+
+
+def check_raster_preview(service: str, root: Path, latin: str) -> None:
+    """Exercise subsetting and conversion inside the frozen worker."""
+    source = root / "preview.otf"
+    synth_cff_donor(source, codepoints=(0x4E2D, 0x56FD))
+
+    def post(endpoint: str, payload: dict) -> dict:
+        request = urllib.request.Request(
+            service + endpoint, data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return json.load(response)
+
+    scan = post("/local-fonts", {"paths": [str(source)]})
+    href = scan["families"][0]["cuts"][0]["faces"][0]["href"]
+    plan = post("/precedence-resolve", {
+        "picks": {"base": latin, "donors": [str(source)]}, "preview": {},
+    })
+    donor = plan["preview"]["faces"]["donor-0"]
+    assert donor["subset"]
+    url = service + href + "&graft=" + donor["graft"] + "&chars=4E2D"
+    with urllib.request.urlopen(url, timeout=60) as response:
+        with TTFont(io.BytesIO(response.read())) as font:
+            assert "glyf" in font and set(font.getBestCmap()) == {0x4E2D}
+    assert source.read_bytes()[:4] == b"OTTO"
+    print("SMOKE RASTER OK: the frozen worker converted the requested CFF glyph")
 
 
 with tempfile.TemporaryDirectory(prefix="sidecar-smoke-") as tmp:
@@ -132,6 +160,7 @@ with tempfile.TemporaryDirectory(prefix="sidecar-smoke-") as tmp:
         han = next(r for r in resolved["runs"] if r["start"] <= 0x4E2D <= r["end"])
         assert han["winner"] == "donor-0"
         assert resolved["preview"]["weight"] == 400
+        check_raster_preview(base, root, picks["base"])
         body = json.dumps({
             **picks, "normalization": grid,
             "output": {"format": "ttf", "family": "ChHsich"},
