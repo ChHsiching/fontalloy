@@ -216,14 +216,16 @@ def _copy_glyph(
                 component.flags &= ~USE_MY_METRICS
         _scale_glyf_glyph(glyph, scale)
         glyph.removeHinting()
-        base["glyf"][out_name] = glyph
+        lsb = otRound(donor_lsb * scale)
     elif "CFF " in donor or "CFF2" in donor:
-        base["glyf"][out_name] = _convert_cff_glyph(donor, name, scale)
+        glyph = _convert_cff_glyph(donor, name, scale)
+        lsb = glyph.xMin
     else:
         raise BuildError(f"donor glyph {name!r} has no graftable outlines (neither glyf nor CFF)")
     if advance is None:
         advance = otRound(donor_advance * scale)
-    base["hmtx"][out_name] = (advance, otRound(donor_lsb * scale))
+    base["glyf"][out_name] = glyph
+    base["hmtx"][out_name] = (advance, lsb)
 
 
 def _scale_glyf_glyph(glyph, scale: float) -> None:
@@ -254,10 +256,12 @@ def _convert_cff_base(base: TTFont, check_cancelled: Callable[[], None]) -> None
     if "CFF " not in base and "CFF2" not in base:
         raise BuildError("base font has no supported outlines (neither glyf nor CFF)")
     glyphs = {}
+    metrics = base["hmtx"]
     for index, name in enumerate(base.getGlyphOrder()):
         if index % _CANCEL_CADENCE == 0:
             check_cancelled()
         glyphs[name] = _convert_cff_glyph(base, name, 1.0)
+        metrics[name] = (metrics[name][0], glyphs[name].xMin)
     for tag in ("CFF ", "CFF2", "VORG"):
         if tag in base:
             del base[tag]
@@ -265,7 +269,7 @@ def _convert_cff_base(base: TTFont, check_cancelled: Callable[[], None]) -> None
     builder = FontBuilder(font=base)
     builder.isTTF = True
     builder.setupMaxp()
-    builder.setupGlyf(glyphs)
+    builder.setupGlyf(glyphs, calcGlyphBounds=False)
     _persist_glyph_names(base)
 
 
@@ -280,7 +284,12 @@ def _convert_cff_glyph(donor: TTFont, name: str, scale: float):
             Transform().scale(scale, scale),
         )
     )
-    return pen.glyph()
+    glyph = pen.glyph()
+    # CFF ink is already positioned relative to the pen origin. TrueType
+    # places its origin at xMin - lsb, where xMin includes off-curve control
+    # points. Reusing the CFF ink bearing would translate a curved glyph.
+    glyph.recalcBounds(None)
+    return glyph
 
 
 def _grow_win_metrics(base: TTFont, grafted_names: Sequence[str]) -> None:

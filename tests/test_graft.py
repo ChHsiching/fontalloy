@@ -21,6 +21,7 @@ from pathlib import Path
 
 import pytest
 from fontTools.pens.boundsPen import BoundsPen
+from fontTools.pens.t2CharStringPen import T2CharStringPen
 from fontTools.ttLib import TTFont
 
 from conftest import (
@@ -184,6 +185,46 @@ class TestCompositeGraft:
         # drawing oracle): donor (70, 70, 470, 420) * 1.2.
         out_bounds = _bounds(out, out_cmap[0x4E09])
         assert out_bounds == (84, 84, 564, 504)
+
+
+@pytest.mark.parametrize("cff_base", [True, False])
+def test_cff_curve_control_point_does_not_move_the_ink(tmp_path, cff_base):
+    cff = synth_cff_font(tmp_path / "input.otf", family="Curve")
+    with TTFont(cff) as font:
+        # The cubic has its leftmost ink at x=30. Its equivalent
+        # quadratic has an off-curve control point at x=-240.
+        name = font.getBestCmap()[0x4E2D]
+        strings = font["CFF "].cff.topDictIndex[0].CharStrings
+        original = strings[name]
+        pen = T2CharStringPen(600, None)
+        pen.moveTo((300, 0))
+        pen.curveTo((-60, 200), (-60, 400), (300, 600))
+        pen.lineTo((500, 600))
+        pen.lineTo((500, 0))
+        pen.closePath()
+        strings[name] = pen.getCharString(
+            private=original.private, globalSubrs=original.globalSubrs
+        )
+        font["hmtx"][name] = (600, 30)
+        if cff_base:
+            for table in font["cmap"].tables:
+                table.cmap[0x48] = name
+        curve = tmp_path / "curve.otf"
+        font.save(curve)
+
+    latin = synth_font(
+        tmp_path / "latin.ttf", family="Latin", codepoints=(0x41, 0x48), upem=2000
+    )
+    base, donor = (curve, latin) if cff_base else (latin, curve)
+    recipe = tmp_path / "recipe.yaml"
+    recipe.write_text(f"base: {base.name}\ndonors: [{donor.name}]\n", encoding="utf-8")
+    result = build(recipe, tmp_path / "out.ttf")
+    scale = 1 if cff_base else 2
+    with TTFont(curve) as src, TTFont(result.font_path) as out:
+        output = out.getBestCmap()[0x4E2D]
+        assert _bounds(src, name) == (30, 0, 500, 600)
+        assert _bounds(out, output) == (30 * scale, 0, 500 * scale, 600 * scale)
+        assert out["hmtx"][output] == (600 * scale, out["glyf"][output].xMin)
 
 
 @pytest.mark.parametrize("graft", [False, True])
