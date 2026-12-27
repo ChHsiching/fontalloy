@@ -227,9 +227,14 @@ export function mountCharPopup(): CharPopup {
 
   const refresh = (next: CharPopupFacts): void => {
     if (facts === null) return; // nothing open to refresh
+    // Keyboard navigation can change the cursor without an outside click.
+    if (!anchorCell?.isConnected || facts.code !== next.code) {
+      close();
+      return;
+    }
     facts = next;
     render(next);
-    if (anchorCell?.isConnected) fitPopup(popup, anchorCell.getBoundingClientRect());
+    fitPopup(popup, anchorCell.getBoundingClientRect());
   };
 
   baseBtn.addEventListener("click", () => {

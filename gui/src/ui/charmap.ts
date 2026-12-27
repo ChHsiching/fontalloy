@@ -772,9 +772,8 @@ let livePageSize = CELLS_PER_PAGE;
  */
 export function locateQuery(raw: string): void {
   const text = raw.trim();
-  const cp =
-    parseCodepointInput(text) ??
-    ([...text].length === 1 ? text.codePointAt(0) ?? null : null);
+  // A single letter or digit is the literal glyph, including A–F and 0–9.
+  const cp = [...text].length === 1 ? text.codePointAt(0)! : parseCodepointInput(text);
   if (cp === null) return;
   const block = ALL_BLOCKS.find((b) => cp >= b.start && cp <= b.end);
   let categoryId = ALL_CATEGORY_ID;
@@ -846,6 +845,7 @@ export function mountCharmap(root: HTMLElement): void {
   });
   const charPopup = mountCharPopup();
   const grid: CharGrid = mountCharGrid(gridHost);
+  grid.el.addEventListener("scroll", charPopup.close);
   activeGrid = grid;
 
   /**

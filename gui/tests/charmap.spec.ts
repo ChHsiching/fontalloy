@@ -127,6 +127,44 @@ test.describe("character map", () => {
     }
   });
 
+  test("both locate fields treat a single hex digit as a character", async ({ page }) => {
+    const cursor = page.locator(".charmap-grid .kit-cell.cur");
+    const top = page.locator(".kit-modebar [data-role='goto']");
+    const row = page.locator(".kit-toolrow [data-role='locate']");
+    for (const input of [top, row]) {
+      for (const [query, wanted] of [
+        ["A", "A"], ["f", "f"], ["0", "0"], ["9", "9"], ["永", "永"],
+        ["0x0041", "A"], ["4E2D", "中"], ["U+0030", "0"],
+      ] as const) {
+        await input.fill(query);
+        await input.press("Enter");
+        await expect(cursor).toHaveAttribute("data-cp", label(wanted.codePointAt(0)!));
+        await expect(cursor).toBeInViewport({ ratio: 0.98 });
+      }
+    }
+  });
+
+  test("keyboard locate and scrolling dismiss details for the previous cell", async ({ page }) => {
+    const input = page.locator(".kit-modebar [data-role='goto']");
+    const popup = page.getByRole("dialog", { name: "字符详情" });
+    const cursor = page.locator(".charmap-grid .kit-cell.cur");
+    for (const ch of ["永", "g", "永"]) {
+      // Keyboard focus can move without a pointerdown outside the dialog.
+      await input.fill(ch);
+      await input.press("Enter");
+      const cp = label(ch.codePointAt(0)!);
+      await expect(cursor).toHaveAttribute("data-cp", cp);
+      await expect(cursor).toBeInViewport({ ratio: 0.98 });
+      await expect(popup).toBeHidden();
+      await pointerClick(page, cursor);
+      await expect(popup).toContainText(cp);
+      await expect(popup).toBeVisible();
+    }
+    await page.locator(".charmap-grid .kit-cell").first().scrollIntoViewIfNeeded();
+    await expect(cursor).not.toBeInViewport();
+    await expect(popup).toBeHidden();
+  });
+
   test("opening one character leaves the other cells untouched", async ({ page }) => {
     const grid = page.locator(".charmap-grid .kit-grid");
     const first = grid.locator(".kit-cell").first();
