@@ -1732,6 +1732,15 @@ def _health_document(state: ServeState) -> dict[str, Any]:
     }
 
 
+# Windows can allocate ports in the registered range when binding port 0.
+# Browser fetch (and Node's fetch) rejects these even on loopback.
+# https://fetch.spec.whatwg.org/#port-blocking (non-privileged ports)
+_FETCH_BLOCKED_PORTS = frozenset({
+    1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566,
+    6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+})
+
+
 def make_serve_server(options: ServeOptions) -> _ServeHTTPServer:
     """Bind the service on 127.0.0.1 and return the ready server.
 
@@ -1740,7 +1749,12 @@ def make_serve_server(options: ServeOptions) -> _ServeHTTPServer:
     shuts down through :func:`run_serve`'s lifecycle.
     """
     state = ServeState(options, port=options.port, recipe_root=Path.cwd())
-    return _ServeHTTPServer(options, state)
+    for _ in range(16):
+        server = _ServeHTTPServer(options, state)
+        if options.port or (state.port >= 1024 and state.port not in _FETCH_BLOCKED_PORTS):
+            return server
+        server.server_close()
+    raise OSError("could not allocate a browser-accessible loopback port")
 
 
 def _watch_stdin(stop: threading.Event) -> None:

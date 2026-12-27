@@ -41,6 +41,27 @@ from conftest import (  # noqa: F401
 from fontalloy_core import serve as fontalloy_core_serve
 from test_cli_assets import FAKE_OFL, entry, write_manifest
 
+
+def test_ephemeral_port_skips_browser_blocked_ports(monkeypatch, tmp_path):
+    module = fontalloy_core_serve
+    original = module._ServeHTTPServer.server_bind
+    bindings = []
+
+    def bind(server):
+        original(server)
+        bindings.append(server.socket)
+        # Simulate an OS assigning X11's port. No actual connection to
+        # port 6000 or a fixed listen address is needed.
+        if len(bindings) == 1:
+            server.server_address = ("127.0.0.1", 6000)
+
+    monkeypatch.setattr(module._ServeHTTPServer, "server_bind", bind)
+    with module.make_serve_server(module.ServeOptions(port=0, font_dirs=(tmp_path,))) as server:
+        assert server.state.port != 6000
+        assert server.state.port == server.socket.getsockname()[1]
+        assert bindings[0].fileno() == -1
+
+
 #: The one origin the shared service allows — every CORS test plays
 #: against it (allowed) and against everything else (disallowed).
 ALLOWED_ORIGIN = "http://webapp.example"
