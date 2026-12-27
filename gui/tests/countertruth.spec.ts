@@ -225,7 +225,8 @@ test.describe("status-bar counters vs fontTools ground truth", () => {
     collectJsErrors(page, jsErrors);
   });
 
-  test.afterEach(async () => {
+  test.afterEach(async ({ page }) => {
+    await page.close();
     for (const dispose of bootDisposers.splice(0)) {
       await dispose();
     }
@@ -300,6 +301,32 @@ test.describe("status-bar counters vs fontTools ground truth", () => {
     return { en, cjk };
   }
 
+  // Coverage settles before the service has built the paired preview.
+  // Exercise an actual winner and its leading face before shutting it down.
+  async function assertPreview(page: Page, picks: "en" | "cjk" | "pair"): Promise<void> {
+    const en = picks === "en";
+    const cp = en ? "U+0041" : "U+4E2D";
+    const goto = page.locator(".kit-modebar [data-role='goto']");
+    await goto.fill(cp);
+    await goto.press("Enter");
+    const cell = page.locator(`.kit-cell.cur[data-cp='${cp}']`);
+    await expect(cell).toHaveAttribute("data-winner", en ? "base" : "donor-0", { timeout: 60_000 });
+    const ink = cell.locator(".ch");
+    await expect(ink).toHaveText(en ? "A" : "中");
+    if (picks === "pair") await expect(ink).toHaveCSS("font-family", / Preview /);
+    await expect.poll(() => ink.evaluate(async (el) => {
+      const css = getComputedStyle(el);
+      const primary = css.fontFamily.split(",")[0]!;
+      const font = `${css.fontStyle} ${css.fontWeight} ${css.fontSize} ${primary}`;
+      const char = el.textContent!;
+      if (!document.fonts.check(font, char)) return false;
+      const faces = await document.fonts.load(font, char);
+      return faces.length > 0 && faces.every((face) => face.status === "loaded");
+    }), { timeout: 60_000 }).toBe(true);
+    await waitForFontsReady(page);
+    await expect(page.locator(".statsbar [role='alert']")).toBeHidden();
+  }
+
   test("a lone EN pick: every counter equals the ground truth", async ({
     page,
   }) => {
@@ -312,6 +339,7 @@ test.describe("status-bar counters vs fontTools ground truth", () => {
 
     await pickCatalogFont(page, "en", en.display);
     await assertCounters(page, truth);
+    await assertPreview(page, "en");
   });
 
   test("a lone CJK pick: every counter equals the ground truth", async ({
@@ -324,6 +352,7 @@ test.describe("status-bar counters vs fontTools ground truth", () => {
 
     await pickCatalogFont(page, "cjk", cjk.display);
     await assertCounters(page, truth);
+    await assertPreview(page, "cjk");
   });
 
   test("the pair: the union and both region arms equal the ground truth", async ({
@@ -337,5 +366,6 @@ test.describe("status-bar counters vs fontTools ground truth", () => {
     await pickCatalogFont(page, "en", en.display);
     await pickCatalogFont(page, "cjk", cjk.display);
     await assertCounters(page, truth);
+    await assertPreview(page, "pair");
   });
 });
