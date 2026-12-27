@@ -135,7 +135,7 @@ function textProps(
   return {
     customText: store.get().customPreview || undefined,
     glyphStyle: (ch) => doc && doc.preview
-      ? glyphStyle(doc, lookupEntry(doc, ch.codePointAt(0)!), true)
+      ? glyphStyle(doc, lookupEntry(doc, ch.codePointAt(0)!))
       : undefined,
     resolveFont: (ch) => {
       const cp = ch.codePointAt(0)!;

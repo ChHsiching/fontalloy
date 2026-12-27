@@ -7,6 +7,7 @@ import {
   generateBigTtc,
   generateFamily,
   generateFonts,
+  generateKaiDonor,
   generateTtc,
   generateVfFace,
   generateWeightedFace,
@@ -247,6 +248,68 @@ test.describe("preview and output use the same picked faces", () => {
       expect(preview, `preview at ${size}px`).toBeCloseTo(output, 1);
     }
     expect([gridSizing, detailSizing]).toEqual(["none", "none"]);
+  });
+
+  test("the grid and popup keep the ink in place when the saved TTF opens alone", async ({ page }) => {
+    test.setTimeout(60_000);
+    const donor = await generateKaiDonor(root);
+    await upload(page, "en", service.baseFont);
+    await upload(page, "cjk", donor);
+    const row = page.locator(".settings-rows [data-setting='baseline']");
+    await pointerClick(page, row.locator(".kit-csel"));
+    await pointerClick(page, row.locator(".kit-cso[data-value='grid']"));
+
+    // Read actual painted ink. Checking the size of the enclosing box
+    // misses a shifted baseline or an incorrect advance inside the box.
+    const capture = async () => {
+      const locate = page.locator(".kit-modebar [data-role='goto']");
+      await locate.fill("中");
+      await locate.press("Enter");
+      const cell = page.locator('.charmap-grid [data-cp="U+4E2D"][data-winner="donor-0"]');
+      await pointerClick(page, cell);
+      const popup = page.locator("[data-role='char-glyph']");
+      await expect(popup).toHaveText("中");
+      await page.mouse.move(0, 0);
+      await waitForFontsReady(page);
+      const ink = async (target: typeof cell) => {
+        const png = await target.screenshot({ animations: "disabled" });
+        return page.evaluate(async (encoded) => {
+          const bytes = Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
+          const image = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
+          const { width: w, height: h } = image;
+          const ctx = new OffscreenCanvas(w, h).getContext("2d")!;
+          ctx.drawImage(image, 0, 0);
+          image.close();
+          const pixels = ctx.getImageData(0, 0, w, h).data;
+          let mass = 0, left = 0, top = 0;
+          // Ignore the selection border and the cell's rounded corners.
+          for (let y = 6; y < h - 6; y++) for (let x = 6; x < w - 6; x++) {
+            const darkness = 1 - pixels[4 * (y * w + x) + 1]! / 255;
+            if (darkness < 0.15) continue;
+            mass += darkness;
+            left += darkness * (x - w / 2);
+            top += darkness * (y - h / 2);
+          }
+          return { x: left / mass, y: top / mass, mass };
+        }, png.toString("base64"));
+      };
+      const samples = { cell: await ink(cell), popup: await ink(popup) };
+      await page.keyboard.press("Escape");
+      return samples;
+    };
+
+    const preview = await capture();
+    await build(page, "ttf");
+    await page.reload();
+    await upload(page, "cjk", saved[0]!);
+    const reopened = await capture();
+    for (const view of ["cell", "popup"] as const) {
+      const a = preview[view], b = reopened[view];
+      expect(a.mass, view).toBeGreaterThan(20);
+      expect(Math.abs(a.x - b.x), view + " horizontal shift").toBeLessThan(1);
+      expect(Math.abs(a.y - b.y), view + " vertical shift").toBeLessThan(1);
+      expect(Math.abs(a.mass / b.mass - 1), view + " ink area").toBeLessThan(0.1);
+    }
   });
 
   test("the live terminal agrees with the advances of the saved font", async ({ page }) => {

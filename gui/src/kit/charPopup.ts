@@ -101,6 +101,9 @@ export function mountCharPopup(): CharPopup {
   const glyph = document.createElement("div");
   glyph.className = "kit-pop-glyph";
   glyph.dataset.role = "char-glyph";
+  const ink = document.createElement("span");
+  ink.className = "ch";
+  glyph.append(ink);
 
   // The code line is a flex row (round 20): the mono code text first,
   // the classification qualifier tag flush right, wrapping whole to
@@ -166,7 +169,7 @@ export function mountCharPopup(): CharPopup {
   };
 
   const render = (next: CharPopupFacts): void => {
-    glyph.textContent = next.glyph;
+    ink.textContent = next.glyph;
     codeText.textContent = next.code;
     // The classification tag paints only when there is one (the same
     // explicit-display discipline as the note line — an empty chip
@@ -180,9 +183,8 @@ export function mountCharPopup(): CharPopup {
     // (both lines are hidden-by-default in kit.css) and the copy
     // would never render — round 11, owner item 8.
     note.style.display = next.note ? "block" : "none";
-    glyph.style.fontWeight = next.glyphStyle?.fontWeight ?? "";
-    glyph.style.fontStyle = next.glyphStyle?.fontStyle ?? "";
-    glyph.style.scale = next.glyphStyle?.scale ?? "";
+    ink.removeAttribute("style");
+    if (next.glyphStyle) Object.assign(ink.style, next.glyphStyle);
     if (next.missing || !next.glyphFamily) {
       glyph.style.fontFamily = "'Microsoft YaHei',serif";
       // The missing treatment stays a DISTINCT tier below a covered

@@ -99,39 +99,37 @@ export function previewPicks(): PickRefs {
   return { ...picks, base: supply(picks.base, "base"), donor: supply(picks.donor, "donor-0") };
 }
 
-// Cells share the same immutable face settings across selection changes.
-// Text advances, by contrast, are per run.
-const cellStyles = new WeakMap<object, Partial<CSSStyleDeclaration>>();
+// A face has one style in plain mode. Normalized runs also distinguish
+// narrow and wide advances. Share those styles across all preview surfaces.
+type GlyphStyle = Partial<CSSStyleDeclaration>;
+const faceStyles = new WeakMap<object, Map<number | undefined, GlyphStyle>>();
 
 /** A donor's ink scales relative to its em. Its advance uses the base em. */
 export function glyphStyle(
   doc: PrecedenceDocument | null,
   run: PrecedenceRun | null,
-  inText = false,
-): Partial<CSSStyleDeclaration> | undefined {
+): GlyphStyle | undefined {
   if (!run) return;
   const face = doc?.preview?.faces[run.winner];
   if (!face) return;
-  if (!inText) {
-    const cached = cellStyles.get(face);
-    if (cached) return cached;
-  }
+  const styles = faceStyles.get(face) ?? new Map<number | undefined, GlyphStyle>();
+  const cached = styles.get(run.advance_em);
+  if (cached) return cached;
   // Pin even regular weight. Inherited heading styles could otherwise
   // select a source face that the output matrix excludes.
-  const style: Partial<CSSStyleDeclaration> = {
+  const style: GlyphStyle = {
     fontWeight: String(face.weight),
     fontStyle: face.italic ? "italic" : "normal",
     fontSynthesis: "none",
   };
-  if (inText && run.advance_em !== undefined) {
+  if (run.advance_em !== undefined) {
     style.display = "inline-block";
     style.width = `${run.advance_em / face.scale}em`;
     style.fontSize = `${face.scale}em`;
     style.textAlign = "left";
-  } else if (!inText && face.scale !== 1) {
-    style.scale = String(face.scale);
   }
-  if (!inText) cellStyles.set(face, style);
+  styles.set(run.advance_em, style);
+  faceStyles.set(face, styles);
   return style;
 }
 

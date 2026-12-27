@@ -474,8 +474,11 @@
  * so no border ever rendered there — the validated look has no divider
  * (round 4 audit). */
 .kit-pop .kit-pop-glyph {
-  font-size: 44px;
-  text-align: center;
+  --glyph-size: 44px;
+  font-size: var(--glyph-size);
+  display: flex;
+  align-items: center;
+  justify-content: center;
   padding: 4px 0 8px;
   margin-bottom: 8px;
 }
@@ -1866,6 +1869,7 @@
 }
 
 .kit-grid {
+  --glyph-size: calc(var(--cell, 40px) * 0.44);
   display: grid;
   gap: 3px;
   align-content: start;
@@ -1902,7 +1906,7 @@
   background: var(--sf);
   border: 1px solid var(--ln);
   border-radius: 8px;
-  font-size: calc(var(--cell, 40px) * 0.44);
+  font-size: var(--glyph-size);
   user-select: none;
   min-width: 0;
   overflow: hidden;
@@ -1995,12 +1999,29 @@
 }
 
 .kit-cell.hascp {
+  --glyph-size: calc(var(--cell, 40px) * 0.3);
   flex-direction: column;
   gap: 1px;
 }
 
-.kit-cell.hascp .ch {
-  font-size: calc(var(--cell, 40px) * 0.3);
+/* Center the output advance, including any width reserved by the grid.
+   Anchor single glyphs to the same baseline even when their source fonts
+   have different line metrics. The 1.5 em frame centers the CJK em box
+   from -0.12 to 0.88 em (ADR-0003), using the unscaled output em. */
+.kit-cell .ch,
+.kit-pop-glyph .ch {
+  height: calc(1.5 * var(--glyph-size));
+  flex: none;
+  line-height: 0;
+  white-space: pre;
+  text-rendering: geometricPrecision;
+}
+
+.kit-cell .ch::before,
+.kit-pop-glyph .ch::before {
+  content: "";
+  display: inline-block;
+  height: calc((0.75 + 0.38) * var(--glyph-size));
 }
 
 .kit-cell .cp {

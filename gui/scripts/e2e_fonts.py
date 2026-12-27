@@ -394,6 +394,7 @@ def synth_style_face(
     lean: int,
     codepoints: tuple[int, ...],
     height_base: int = 300,
+    ascent: int = 800,
 ) -> None:
     """Write one face of the round-29 style-parity fixtures.
 
@@ -419,11 +420,11 @@ def synth_style_face(
     builder.setupCharacterMap({cp: f"uni{cp:04X}" for cp in codepoints})
     builder.setupGlyf(glyphs)
     builder.setupHorizontalMetrics(metrics)
-    builder.setupHorizontalHeader(ascent=800, descent=-200)
+    builder.setupHorizontalHeader(ascent=ascent, descent=-200)
     builder.setupOS2(
-        sTypoAscender=800,
+        sTypoAscender=ascent,
         sTypoDescender=-200,
-        usWinAscent=900,
+        usWinAscent=ascent + 100,
         usWinDescent=300,
         usWeightClass=weight,
     )
@@ -497,6 +498,9 @@ def synth_kai_donor(outdir: Path, *, family: str, stem: str) -> Path:
         lean=-80,
         codepoints=KAI_CODEPOINTS,
         height_base=450,
+        # A donor with taller line metrics exposes previews that center
+        # each source's line box instead of sharing the output baseline.
+        ascent=1050,
     )
     return path
 
