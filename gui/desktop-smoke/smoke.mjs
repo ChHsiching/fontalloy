@@ -48,6 +48,53 @@ async function pick(browser, role, path) {
   await field.waitForDisplayed({ ...wait, reverse: true });
 }
 
+// Exercise the actual grid and popup at their native sizes. A correct
+// terminal does not guarantee that the other views selected the same face.
+async function inspectCells(browser, label, alone) {
+  const result = [];
+  const input = browser.$('[data-role="goto"]');
+  for (const code of ["0041", "0067", "0030", "4E2D", "6587", "6C38", "3001"]) {
+    const cp = "U+" + code;
+    const ch = String.fromCodePoint(parseInt(code, 16));
+    const latin = code.startsWith("00");
+    const expected = alone ? "ChHsich" : latin ? "JetBrainsMono Nerd Font" : "Maple Mono NF CN Preview ";
+    const source = latin && !alone ? "base" : "donor-0";
+    await input.click();
+    await input.setValue(cp);
+    await input.addValue("\uE007");
+    const selector = '.charmap-grid .kit-cell.cur[data-cp="' + cp + '"][data-winner="' + source + '"]';
+    const cell = browser.$(selector);
+    const samples = [];
+    for (const part of ["grid", "detail"]) {
+      if (part === "detail") await cell.click();
+      const box = part === "grid" ? selector : '[data-role="char-glyph"]';
+      const size = part === "grid" ? "17.6px" : "44px";
+      await browser.waitUntil(() => browser.execute((box, ch, size, expected) => {
+        const el = document.querySelector(box + " .ch");
+        if (!el || el.textContent !== ch) return false;
+        const r = el.getBoundingClientRect();
+        if (!r.width || !r.height || r.top < 0 || r.bottom > innerHeight) return false;
+        const style = getComputedStyle(el);
+        const clean = family => family.replace(/["']/g, "");
+        const family = clean(style.fontFamily.split(",")[0]);
+        return family.startsWith(expected) && style.fontSize === size
+          && style.fontWeight === "400" && style.fontStyle === "normal"
+          && Array.from(document.fonts).some(face => clean(face.family) === family
+            && face.status === "loaded" && face.weight === "400" && face.style === "normal")
+          && !document.getAnimations().some(a => a.playState === "running" &&
+            a.effect?.target?.contains(el));
+      }, box, ch, size, expected), { ...wait, timeoutMsg: cp + " did not render in " + part });
+      const image = await browser.$(box).saveScreenshot(join(output, label + "-" + part + "-" + code + ".png"));
+      assert.ok(image.length > 100, cp + " " + part + " screenshot missing");
+      samples.push(image);
+    }
+    console.log("Captured", label, cp, expected, samples.map(b => b.length));
+    result.push({ cp, samples });
+  }
+  await input.click();
+  return result;
+}
+
 async function inspect(browser, alone) {
   await browser.$(".kit-modebar button[data-value='scene']").click();
   // A loaded original donor alone is insufficient. The paired terminal
@@ -136,6 +183,7 @@ async function exercise(profile, target, alone) {
     await pick(browser, "cjk", alone ? target : chinese);
     await notice.waitForDisplayed({ ...wait, reverse: true });
     await browser.waitUntil(async () => await build.getAttribute("aria-disabled") === String(alone), wait);
+    const cells = await inspectCells(browser, label, alone);
     const sample = await inspect(browser, alone);
     console.log(label, sample.map(({ pixels, ...entry }) => entry));
     await browser.saveScreenshot(join(output, label + ".png"));
@@ -150,7 +198,7 @@ async function exercise(profile, target, alone) {
       console.log("Saved", target);
     }
     await closeWindow(browser, profile);
-    return { sample, terminal };
+    return { sample, terminal, cells };
   } catch (error) {
     await browser.saveScreenshot(join(output, label + "-failure.png")).catch(() => {});
     throw error;
@@ -175,6 +223,17 @@ for (let i = 0; i < probes.length; i++) {
     assert.ok(image === reopened[j], before.cp + " changed between " + from + " and " + to);
   }
 }
+for (const run of [pair, saved]) {
+  for (const part of [0, 1]) {
+    assert.equal(new Set(run.cells.map(value => value.samples[part].toString("base64"))).size, run.cells.length);
+  }
+}
+for (const [i, { cp, samples }] of pair.cells.entries()) {
+  assert.equal(saved.cells[i].cp, cp);
+  assert.ok(samples[0].equals(saved.cells[i].samples[0]), cp + " changed in the grid");
+  assert.ok(samples[1].equals(saved.cells[i].samples[1]), cp + " changed in details");
+}
+console.log("Matched the live grid and popup for all seven characters.");
 assert.ok(pair.terminal.equals(saved.terminal), "The live terminal changed on reopen");
 await writeFile(join(output, "target.txt"), target + "\n");
 console.log("The packaged terminal and the isolated saved font match.");
