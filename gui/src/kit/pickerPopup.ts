@@ -386,6 +386,9 @@ export function mountPickerPopup(
     if (delta !== 0) scrollArea.scrollTop += delta;
   };
 
+  // A progress tick or a new selection can change a single row. Keep
+  // the other buttons in place, including the one under the pointer.
+  const rowKeys: string[] = [];
   const renderRows = (): void => {
     const selectedId = props.selectedId;
     const matches = props.fonts.filter(
@@ -395,27 +398,24 @@ export function mountPickerPopup(
         f.id.toLowerCase().includes(query) ||
         (f.keywords?.toLowerCase().includes(query) ?? false),
     );
-    // Node persistence, rows edition: rebuild the row list only when
-    // what it SHOWS changed (same guard as the header). Store patches
-    // that do not touch this popup's rows then cannot churn the nodes
-    // under a cursor.
-    const signature = JSON.stringify([
-      query,
-      selectedId,
-      matches.map((f) => [
-        f.id,
-        f.name,
-        f.family ?? null,
-        f.meta ?? null,
-        f.disabled ?? false,
-        f.note ?? null,
-        f.chips ?? null,
-      ]),
-    ]);
-    if (scrollArea.dataset.signature === signature) return;
-    scrollArea.dataset.signature = signature;
-    const fragment = document.createDocumentFragment();
-    for (const font of matches) {
+    if (matches.length === 0) {
+      rowKeys.length = 0;
+      const empty = document.createElement("div");
+      empty.className = "kit-gempty";
+      empty.textContent =
+        query && searchInput ? `没有匹配“${searchInput.value.trim()}”的字体` : (props.emptyText ?? "暂无字体");
+      scrollArea.replaceChildren(empty);
+      return;
+    }
+    rowKeys.length = matches.length;
+    while (scrollArea.childElementCount > matches.length) scrollArea.lastElementChild!.remove();
+    for (const [index, font] of matches.entries()) {
+      const key = JSON.stringify([
+        font.id, font.name, font.family, font.meta, font.disabled,
+        font.error, font.note, font.chips, font.id === selectedId,
+      ]);
+      if (rowKeys[index] === key) continue;
+      rowKeys[index] = key;
       const row = document.createElement("button");
       row.type = "button";
       row.className =
@@ -493,16 +493,10 @@ export function mountPickerPopup(
         // progress on a zombie popup (the r31v3 owner item 3).
         if (props.onPick(font.id) !== "keep-open") close();
       });
-      fragment.appendChild(row);
+      const current = scrollArea.children[index];
+      if (current) current.replaceWith(row);
+      else scrollArea.appendChild(row);
     }
-    if (matches.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "kit-gempty";
-      empty.textContent =
-        query && searchInput ? `没有匹配“${searchInput.value.trim()}”的字体` : (props.emptyText ?? "暂无字体");
-      fragment.appendChild(empty);
-    }
-    scrollArea.replaceChildren(fragment);
   };
 
   /** Sync the note/error status lines and the footer action. */

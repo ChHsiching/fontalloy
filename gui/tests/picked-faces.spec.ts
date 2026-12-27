@@ -171,6 +171,7 @@ test.describe("preview and output use the same picked faces", () => {
     await expect(cell).toHaveAttribute("aria-disabled", "true");
     await expect(cell).not.toHaveAttribute("data-winner", /.+/);
     await expect(cell.locator(".cp")).toHaveText("0052");
+    const label = await cell.locator(".cp").elementHandle();
     expect(await glyph.evaluate((el) => el.style.fontWeight)).toBe("");
 
     await upload(page, "en", service.baseFont);
@@ -178,6 +179,9 @@ test.describe("preview and output use the same picked faces", () => {
     await expect(cell).not.toHaveAttribute("aria-disabled", "true");
     await expect(cell.locator(".cp")).toHaveCount(0);
     expect(await cell.evaluate((el, first) => el === first, original)).toBe(true);
+    await upload(page, "en", service.donorFont);
+    await expect(cell.locator(".cp")).toHaveText("0052");
+    expect(await cell.locator(".cp").evaluate((el, first) => el === first, label)).toBe(true);
     // A pointer can cross a cell. A font change must not animate the whole page.
     expect(await animations.evaluate((cells) => cells.size)).toBeLessThan(10);
     await animations.dispose();

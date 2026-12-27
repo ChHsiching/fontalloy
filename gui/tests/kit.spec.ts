@@ -362,6 +362,14 @@ test.describe("kit demo page", () => {
     await expect(maple.locator(".kit-chk")).toBeVisible();
     const unselected = rows.filter({ hasText: "Noto Sans SC" });
     await expect(unselected).toHaveAttribute("aria-pressed", "false");
+    const unchanged = rows.filter({ hasText: "LXGW WenKai" });
+    const original = await unchanged.elementHandle();
+    await pointerClick(page, unselected);
+    await expect(popup).toBeHidden();
+    await pointerClick(page, page.locator('[data-role="picker-cjk"] .kit-hd'));
+    await expect(unselected).toHaveAttribute("aria-pressed", "true");
+    await expect(maple.locator(".kit-chk")).toHaveCount(0);
+    expect(await unchanged.evaluate((row, first) => row === first, original)).toBe(true);
   });
 
   test("picker search filters rows; the popup node survives the re-render", async ({

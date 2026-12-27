@@ -107,6 +107,10 @@ export function gridCell(props: GridCellProps): HTMLElement {
   return cell;
 }
 
+// A cell keeps its codepoint for its lifetime. Reuse its label when
+// switching between missing and covered or toggling codepoint mode.
+const labels = new WeakMap<HTMLElement, HTMLElement>();
+
 /** Refresh a cell in place only while it represents the same codepoint. */
 function paintCell(
   cell: HTMLElement,
@@ -160,9 +164,13 @@ function paintCell(
   const label = glyph.nextElementSibling;
   if (!showCp) label?.remove();
   if (showCp && !label) {
-    const cp = document.createElement("span");
-    cp.className = "cp";
-    cp.textContent = (data.cp ?? formatCodepoint(data.ch)).replace(/^U\+/, "");
+    let cp = labels.get(cell);
+    if (!cp) {
+      cp = document.createElement("span");
+      cp.className = "cp";
+      cp.textContent = (data.cp ?? formatCodepoint(data.ch)).replace(/^U\+/, "");
+      labels.set(cell, cp);
+    }
     cell.appendChild(cp);
   }
 }
