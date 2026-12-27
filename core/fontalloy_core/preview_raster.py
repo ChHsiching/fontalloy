@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+from collections import OrderedDict
 from pathlib import Path
 from threading import Lock
 from typing import Any
@@ -53,11 +55,14 @@ def raster_profile(font: TTFont) -> str:
 
 
 _STRIKES = ("EBLC", "EBDT", "EBSC", "CBLC", "CBDT", "sbix")
+_PROGRAMS = ("fpgm", "prep", "cvt ")
 
 
 def has_hints(font: TTFont) -> bool:
-    return bool(getattr(font.get("maxp"), "maxSizeOfInstructions", 0)) or any(
-        name in font for name in _STRIKES
+    return (
+        "prep" in font
+        or bool(getattr(font.get("maxp"), "maxSizeOfInstructions", 0))
+        or any(name in font for name in _STRIKES)
     )
 
 
@@ -85,6 +90,31 @@ def parse_chars(chars: str) -> list[int]:
 
 
 PreviewSize = tuple[int, float, AdvanceGrid | None]
+PreviewSource = tuple[str, int, int, int]
+
+
+class PreviewBases:
+    """Keep only stamped face references from this service's selected slots."""
+
+    def __init__(self) -> None:
+        self._sources: OrderedDict[str, PreviewSource] = OrderedDict()
+        self._lock = Lock()
+
+    def bind(self, source: PreviewSource) -> str:
+        key = hashlib.sha256(repr(source).encode()).hexdigest()
+        with self._lock:
+            self._sources[key] = source
+            self._sources.move_to_end(key)
+            if len(self._sources) > 128:
+                self._sources.popitem(last=False)
+        return key
+
+    def resolve(self, key: str) -> PreviewSource:
+        with self._lock:
+            if key not in self._sources:
+                raise ValueError("unknown preview base")
+            self._sources.move_to_end(key)
+            return self._sources[key]
 
 
 def parse_size(em: str, scale: str, chars: list[int], grid: str = "") -> PreviewSize | None:
@@ -124,6 +154,28 @@ def _preview_source(job: dict[str, Any]) -> TTFont:
     ).font
 
 
+def _use_base_program(font: TTFont, source: PreviewSource) -> None:
+    # Even an unhinted glyph runs under the container's size program
+    # (including scan conversion). Never borrow a base glyph's instructions.
+    path, index, mtime_ns, size = source
+    stat = Path(path).stat()
+    if (stat.st_mtime_ns, stat.st_size) != (mtime_ns, size):
+        raise ValueError("preview base changed")
+    with TTFont(path, fontNumber=index, lazy=True) as base:
+        if base["head"].unitsPerEm != font["head"].unitsPerEm:
+            raise ValueError("preview em does not match base")
+        if "prep" not in base:
+            return
+        for tag in _PROGRAMS:
+            if tag in base:
+                font[tag] = base[tag]
+        for limit in (
+            "maxZones", "maxTwilightPoints", "maxStorage", "maxFunctionDefs",
+            "maxInstructionDefs", "maxStackElements",
+        ):
+            setattr(font["maxp"], limit, getattr(base["maxp"], limit))
+
+
 def write_preview(job: dict[str, Any]) -> None:
     """Apply the output's raster settings to the paired preview only."""
     with _preview_source(job) as source:
@@ -147,9 +199,11 @@ def write_preview(job: dict[str, Any]) -> None:
             font["glyf"].removeHinting()
         font.flavor = None
         font.recalcTimestamp = False
-        for tag in (*_STRIKES, "hdmx", "LTSH", "VDMX", "DSIG", "gasp"):
+        for tag in (*_STRIKES, *_PROGRAMS, "cvar", "hdmx", "LTSH", "VDMX", "DSIG", "gasp"):
             if tag in font:
                 del font[tag]
+        if job.get("base"):
+            _use_base_program(font, job["base"])
         rounding, ranges = parse_profile(job["profile"])
         font["head"].flags = (font["head"].flags & ~8) | rounding
         if ranges:
@@ -164,12 +218,12 @@ _lock = Lock()
 
 def prepare_preview(
     path: Path, index: int, profile: str, chars: list[int], out: Path,
-    *, size: PreviewSize | None = None,
+    *, size: PreviewSize | None = None, base: PreviewSource | None = None,
 ) -> bool:
     with _lock:
         result = run_worker({
             "command": "preview-raster",
             "path": str(path), "index": index, "profile": profile,
-            "chars": chars, "size": size, "out": str(out),
+            "chars": chars, "size": size, "base": base, "out": str(out),
         })
     return result.returncode == 0 and out.is_file()

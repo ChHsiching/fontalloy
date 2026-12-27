@@ -22,6 +22,7 @@ from fontalloy_core.normalize import (
     NormalizationOptions,
     NormalizationPlan,
 )
+from fontalloy_core.preview_raster import PreviewBases, PreviewSource
 from fontalloy_core.recipe import FontRef, Recipe
 
 
@@ -34,9 +35,11 @@ class Preview:
     scales: dict[str, float]
     grid: NormalizationPlan | None
     upem: int
+    base_key: str | None = None
 
     def document(self) -> dict[str, Any]:
         profile = self.faces["base"].raster_profile
+        graft = f"{profile}~{self.base_key}" if self.base_key else profile
         faces: dict[str, dict[str, Any]] = {}
         for key, face in self.faces.items():
             row = faces[key] = {
@@ -49,16 +52,16 @@ class Preview:
             if key != "base" and self.grid is not None:
                 grid = self.grid.advances
                 row.update(
-                    graft=profile, subset=True, target_em=self.upem,
+                    graft=graft, subset=True, target_em=self.upem,
                     grid=f"{grid.narrow}.{grid.wide}.{int(grid.full_quotes)}",
                 )
             elif key != "base" and face.upem != self.faces["base"].upem:
                 # Plain mode still rounds advances and outlines to base units.
-                row.update(graft=profile, subset=True, target_em=self.faces["base"].upem)
+                row.update(graft=graft, subset=True, target_em=self.faces["base"].upem)
             elif len(self.faces) > 1 and face.cubic:
-                row.update(graft=profile, subset=True)
-            elif key != "base" and (face.hinted or face.raster_profile != profile):
-                row["graft"] = profile
+                row.update(graft=profile if key == "base" else graft, subset=True)
+            elif key != "base" and (self.base_key or face.hinted or face.raster_profile != profile):
+                row["graft"] = graft
         return {"slots": self.slots, "weight": self.weight, "italic": self.italic, "faces": faces}
 
 
@@ -101,6 +104,7 @@ def pick_scans(
 
 def plan_preview(
     recipe: Recipe, picks: dict[str, list[FaceScan]], *, requested: int = 400,
+    bases: PreviewBases | None = None,
 ) -> Preview:
     """Match an output slot, then apply the build's borrowing rules to it."""
     pools: dict[str, list[FaceInfo]] = {}
@@ -138,18 +142,21 @@ def plan_preview(
                 with _measure_lock:
                     settings = _measure_file("raster", *_source(face))
                 selected[key] = replace(face, **settings)
+    base_key = None
+    if bases is not None and recipe.donors and selected["base"].hinted:
+        base_key = bases.bind(_source(selected["base"]))
     if recipe.normalization.mode == PLAIN or not recipe.donors:
-        return Preview(len(slots), weight, italic, selected, {}, None, 0)
+        return Preview(len(slots), weight, italic, selected, {}, None, 0, base_key)
 
     # Non-default schools need outline measurements. Rule changes reuse
     # the measurements, and a changed file invalidates them by identity.
     sources = tuple((key, *_source(face)) for key, face in selected.items())
     upem, grid = _measure(sources, recipe.normalization)
     scales = {key: scale.k or 1 for key, scale in grid.donor_scales.items()}
-    return Preview(len(slots), weight, italic, selected, scales, grid, upem)
+    return Preview(len(slots), weight, italic, selected, scales, grid, upem, base_key)
 
 
-def _source(face: FaceScan) -> tuple[str, int, int, int]:
+def _source(face: FaceScan) -> PreviewSource:
     info = face.info
     try:
         stat = info.path.stat()

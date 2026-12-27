@@ -309,6 +309,7 @@ def test_preview_uses_grafted_hinting_only_for_the_paired_donor(
                 font["glyf"]["uni4E2D"].program.fromAssembly(["PUSHB[ ] 1", "POP[ ]"])
                 font["maxp"].maxSizeOfInstructions = 3
             font.save(path)
+    _set_size_program(donor, 511)
     original = donor.read_bytes()
     scanned = prec_service.post("/local-fonts", {"paths": [str(donor)]}).json()
     href = scanned["families"][0]["cuts"][0]["faces"][0]["href"]
@@ -328,6 +329,7 @@ def test_preview_uses_grafted_hinting_only_for_the_paired_donor(
         assert not source["head"].flags & 8
         assert not derived["glyf"]["uni4E2D"].program.getBytecode()
         assert source["glyf"]["uni4E2D"].program.getBytecode()
+        assert "prep" in source and "prep" not in derived
         assert derived["glyf"]["uni4E2D"].coordinates == source["glyf"]["uni4E2D"].coordinates
         assert derived["hmtx"].metrics == source["hmtx"].metrics
     assert donor.read_bytes() == original
@@ -344,6 +346,65 @@ def test_invalid_preview_samples(prec_service, prec_fonts, samples):
     body = layered_body(prec_fonts)
     body["preview"] = {"samples": samples}
     assert prec_service.post("/precedence-resolve", body).status == 400
+
+
+def _set_size_program(path: Path, scan: int) -> None:
+    from fontTools.ttLib.tables.ttProgram import Program
+
+    with TTFont(path) as font:
+        # A glyph with no instructions still inherits the size program.
+        font["prep"] = newTable("prep")
+        font["prep"].program = Program()
+        font["prep"].program.fromAssembly([f"PUSHW[ ] 1 {scan} SCANCTRL[ ] SCANTYPE[ ]"])
+        font["maxp"].maxStackElements = 2
+        font.save(path)
+
+
+@pytest.mark.parametrize("donor_em", [1000, 256])
+def test_paired_preview_inherits_only_the_selected_base_size_program(
+    prec_service, tmp_path, donor_em,
+):
+    regular = synth_font(tmp_path / "regular.ttf", family="Latin", codepoints=(0x41,))
+    bold = synth_font(
+        tmp_path / "bold.ttf", family="Latin", codepoints=(0x41,), weight=700, subfamily="Bold",
+    )
+    donor = synth_font(tmp_path / "han.ttf", family="Han", codepoints=(0x4E2D,), upem=donor_em)
+    _set_size_program(regular, 273)
+    _set_size_program(bold, 270)
+    _set_size_program(donor, 511)
+    scanned = prec_service.post("/local-fonts", {"paths": [str(donor)]}).json()
+    href = scanned["families"][0]["cuts"][0]["faces"][0]["href"]
+    body = {
+        "picks": {
+            "base": {"faces": [{"path": str(p), "face": 0} for p in (regular, bold)]},
+            "donors": [str(donor)],
+        },
+        "preview": {"samples": {"700": chr(0x4E2D)}},
+    }
+    resolution = prec_service.post("/precedence-resolve", body)
+    assert resolution.status == 200, resolution.data
+    doc = resolution.json()
+    urls, tags = [], []
+    for slot, base in ((doc, regular), (doc["samples"]["700"], bold)):
+        face = slot["preview"]["faces"]["donor-0"]
+        url = href + "&graft=" + face["graft"]
+        if donor_em != 1000:
+            url += f'&chars=4E2D&em={face["target_em"]}&scale={face["scale"]}'
+        urls.append(url)
+        result = prec_service.get(url)
+        assert result.status == 200
+        tags.append(result.headers["ETag"])
+        with TTFont(io.BytesIO(result.data)) as preview, TTFont(base) as source:
+            assert preview.getTableData("prep") == source.getTableData("prep")
+            assert preview["maxp"].maxStackElements == source["maxp"].maxStackElements
+            assert 0x41 not in preview.getBestCmap()
+            assert 0x4E2D in preview.getBestCmap()
+    assert urls[0] != urls[1] and tags[0] != tags[1]
+    assert prec_service.get(href).data == donor.read_bytes()
+    assert prec_service.get(href + "&graft=fractional-none~unknown").status == 400
+    regular.write_bytes(b"replaced")
+    assert prec_service.get(urls[0]).status == 422
+    assert prec_service.get(urls[1]).status == 200
 
 
 def test_cff_preview_converts_only_requested_characters_on_either_side(prec_service, tmp_path):

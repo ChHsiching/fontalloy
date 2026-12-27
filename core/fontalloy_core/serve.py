@@ -107,6 +107,7 @@ from fontalloy_core.fonts_scan import (
 from fontalloy_core.load import aggregate_families
 from fontalloy_core.local_fonts import FONT_SUFFIXES, LocalFonts, extract_face
 from fontalloy_core.precedence_api import resolve_document
+from fontalloy_core.preview_raster import PreviewBases
 from fontalloy_core.recipe import Recipe, parse_recipe
 from fontalloy_core.stars import StarsCache
 from fontalloy_core.systemfonts import (
@@ -403,6 +404,7 @@ class ServeState:
         # scan runs inside the POST, bounded per file and yielding
         # between files; later scans of unchanged paths are cache reads.
         self.local_fonts = LocalFonts()
+        self.preview_bases = PreviewBases()
         # Ticket #36: the serve-owned scratch dir uploaded font FILES
         # land in (POST /local-fonts/upload — the browser fallback's
         # byte-free flow). Created lazily; removed with every other
@@ -488,6 +490,7 @@ class ServeState:
             manifest=self.options.manifest,
             scans=self.local_fonts,
             catalog=self.family_docs,
+            preview_bases=self.preview_bases,
         )
 
     def queue_position(self, job: BuildJob) -> int | None:
@@ -1515,10 +1518,12 @@ class _ServeHandler(BaseHTTPRequestHandler):
             parse_chars, parse_profile, parse_size, prepare_preview,
         )
 
-        profile = query["graft"][0]
+        graft = query["graft"][0]
+        profile, separator, token = graft.partition("~")
         selection = query.get("chars", [""])[0]
         try:
             parse_profile(profile)
+            base = self.state.preview_bases.resolve(token) if separator else None
             chars = parse_chars(selection)
             size = parse_size(
                 query.get("em", [""])[0], query.get("scale", [""])[0], chars,
@@ -1527,11 +1532,11 @@ class _ServeHandler(BaseHTTPRequestHandler):
         except ValueError:
             self._send_error(400, "invalid preview raster settings")
             return
-        key = hashlib.sha256(f"{profile}:{selection}:{size}".encode()).hexdigest()
+        key = hashlib.sha256(f"{graft}:{selection}:{size}".encode()).hexdigest()
         with tempfile.TemporaryDirectory(prefix="fontalloy-preview-") as folder:
             target = Path(folder) / "preview.sfnt"
             try:
-                ready = prepare_preview(path, index, profile, chars, target, size=size)
+                ready = prepare_preview(path, index, profile, chars, target, size=size, base=base)
             except FontAlloyError:
                 ready = False
             if not ready:

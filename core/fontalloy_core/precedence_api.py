@@ -91,6 +91,7 @@ from fontalloy_core.family_docs import FaceScan, FamilyDocuments
 from fontalloy_core.local_fonts import LocalFonts
 from fontalloy_core.normalize import apply_quote_dash_policy
 from fontalloy_core.preview_matrix import Preview, pick_scans, plan_preview
+from fontalloy_core.preview_raster import PreviewBases
 from fontalloy_core.precedence import (
     BUILTIN_NAMED_SETS,
     SET,
@@ -121,6 +122,7 @@ def resolve_document(
     fonts_dir: Path | str | None = None,
     scans: LocalFonts | None = None,
     catalog: FamilyDocuments | None = None,
+    preview_bases: PreviewBases | None = None,
 ) -> dict[str, Any]:
     """Resolve one precedence request to its response document.
 
@@ -154,11 +156,11 @@ def resolve_document(
         recipe = _resolve_catalog(recipe, manifest, fonts_dir)
 
     groups = pick_scans(recipe, scans or LocalFonts(), catalog)
-    preview = plan_preview(recipe, groups) if options is not None else None
+    preview = plan_preview(recipe, groups, bases=preview_bases) if options is not None else None
     doc = _resolve_slot(recipe, groups, universe, preview)
     if preview and preview.slots > 1:
         for weight, text in samples.items():
-            variant = plan_preview(recipe, groups, requested=int(weight))
+            variant = plan_preview(recipe, groups, requested=int(weight), bases=preview_bases)
             if (variant.weight, variant.italic) == (preview.weight, preview.italic):
                 continue
             doc.setdefault("samples", {})[weight] = _resolve_slot(
