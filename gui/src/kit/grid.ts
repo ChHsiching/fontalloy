@@ -194,12 +194,10 @@ export interface CharGridProps {
   onCellClick?(data: GridCellData, cell: HTMLElement): void;
   /**
    * The grid's live COLUMN count (PRODUCT-EXTENSION for the responsive
-   * page fill, round 5): reported after every render and on container
-   * resizes, so the consumer can page in full rows (a page size that is
-   * a multiple of the column count never leaves a partial last row on a
-   * non-final page).
+   * page fill, round 5). On a resize, report the previous nearby cursor
+   * so the consumer can find its new page before the rows are replaced.
    */
-  onColumns?(columns: number): void;
+  onColumns?(columns: number, cursor?: string): void;
 }
 
 export interface CharGrid {
@@ -224,7 +222,7 @@ export function mountCharGrid(host: HTMLElement): CharGrid {
   let previous: readonly GridCellData[] = [];
   let nodes: HTMLElement[] = [];
   let columns = 0;
-  let onColumns: ((columns: number) => void) | undefined;
+  let onColumns: CharGridProps["onColumns"];
 
   // Chromium can pre-render the entire page with content-visibility:auto.
   // Bound shaping to the scrollport plus three rows on either side. Keep
@@ -253,15 +251,22 @@ export function mountCharGrid(host: HTMLElement): CharGrid {
     grid.replaceChildren(fragment);
   };
 
-  const measureColumns = (): void => {
+  const measureColumns = (freshPage = false): void => {
     const tracks = getComputedStyle(grid).gridTemplateColumns;
-    if (!tracks || tracks === "none" || !nodes.length) return;
+    if (!tracks || tracks === "none" || tracks.includes("repeat(")) return;
     const widths = tracks.split(/\s+/);
     grid.style.setProperty("--row-height", widths[0]!);
     if (columns !== widths.length) {
       columns = widths.length;
-      placeRows();
-      onColumns?.(columns);
+      const before = nodes;
+      // A locate can switch back from scenes with new window dimensions.
+      // Fresh rows have not received their first visibility event yet.
+      const cursor = grid.querySelector<HTMLElement>(
+        freshPage ? ".kit-cell.cur" : ".kit-grid-row:not(.deferred) .cur",
+      );
+      onColumns?.(columns, cursor?.dataset.ch);
+      // A page change can already have installed a new set of rows.
+      if (nodes.length && nodes === before) placeRows();
     }
   };
 
@@ -273,6 +278,13 @@ export function mountCharGrid(host: HTMLElement): CharGrid {
   const render = (props: CharGridProps): void => {
     onColumns = props.onColumns;
     grid.style.setProperty("--cell", `${props.cellSize ?? 40}px`);
+    if (!columns && props.cells.length) {
+      // auto-fill exposes the tracks even on an empty grid. A synchronous
+      // page correction here avoids mounting a full throwaway first page.
+      const before = nodes;
+      measureColumns();
+      if (nodes !== before) return;
+    }
     // The workspace delegates clicks to the grid. The demo's individual
     // buttons own their callbacks and still get fresh nodes on each render.
     const prior = previous;
@@ -307,7 +319,7 @@ export function mountCharGrid(host: HTMLElement): CharGrid {
     }
     if (columns) placeRows();
     else grid.replaceChildren(...nodes);
-    measureColumns();
+    measureColumns(true);
   };
 
   return {

@@ -127,6 +127,66 @@ test.describe("character map", () => {
     }
   });
 
+  test("a located character stays in view when resizing changes its page", async ({ page }) => {
+    const measure = async (width: number) => {
+      await page.setViewportSize({ width, height: 800 });
+      await expect.poll(async () => {
+        const { columns, pageSize } = await gridGeometry(page);
+        return pageSize === Math.floor(1024 / columns) * columns;
+      }).toBe(true);
+      return (await gridGeometry(page)).pageSize;
+    };
+    const wide = await measure(1440);
+    const narrow = await measure(960);
+    expect(wide).not.toBe(narrow);
+    // The first character of the shorter layout's second page still
+    // belongs to page 1 in the longer layout.
+    const cp = label(nthCodepoint("cjk-unified", Math.min(wide, narrow)));
+    const locate = page.locator(".kit-modebar [data-role='goto']");
+    await locate.fill(cp);
+    await locate.press("Enter");
+    const cursor = page.locator(".charmap-grid .kit-cell.cur");
+    await expect(cursor).toHaveAttribute("data-cp", cp);
+    await expect(cursor).toBeInViewport({ ratio: 0.98 });
+    for (const width of [1440, 960]) {
+      const size = await measure(width);
+      const pageNo = size === Math.min(wide, narrow) ? 2 : 1;
+      await expect(page.locator(".kit-toolrow [data-pager-label]")).toContainText(`第 ${pageNo}/`);
+      await expect(cursor).toHaveAttribute("data-cp", cp);
+      await expect(cursor).toBeInViewport({ ratio: 0.98 });
+    }
+
+    // The detached grid does not receive resize notifications in scene
+    // mode. A locate there must use the new geometry on its first render.
+    await pointerClick(page, page.locator(".kit-cat-g[data-group='all']"));
+    await pointerClick(page, page.locator(".kit-modebar [data-value='scene']"));
+    await expect(page.locator(".scenes")).toBeVisible();
+    await page.setViewportSize({ width: 1440, height: 800 });
+    await locate.fill(cp);
+    await locate.press("Enter");
+    await expect.poll(async () => (await gridGeometry(page)).pageSize).toBe(wide);
+    await expect(cursor).toHaveAttribute("data-cp", cp);
+    await expect(cursor).toBeInViewport({ ratio: 0.98 });
+  });
+
+  test("locate distinguishes icon allocations from the gaps between them", async ({ page }) => {
+    const input = page.locator(".kit-modebar [data-role='goto']");
+    const cursor = page.locator(".charmap-grid .kit-cell.cur");
+    for (const [cp, category] of [
+      ["U+E300", "nf-misc"], ["U+E500", "all"], ["U+ED00", "nf-fontawesome"],
+    ]) {
+      await input.fill(cp);
+      await input.press("Enter");
+      await expect(cursor).toHaveAttribute("data-cp", cp);
+      await expect(cursor).toBeInViewport({ ratio: 0.98 });
+      if (category === "all") {
+        await expect(page.locator(".kit-cat-s")).toHaveCount(0);
+      } else {
+        await expect(page.locator(`.kit-cat-s[data-block='${category}']`)).toHaveClass(/\bon\b/);
+      }
+    }
+  });
+
   test("both locate fields treat a single hex digit as a character", async ({ page }) => {
     const cursor = page.locator(".charmap-grid .kit-cell.cur");
     const top = page.locator(".kit-modebar [data-role='goto']");

@@ -787,19 +787,19 @@ export function locateQuery(raw: string): void {
   // A single letter or digit is the literal glyph, including A–F and 0–9.
   const cp = [...text].length === 1 ? text.codePointAt(0)! : parseCodepointInput(text);
   if (cp === null) return;
-  const block = ALL_BLOCKS.find((b) => cp >= b.start && cp <= b.end);
-  let categoryId = ALL_CATEGORY_ID;
-  let page = 1;
-  if (block) categoryId = block.id;
+  const categoryId = findBlockOf(cp)?.id ?? ALL_CATEGORY_ID;
   const index = codepointIndex(categoryId, cp);
   if (index === null) return; // not browsable here — silent no-op
-  page = Math.floor(index / livePageSize) + 1;
-  navigate(categoryId, page, cp);
-  // Bring the cell into view (prototype parity: locate scrolls to it).
-  window.setTimeout(() => {
+  navigate(categoryId, Math.floor(index / livePageSize) + 1, cp);
+  revealCursor(cp);
+}
+
+function revealCursor(cp: number): void {
+  window.requestAnimationFrame(() => {
+    if (store.get().selectedCodepoint !== cp) return;
     const cell = activeGrid?.cellAt(String.fromCodePoint(cp));
-    if (cell && cell.isConnected) cell.scrollIntoView({ block: "center" });
-  }, 60);
+    if (cell?.isConnected) cell.scrollIntoView({ block: "center" });
+  });
 }
 
 /* ------------------------------ mount ------------------------------- */
@@ -866,12 +866,24 @@ export function mountCharmap(root: HTMLElement): void {
    * the live column count. When the columns change (first layout, a
    * window resize), the current page re-renders at the new boundaries.
    */
-  const onGridColumns = (columns: number): void => {
+  const onGridColumns = (columns: number, cursor?: string): void => {
     if (columns <= 0) return;
     const next = Math.max(columns, Math.floor(CELLS_PER_PAGE / columns) * columns);
-    if (next === livePageSize) return;
+    const changed = next !== livePageSize;
     livePageSize = next;
-    render();
+    const { categoryId, page, selectedCodepoint } = store.get();
+    if (selectedCodepoint !== null && cursor?.codePointAt(0) === selectedCodepoint) {
+      const index = indexInView(categoryId, selectedCodepoint);
+      if (index !== null) {
+        revealCursor(selectedCodepoint);
+        const target = Math.floor(index / next) + 1;
+        if (target !== page) {
+          store.set({ page: target });
+          return;
+        }
+      }
+    }
+    if (changed) render();
   };
 
   /** Leave 多选 mode: the selection, its anchor, and its undo stack go. */
