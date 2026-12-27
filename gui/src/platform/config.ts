@@ -74,6 +74,8 @@ export interface ArtifactSaveResult {
  * same-name collision prompt — never a silent overwrite.
  */
 export interface ArtifactProbe {
+  /** Native directory captured at submission, even if settings change. */
+  directory?: string;
   /** True when the resolved target already holds a file. */
   exists: boolean;
   /** The resolved target path (display copy for the collision card). */

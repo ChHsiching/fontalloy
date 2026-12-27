@@ -96,6 +96,8 @@ export type BuildRowStatus =
 
 export interface BuildRow {
   id: string;
+  /** Exact input paths protected by native save and save-as. */
+  sourcePaths?: string[];
   /** Output family of the submitted recipe (row heading). */
   family: string;
   status: BuildRowStatus;

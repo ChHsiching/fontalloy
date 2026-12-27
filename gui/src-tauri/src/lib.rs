@@ -39,6 +39,8 @@
 ///    menu's 粘贴 can read `navigator.clipboard` (denied on WebView2
 ///    without it).
 
+mod saves;
+
 use std::path::PathBuf;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -84,9 +86,8 @@ struct ShellState {
     serve_url_changed: Condvar,
     /// The live sidecar child, killed on app exit.
     sidecar: Mutex<Option<CommandChild>>,
-    /// The path chosen by the last `prepare_save`, consumed by
-    /// `save_artifact`.
-    pending_save: Mutex<Option<PathBuf>>,
+    /// One-shot destinations for raw uploads, keyed by save ticket.
+    saves: saves::Saves,
 }
 
 /// The startup-line contract (ticket #11): exactly one stdout line,
@@ -226,7 +227,8 @@ async fn prepare_save(
     app: AppHandle,
     state: State<'_, ShellState>,
     default_name: String,
-) -> Result<Option<String>, String> {
+    sources: Vec<PathBuf>,
+) -> Result<Option<saves::Ticket>, String> {
     let extension = default_name.rsplit_once('.').map(|(_, ext)| ext.to_string());
     let dialog = app.dialog().file().set_file_name(&default_name);
     let dialog = match extension.as_deref() {
@@ -236,16 +238,11 @@ async fn prepare_save(
     let Some(chosen) = dialog.blocking_save_file() else {
         return Ok(None);
     };
-    let path = chosen
-        .into_path()
-        .map_err(|err| err.to_string())?
-        .to_string_lossy()
-        .into_owned();
-    *state
-        .pending_save
-        .lock()
-        .map_err(|_| "shell state poisoned")? = Some(PathBuf::from(&path));
-    Ok(Some(path))
+    let path = chosen.into_path().map_err(|err| err.to_string())?;
+    // Native dialogs confirm existing files. A new destination must
+    // still use no-clobber publication in case it appears later.
+    let overwrite = path.exists();
+    state.saves.park(path, overwrite, sources).map(Some)
 }
 
 /// The default output directory (round 12): `<OS Downloads>/fontalloy`,
@@ -288,42 +285,34 @@ async fn pick_output_dir(app: AppHandle) -> Result<Option<String>, String> {
     ))
 }
 
-/// Join and park the DEFAULT-path save target (`<dir>/<name>`, no
-/// dialog); returns the joined path for the completion line.
+/// Reserve a one-shot save for the output directory chosen at submission.
 #[tauri::command]
 fn park_save_path(
     state: State<'_, ShellState>,
     dir: String,
     name: String,
-) -> Result<String, String> {
-    let path = PathBuf::from(&dir).join(&name);
-    *state
-        .pending_save
-        .lock()
-        .map_err(|_| "shell state poisoned")? = Some(path.clone());
-    Ok(path.to_string_lossy().into_owned())
+    overwrite: bool,
+    sources: Vec<PathBuf>,
+) -> Result<saves::Ticket, String> {
+    let path = saves::output_path(&dir, &name)?;
+    state.saves.park(path, overwrite, sources)
 }
 
-/// Write the built font (raw IPC body) to the parked path — chosen by
-/// the 另存为 dialog (`prepare_save`) or joined by the default-path
-/// save (`park_save_path`); whichever parked last wins.
+/// Stream the raw body into the matching staged output without cloning it.
 #[tauri::command]
-fn save_artifact(state: State<'_, ShellState>, request: tauri::ipc::Request) -> Result<(), String> {
-    let bytes = match request.body() {
-        tauri::ipc::InvokeBody::Raw(bytes) => bytes.clone(),
-        _ => {
-            return Err("save_artifact expects the font bytes as a raw body".to_string());
-        }
-    };
-    let mut pending = state
-        .pending_save
-        .lock()
-        .map_err(|_| "shell state poisoned")?;
-    let Some(path) = pending.take() else {
-        return Err("没有待保存的路径（请先选择保存位置）".to_string());
-    };
-    drop(pending);
-    std::fs::write(&path, bytes).map_err(|err| format!("无法写入 {}: {err}", path.display()))
+fn save_artifact(state: State<'_, ShellState>, request: tauri::ipc::Request) -> Result<bool, String> {
+    let token = request.headers().get("x-fontalloy-save")
+        .and_then(|value| value.to_str().ok())
+        .ok_or("缺少保存位置")?;
+    match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => state.saves.write(token, bytes),
+        _ => Err("没有收到字体文件".into()),
+    }
+}
+
+#[tauri::command]
+fn discard_save(state: State<'_, ShellState>, token: String) {
+    state.saves.discard(&token);
 }
 
 /// The same-name collision pre-flight (round 17, owner item 3): does
@@ -355,7 +344,10 @@ async fn open_external(app: AppHandle, url: String) -> Result<(), String> {
 
 /// Spawn the `fontalloy serve` sidecar and watch its stdout.
 fn spawn_sidecar(handle: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
-    let app_data = handle.path().app_data_dir()?;
+    let app_data = match isolated_data_dir() {
+        Some(dir) => dir,
+        None => handle.path().app_data_dir()?,
+    };
     // The family documents already carry the exact verified file paths.
     // An independent directory scan would reopen the entire catalog and
     // could also encounter unrelated fonts from a previous release.
@@ -444,6 +436,7 @@ pub fn run() {
             default_output_dir,
             pick_output_dir,
             park_save_path,
+            discard_save,
             artifact_exists,
             open_external
         ])
@@ -458,7 +451,7 @@ pub fn run() {
             // Every other property replicates the config window this
             // replaces: same "main" label (the capabilities' window
             // selector), title, size, minimums, and frameless mode.
-            tauri::WebviewWindowBuilder::new(
+            let window = tauri::WebviewWindowBuilder::new(
                 app,
                 "main",
                 tauri::WebviewUrl::default(),
@@ -467,9 +460,12 @@ pub fn run() {
             .inner_size(1280.0, 800.0)
             .min_inner_size(960.0, 600.0)
             .decorations(false)
-            .enable_clipboard_access()
-            .build()
-            .expect("failed to create the main window");
+            .enable_clipboard_access();
+            let window = match isolated_data_dir() {
+                Some(dir) => window.data_directory(dir.join("webview")),
+                None => window,
+            };
+            window.build().expect("failed to create the main window");
 
             let handle = app.handle().clone();
             // The sidecar is spawn-critical for merging, not for the app:
@@ -491,4 +487,12 @@ pub fn run() {
                 }
             }
         });
+}
+
+/// Run packaged acceptance against an isolated cache and webview profile.
+/// Never interpret a relative path against the shell's working directory.
+fn isolated_data_dir() -> Option<PathBuf> {
+    std::env::var_os("FONTALLOY_DATA_DIR")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
 }

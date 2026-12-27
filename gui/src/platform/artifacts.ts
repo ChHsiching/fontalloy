@@ -103,48 +103,82 @@ export async function pickOutputDir(): Promise<string | null> {
  */
 export async function probeArtifact(
   suggestedName: string,
+  directory?: string,
 ): Promise<ArtifactProbe> {
   const injected = readConfig().probeArtifact;
   if (injected !== undefined) return injected(suggestedName);
   if (isTauri()) {
-    const dir = await resolveOutputDir();
+    const dir = directory ?? await resolveOutputDir();
     const { invoke } = await import("@tauri-apps/api/core");
     const [exists, path] = await invoke<[boolean, string]>(
       "artifact_exists",
       { dir, name: suggestedName },
     );
-    return { exists, path };
+    return { exists, path, directory: dir };
   }
   return { exists: false, path: suggestedName };
+}
+
+interface SaveOptions {
+  directory?: string;
+  overwrite?: boolean;
+  sources?: string[];
+}
+
+interface SaveTicket {
+  path: string;
+  token: string;
+}
+
+/** The dialog opened successfully but writing the chosen file failed.
+ * Do not divert this case into the default-directory fallback. */
+export class ArtifactWriteError extends Error {}
+
+async function writeTicket(ticket: SaveTicket, bytes: Uint8Array): Promise<ArtifactSaveResult> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  try {
+    const saved = await invoke<boolean>("save_artifact", bytes, {
+      headers: { "x-fontalloy-save": ticket.token },
+    });
+    return saved
+      ? { saved: true, path: ticket.path }
+      : { saved: false, path: null, notice: "已有同名文件，请另存为。" };
+  } catch (error) {
+    await invoke("discard_save", { token: ticket.token }).catch(() => {});
+    throw new ArtifactWriteError(String(error));
+  }
 }
 
 async function tauriSaveToDefault(
   suggestedName: string,
   bytes: Uint8Array,
+  options: SaveOptions,
 ): Promise<ArtifactSaveResult> {
-  const dir = await resolveOutputDir();
+  const dir = options.directory ?? await resolveOutputDir();
   const { invoke } = await import("@tauri-apps/api/core");
   // Park the joined default-dir path (no dialog), then stream the
   // bytes to it through the raw IPC pipe.
-  const path = await invoke<string>("park_save_path", {
+  const ticket = await invoke<SaveTicket>("park_save_path", {
     dir,
     name: suggestedName,
+    overwrite: options.overwrite ?? false,
+    sources: options.sources ?? [],
   });
-  await invoke("save_artifact", bytes);
-  return { saved: true, path };
+  return writeTicket(ticket, bytes);
 }
 
 async function tauriSaveWithDialog(
   suggestedName: string,
   bytes: Uint8Array,
+  sources: string[],
 ): Promise<ArtifactSaveResult> {
   const { invoke } = await import("@tauri-apps/api/core");
-  const path = (await invoke<string | null>("prepare_save", {
+  const ticket = await invoke<SaveTicket | null>("prepare_save", {
     defaultName: suggestedName,
-  })) as string | null;
-  if (path === null) return { saved: false, path: null };
-  await invoke("save_artifact", bytes);
-  return { saved: true, path };
+    sources,
+  });
+  if (ticket === null) return { saved: false, path: null };
+  return writeTicket(ticket, bytes);
 }
 
 function browserSave(
@@ -170,10 +204,11 @@ function browserSave(
 export async function saveArtifact(
   suggestedName: string,
   bytes: Uint8Array,
+  options: SaveOptions = {},
 ): Promise<ArtifactSaveResult> {
   const injected = readConfig().saveArtifact;
   if (injected !== undefined) return injected(suggestedName, bytes);
-  if (isTauri()) return tauriSaveToDefault(suggestedName, bytes);
+  if (isTauri()) return tauriSaveToDefault(suggestedName, bytes, options);
   return browserSave(suggestedName, bytes);
 }
 
@@ -186,10 +221,11 @@ export async function saveArtifact(
 export async function saveArtifactAs(
   suggestedName: string,
   bytes: Uint8Array,
+  sources: string[] = [],
 ): Promise<ArtifactSaveResult> {
   const injected = readConfig().saveArtifactAs;
   if (injected !== undefined) return injected(suggestedName, bytes);
-  if (isTauri()) return tauriSaveWithDialog(suggestedName, bytes);
+  if (isTauri()) return tauriSaveWithDialog(suggestedName, bytes, sources);
   // The browser's own save flow (a second download of the same bytes;
   // whether the browser prompts is the browser's setting, not ours).
   return browserSave(suggestedName, bytes);

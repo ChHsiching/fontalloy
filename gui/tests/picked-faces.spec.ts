@@ -37,6 +37,10 @@ test.describe("preview and output use the same picked faces", () => {
       Object.assign(window, {
         __FONTALLOY_CONFIG__: {
           serveUrl,
+          saveArtifactAs: async (name: string) => {
+            document.body.dataset.exportName = name;
+            return { saved: false, path: null };
+          },
           saveArtifact: (name: string, bytes: Uint8Array) =>
             (window as unknown as { writeTestFont: (name: string, data: string) => Promise<unknown> })
               .writeTestFont(name, btoa(Array.from(bytes, (b) => String.fromCharCode(b)).join(""))),
@@ -128,6 +132,8 @@ test.describe("preview and output use the same picked faces", () => {
     await upload(page, "cjk", bold);
     const faces = await build(page, "ttc");
     expect(faces.map((f) => f.weight).sort()).toEqual([400, 700]);
+    await pointerClick(page, page.locator("[data-build-saveas]").first());
+    await expect(page.locator("body")).toHaveAttribute("data-export-name", "ChHsich.ttc");
   });
 
   test("donor mode retains a weight that only exists on the Chinese side", async ({ page }) => {

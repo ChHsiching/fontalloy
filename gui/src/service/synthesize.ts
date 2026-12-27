@@ -17,10 +17,12 @@
 
 import { store, type LoadedFont } from "../state";
 import { defaultDraft, type FontSlot } from "../recipe/model";
-import { recipeJson } from "../recipe/json";
+import { normalizeFamilyName, recipeJson } from "../recipe/json";
 import { applySettingsToDraft } from "../recipe/settings";
 import { applyRulesToDraft } from "../precedence/serialize";
-import { probeArtifact, saveArtifact, saveArtifactAs } from "../platform/artifacts";
+import {
+  ArtifactWriteError, probeArtifact, saveArtifact, saveArtifactAs, type ArtifactProbe,
+} from "../platform/artifacts";
 import { isTauri, readConfig, serveProbeAddress } from "../platform/config";
 import { ensureSystemFonts } from "./systemfonts";
 import { flashFontNameInput } from "../kit/topBar";
@@ -391,7 +393,7 @@ export function buildWorkspaceDraft(
   const draft = defaultDraft();
   draft.base = slots.en;
   draft.donors = [slots.cjk];
-  draft.output.family = outputFamily || "ChHsich";
+  draft.output.family = normalizeFamilyName(outputFamily || "ChHsich");
   applyRulesToDraft(draft, rules);
   applySettingsToDraft(draft, settings, picks.en?.members ?? [], picks.cjk?.members ?? []);
   return draft;
@@ -488,8 +490,12 @@ export async function cancelBuild(id: string): Promise<void> {
   let serviceId = id;
   const pending = pendingSubmissions.get(id);
   if (pending !== undefined) {
-    pendingSubmissions.delete(id);
-    serviceId = (await pending) ?? id;
+    const submitted = await pending;
+    if (submitted === null) return;
+    serviceId = submitted;
+  } else if (id.startsWith("local-")) {
+    patchBuild(id, { status: "cancelled" });
+    return;
   }
   try {
     await client.cancelBuild(serviceId);
@@ -580,13 +586,20 @@ export async function synthesize(): Promise<void> {
   // builds (round 17's rule — never a silent overwrite, never a silent
   // suffix — now answered before the minutes-long build, not after it).
   const suggested = `${draft.output.family}.${artifactExt(draft.output.format)}`;
-  const probe = await probeArtifact(suggested);
-  if (probe.exists) {
-    removeBuild(pendingRow.id);
-    askRenameOrBuild(draft, probe.path);
+  let probe: ArtifactProbe;
+  try {
+    probe = await probeArtifact(suggested);
+  } catch (err) {
+    settlePending(`无法检查输出位置：${String(err)}`);
     return;
   }
-  await runBuild(draft, false, pendingRow);
+  if (synthStore.get().builds.find((row) => row.id === pendingRow.id)?.status !== "queued") return;
+  if (probe.exists) {
+    removeBuild(pendingRow.id);
+    askRenameOrBuild(draft, probe);
+    return;
+  }
+  await runBuild(draft, probe, pendingRow);
 }
 
 /**
@@ -601,7 +614,7 @@ export async function synthesize(): Promise<void> {
  */
 async function runBuild(
   draft: ReturnType<typeof defaultDraft>,
-  overwriteApproved: boolean,
+  target: ArtifactProbe,
   existingRow?: BuildRow,
 ): Promise<void> {
   const client = synthStore.get().service.client;
@@ -639,13 +652,26 @@ async function runBuild(
   // submitted; no cleanup needed at any memory scale that matters.
   const deadId = row.id;
   pendingSubmissions.set(deadId, Promise.resolve(submitted.id));
-  const live: BuildRow = { ...row, id: submitted.id };
+  const sourcePaths = [...new Set([draft.base, ...draft.donors].flatMap((slot) =>
+    slot.faces?.map((member) => member.path) ?? [slot.path]
+  ).filter(Boolean))];
+  const live: BuildRow = { ...row, id: submitted.id, sourcePaths };
   synthStore.set({
     builds: synthStore
       .get()
       .builds.map((candidate) => (candidate.id === deadId ? live : candidate)),
   });
-  const id = submitted.id;
+  try {
+    await monitorBuild(client, live, target, draft.output.format);
+  } finally {
+    pendingSubmissions.delete(deadId);
+  }
+}
+
+async function monitorBuild(
+  client: ServeClient, row: BuildRow, target: ArtifactProbe, requestedFormat: string,
+): Promise<void> {
+  const id = row.id;
 
   // Poll until settled: 250ms while running, 1Hz while queued.
   const deadline = Date.now() + BUILD_TIMEOUT_MS;
@@ -700,22 +726,23 @@ async function runBuild(
       client.fontBytes(id),
       client.report(id),
     ]);
-    const filename =
-      synthStore.get().builds.find((candidate) => candidate.id === id)?.family ??
-      "ChHsich";
+    const filename = row.family;
     // Round 12: the saved line shows the artifact's ACTUAL format —
     // what the report read back (family picks package the whole weight
     // matrix as ttc); anything the schema did not name falls back to ttf.
-    const format = report.output?.format ?? "ttf";
+    const format = report.output?.format ?? requestedFormat;
     const suggested = `${filename}.${artifactExt(format)}`;
+    const overwriteApproved = target.exists && artifactExt(requestedFormat) === artifactExt(format);
     if (!overwriteApproved) {
-      const probe = await probeArtifact(suggested);
+      const probe = await probeArtifact(suggested, target.directory);
       if (probe.exists) {
-        patchBuild(id, { status: "done", savedPath: null, report });
+        patchBuild(id, {
+          status: "done", savedPath: null, report, savedNotice: "已有同名文件，请另存为。",
+        });
         return;
       }
     }
-    await settleSaved(id, suggested, bytes, report, overwriteApproved);
+    await settleSaved(row, suggested, bytes, report, overwriteApproved, target.directory);
   } catch (err) {
     patchBuild(id, {
       status: "error",
@@ -734,14 +761,17 @@ async function runBuild(
  * notice still wins, because it says where the file actually went.
  */
 async function settleSaved(
-  id: string,
+  row: BuildRow,
   suggested: string,
   bytes: Uint8Array,
   report: ReportDocument,
   overwroteSameName = false,
+  directory?: string,
 ): Promise<void> {
-  const result = await saveArtifact(suggested, bytes);
-  patchBuild(id, {
+  const result = await saveArtifact(suggested, bytes, {
+    overwrite: overwroteSameName, directory, sources: row.sourcePaths,
+  });
+  patchBuild(row.id, {
     status: result.saved ? "saved" : "done",
     savedPath: result.path,
     savedNotice:
@@ -766,12 +796,12 @@ async function settleSaved(
  */
 function askRenameOrBuild(
   draft: ReturnType<typeof defaultDraft>,
-  target: string,
+  target: ArtifactProbe,
 ): void {
   appMessages().push({
     icon: "warn",
     title: "已有同名文件",
-    reason: target,
+    reason: target.path,
     actions: [
       {
         label: "改个名字",
@@ -781,7 +811,7 @@ function askRenameOrBuild(
         label: "直接覆盖",
         tone: "danger",
         onClick: () => {
-          void runBuild(draft, true);
+          void runBuild(draft, target);
         },
       },
     ],
@@ -824,7 +854,8 @@ export async function saveBuildAs(id: string): Promise<void> {
   const row = builds.find((candidate) => candidate.id === id);
   if (row === undefined || service.client === null) return;
   if (row.status !== "saved" && row.status !== "done") return;
-  const suggested = `${row.family || "ChHsich"}.ttf`;
+  const extension = artifactExt(row.report?.output?.format ?? "ttf");
+  const suggested = `${row.family || "ChHsich"}.${extension}`;
   const restore = row.savedPath === null ? ("done" as const) : ("saved" as const);
   patchBuild(id, { status: "saving", error: null });
   const failInline = (message: string): void => {
@@ -841,10 +872,10 @@ export async function saveBuildAs(id: string): Promise<void> {
     // newest finished builds); the row never carries multi-MB blobs.
     const bytes = await service.client.fontBytes(id);
     try {
-      const result = await saveArtifactAs(suggested, bytes);
+      const result = await saveArtifactAs(suggested, bytes, row.sourcePaths);
       if (!result.saved) {
         // A canceled dialog leaves the row exactly as it was.
-        patchBuild(id, { status: restore });
+        patchBuild(id, { status: restore, savedNotice: result.notice ?? row.savedNotice });
         return;
       }
       patchBuild(id, {
@@ -852,14 +883,15 @@ export async function saveBuildAs(id: string): Promise<void> {
         savedPath: result.path,
         savedNotice: result.notice ?? null,
       });
-    } catch {
-      const fallback = await saveArtifact(suggested, bytes);
+    } catch (err) {
+      if (err instanceof ArtifactWriteError) throw err;
+      const fallback = await saveArtifact(suggested, bytes, { sources: row.sourcePaths });
       patchBuild(id, {
-        status: fallback.saved ? "saved" : "done",
+        status: fallback.saved ? "saved" : restore,
         savedPath: fallback.path ?? row.savedPath,
         savedNotice: fallback.saved
           ? "保存对话框不可用，已保存到默认位置。"
-          : null,
+          : (fallback.notice ?? "无法另存，请重试。"),
       });
     }
   } catch (err) {
