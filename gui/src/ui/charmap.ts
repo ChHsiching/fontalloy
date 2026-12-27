@@ -983,6 +983,12 @@ export function mountCharmap(root: HTMLElement): void {
   const locate = locateQuery;
 
   const render = (): void => {
+    if (!root.isConnected) {
+      painting = false;
+      if (charPopup.isOpen()) charPopup.close();
+      rangePopup.close();
+      return;
+    }
     const {
       categoryId,
       page,

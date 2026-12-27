@@ -2103,6 +2103,17 @@
   min-width: 130px;
 }
 
+[data-fallback-note] {
+  font-size: 11px;
+  color: var(--ink2);
+}
+
+.kit-sc [data-fallback],
+.kit-zf [data-fallback] {
+  text-decoration: underline dotted currentColor;
+  text-underline-offset: 0.18em;
+}
+
 .kit-zb {
   color: var(--ink3);
   display: flex;

@@ -160,7 +160,10 @@ function textProps(
       // character is a span with data-cp and no data-winner.
       const cp = ch.codePointAt(0)!;
       const entry = doc !== null ? lookupEntry(doc, cp) : null;
-      if (!entry) return { cp: formatCp(cp) };
+      if (!entry) {
+        const unsupported = doc && !/[\s\p{Default_Ignorable_Code_Point}]/u.test(ch);
+        return unsupported ? { cp: formatCp(cp), fallback: "true" } : { cp: formatCp(cp) };
+      }
       return {
         cp: formatCp(cp),
         winner: entry.winner,
@@ -193,26 +196,39 @@ export function mountScenes(root: HTMLElement, fullscreenHost: HTMLElement): voi
   }
 
   let lastSignature: string | null = null;
+  let lastText = "";
 
   const render = (): void => {
+    if (!root.isConnected) return;
     const { rules, customPreview } = store.get();
     const picks = pickRefs();
     // The document's version rides in the signature: a landed resolve
     // re-renders the characters even when the store itself stood still.
     const signature = `${rules.length}:${rules
       .map((r) => `${r.id}:${JSON.stringify(r.target)}:${r.fonts.join(",")}`)
-      .join("|")}:${picks.base?.cssFamily ?? ""}:${picks.donor?.cssFamily ?? ""}:${customPreview}:${precedenceVersion()}`;
-    if (signature === lastSignature) return;
+      .join("|")}:${picks.base?.cssFamily ?? ""}:${picks.donor?.cssFamily ?? ""}:${precedenceVersion()}`;
+    const textChanged = customPreview !== lastText;
+    const cardsChanged = signature !== lastSignature;
+    if (!cardsChanged && !textChanged) return;
     lastSignature = signature;
+    if (textChanged) {
+      const card = cards.get("document")!.el;
+      if (customPreview && wrap.firstElementChild !== card) wrap.prepend(card);
+      else if (!customPreview) wrap.append(card);
+      wrap.scrollTop = 0;
+      lastText = customPreview;
+    }
     for (const [kind, card] of cards) {
-      card.render(cardProps(kind));
+      if (cardsChanged || kind === "document") card.render(cardProps(kind));
     }
     // An open fullscreen overlay follows the same state in place.
     if (fullscreen !== null && fullscreenKind !== null) {
       fullscreen.render(fullscreenProps(fullscreenKind));
     }
   };
-  renderCards = render;
+  renderCards = () => {
+    if (fullscreenKind) cards.get(fullscreenKind)?.render(cardProps(fullscreenKind));
+  };
   store.subscribe(render);
   precedenceStore.subscribe(render);
   render();

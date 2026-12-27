@@ -229,12 +229,21 @@ test.describe("scene previews and synthesis settings", () => {
     // Type preview text whose codepoints the fixtures cover.
     const preview = page.locator("[data-role='preview-text']");
     await preview.fill("一 A 中");
+    const card = page.locator(".kit-sc[data-scene='document']");
+    await expect(card.locator(".kit-doc")).toBeInViewport();
     await expect(
       page.locator(".kit-sc[data-scene='document'] span[data-cp='U+4E00']").first(),
     ).toHaveAttribute("data-winner", "donor-0");
     await expect(
       page.locator(".kit-sc[data-scene='document'] span[data-cp='U+0041']").first(),
     ).toHaveAttribute("data-winner", "base");
+    await preview.fill("AΩ");
+    await expect(card.locator('[data-cp="U+03A9"]')).toHaveAttribute("data-fallback", "true");
+    await expect(card.locator("[data-fallback-note]")).toBeVisible();
+    await preview.fill("A");
+    await expect(card.locator("[data-fallback-note]")).toHaveCount(0);
+    await preview.clear();
+    await expect(page.locator(".kit-sc[data-scene='terminal']")).toBeInViewport();
   });
 
   test("scenes work without picks: samples render with a fallback stack", async ({
@@ -288,6 +297,32 @@ test.describe("scene previews and synthesis settings", () => {
     await expect(a).toHaveAttribute("data-via", "rule-1");
     await expect(a).toHaveAttribute("data-kind", "override");
     expect(await sceneCharFamily(page, "document", "U+0041")).toBe("AlloyDonor");
+  });
+
+  test("repeated mode changes release old cards and event handlers", async ({ page }) => {
+    collectJsErrors(page, jsErrors);
+    await page.goto("/");
+    await waitForFontsReady(page);
+    const cdp = await page.context().newCDPSession(page);
+    const roundTrip = async () => {
+      await gotoSceneMode(page);
+      await page.locator("[data-role='preview-text']").fill("AB");
+      await page.locator("[data-role='preview-text']").clear();
+      await pointerClick(page, page.locator(".kit-modebar button[data-value='charmap']"));
+      await expect(page.locator(".kit-cell").first()).toBeVisible();
+    };
+    const counters = async () => {
+      await cdp.send("HeapProfiler.collectGarbage");
+      return cdp.send("Memory.getDOMCounters");
+    };
+    await roundTrip();
+    const start = await counters();
+    for (let i = 0; i < 4; i++) await roundTrip();
+    const end = await counters();
+    await cdp.detach();
+    // A leaked grid alone retains over 1,000 cells and their descendants.
+    expect(end.nodes - start.nodes).toBeLessThan(1500);
+    expect(end.jsEventListeners - start.jsEventListeners).toBeLessThan(40);
   });
 
   test("mode switches preserve the merge state (no reset)", async ({ page }) => {
@@ -384,10 +419,10 @@ test.describe("scene previews and synthesis settings", () => {
     const zoomSelect = fullscreen.locator("[data-role='fullscreen-theme']");
     await expect(zoomSelect).toBeVisible();
     await pointerClick(page, zoomSelect.locator(".kit-csel"));
-    await pointerClick(page, zoomSelect.locator(".kit-cso", { hasText: "Dracula" }));
+    await pointerClick(page, zoomSelect.locator('.kit-cso[data-value="nord"]'));
     await expect(fullscreen.locator(".kit-term")).toHaveAttribute(
       "data-t",
-      "dracula",
+      "nord",
     );
 
     // Prev/next swap content IN PLACE: the SAME overlay node stays
@@ -405,6 +440,7 @@ test.describe("scene previews and synthesis settings", () => {
 
     await pointerClick(page, fullscreen.locator("[data-role='fullscreen-close']"));
     await expect(fullscreen).toHaveCount(0);
+    await expect(page.locator(".kit-sc .kit-term")).toHaveAttribute("data-t", "nord");
   });
 
   /* --------------------------------------------------------------- */

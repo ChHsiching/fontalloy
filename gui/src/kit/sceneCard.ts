@@ -28,6 +28,15 @@ import {
 
 export type SceneKind = "terminal" | "code" | "document";
 
+function showFallbackNote(label: HTMLElement, body: HTMLElement): void {
+  label.parentElement?.querySelector("[data-fallback-note]")?.remove();
+  if (!body.querySelector("[data-fallback]")) return;
+  const note = document.createElement("span");
+  note.dataset.fallbackNote = "";
+  note.textContent = "点线标记缺字，由系统补显";
+  label.after(note);
+}
+
 export interface SceneCardProps {
   kind: SceneKind;
   /** Card caption (终端 / 代码编辑器 / 文档). */
@@ -56,6 +65,7 @@ export function mountSceneCard(
 
   let props: SceneCardProps = initial;
   let body: HTMLElement | null = null;
+  let select: AppSelect | null = null;
 
   const buildBody = (): HTMLElement => {
     const content = props.content ?? {};
@@ -65,6 +75,8 @@ export function mountSceneCard(
   };
 
   const render = (): void => {
+    select?.destroy();
+    select = null;
     el.innerHTML = "";
     const head = document.createElement("div");
     head.className = "kit-sc-h";
@@ -74,7 +86,7 @@ export function mountSceneCard(
     head.appendChild(cap);
 
     if (props.kind === "terminal" || props.kind === "code") {
-      const select = mountAppSelect({
+      select = mountAppSelect({
         label: props.kind === "terminal" ? "终端主题" : "编辑器主题",
         value: props.themeId ?? "",
         options:
@@ -110,6 +122,7 @@ export function mountSceneCard(
       applyEditorTheme(body, props.themeId);
     }
     el.appendChild(body);
+    showFallbackNote(cap, body);
   };
 
   render();
@@ -207,7 +220,7 @@ export function mountFullscreenScene(
     title.textContent = current.caption;
     prev.style.display = current.onPrev ? "" : "none";
     next.style.display = current.onNext ? "" : "none";
-    themeHost.innerHTML = "";
+    themeSelect?.destroy();
     themeSelect = null;
     if (current.kind === "terminal" || current.kind === "code") {
       themeSelect = mountAppSelect({
@@ -248,12 +261,14 @@ export function mountFullscreenScene(
       applyEditorTheme(body, current.themeId);
     }
     bodyHost.appendChild(body);
+    showFallbackNote(title, body);
   };
 
   let closed = false;
   const close = (): void => {
     if (closed) return;
     closed = true;
+    themeSelect?.destroy();
     document.removeEventListener("keydown", escape);
     current.onClose();
     zf.classList.add("out");

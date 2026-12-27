@@ -12,10 +12,8 @@ import { mountScenes } from "./scenes";
  * as the grid; the mode itself lives in the store, so mode round trips
  * preserve it.
  *
- * The stage is rebuilt only on mode changes — the character map and the
- * scenes each manage their own re-renders so their containers survive
- * state updates. Mode switches never reset the merge state: rules,
- * picks, and settings live in the store, not in either stage.
+ * Mount each view once. Both own subscriptions and global listeners for
+ * the workspace lifetime. Only the active view belongs to the stage.
  *
  * 定位 from scene mode switches to the character map first (the
  * prototype's own goto behavior), then jumps and scrolls to the cell.
@@ -70,6 +68,7 @@ export function mountContent(root: HTMLElement, fullscreenHost: HTMLElement): vo
   });
   modebar.appendChild(gotoInput);
 
+  const views = new Map<ContentMode, HTMLElement>();
   let lastMode: ContentMode | null = null;
   const render = (): void => {
     const { mode, customPreview } = store.get();
@@ -80,15 +79,15 @@ export function mountContent(root: HTMLElement, fullscreenHost: HTMLElement): vo
     if (previewInput.value !== customPreview) previewInput.value = customPreview;
     if (mode === lastMode) return;
     lastMode = mode;
-    if (mode === "charmap") {
-      stage.dataset.mode = "charmap";
-      stage.innerHTML = `<div class="charmap"></div>`;
-      mountCharmap(stage.querySelector<HTMLElement>(".charmap")!);
-    } else {
-      stage.dataset.mode = "scene";
-      stage.innerHTML = `<div class="scenes"></div>`;
-      mountScenes(stage.querySelector<HTMLElement>(".scenes")!, fullscreenHost);
-    }
+    stage.dataset.mode = mode;
+    const mounted = views.get(mode);
+    const view = mounted ?? document.createElement("div");
+    stage.replaceChildren(view);
+    if (mounted) return;
+    views.set(mode, view);
+    view.className = mode === "charmap" ? "charmap" : "scenes";
+    if (mode === "charmap") mountCharmap(view);
+    else mountScenes(view, fullscreenHost);
   };
   store.subscribe(render);
   render();
