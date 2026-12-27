@@ -718,6 +718,8 @@ class TestBuildLifecycle:
         last: dict[str, Any] = {}
         while time.monotonic() < deadline:
             last = client.get(f"/builds/{build_id}").json()
+            if last["status"] == "running":
+                assert last["stage"], "a running job must already have a visible stage"
             if last["status"] == "failed":
                 raise AssertionError(f"build failed: {last.get('error')}")
             if last.get("stage") == stage:

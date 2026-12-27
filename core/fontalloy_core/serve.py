@@ -942,7 +942,11 @@ class _BuildWorker(threading.Thread):
         with state.lock:
             if job.status == "cancelled":
                 return
-        state.mark(job, status="running", started_at=_now())
+            # Claim the job in the same critical section as the cancellation
+            # check. Verifying the selected files is part of loading them.
+            job.status = "running"
+            job.started_at = _now()
+            job.stage = "loading"
         try:
             state.verify_inputs(job.recipe)
             job.build_dir = state.scratch_for(job)
