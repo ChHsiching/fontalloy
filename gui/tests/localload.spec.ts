@@ -1,5 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
-import { mkdir, mkdtemp, readdir, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { existsSync } from "node:fs";
 import { spawn } from "node:child_process";
@@ -11,6 +11,7 @@ import {
   pointerClick,
   waitForFontsReady,
 } from "./helpers";
+import { verifyJourneyFont } from "./journey-font";
 import { generateBigTtc, spawnServeOverFonts } from "./serve";
 
 /**
@@ -27,7 +28,7 @@ import { generateBigTtc, spawnServeOverFonts } from "./serve";
  * oracle: after the pick, the family's OTHER fifteen faces sit
  * UNLOADED on document.fonts, and repeat-click unload evicts the
  * registration. A second test builds the REAL pipeline ChHsich.ttc
- * (JetBrainsMono NF × an LXGW subset donor) when the dev font pair is
+ * (JetBrainsMono NF × a CJK subset donor) when the dev font pair is
  * present and loads it back the same way — the grafted CJK glyph
  * included.
  */
@@ -57,23 +58,19 @@ async function runE2eFonts(args: string[]): Promise<void> {
   });
 }
 
-/**
- * The real binaries the 16-face fixture builds from: the dev catalog's
- * JetBrainsMono NF cut (the base family) and LXGW WenKai (the donor) —
- * the same directory contract realCatalogFontPaths() pins. Absent on
- * fixture-only machines (the real-pipeline test then skips — the
- * byte-free pins live on the fixture-scale collection below).
- */
-function realPairPaths(): { base: string; lxgw: string } | null {
+/** Only original faces can expose a Regular outline masquerading as Bold. */
+function realFamilyPaths(): { dir: string; donor: string } | null {
   const candidates = [
     process.env.FONTALLOY_DEV_FONT_DIR,
     resolve(repoRoot, "..", "fontalloy", "gui", "prototype", "fonts"),
     resolve(repoRoot, "gui", "prototype", "fonts"),
   ].filter((p): p is string => typeof p === "string" && p.length > 0);
   for (const dir of candidates) {
-    const base = resolve(dir, "JetBrainsMonoNerdFont-Regular.ttf");
-    const lxgw = resolve(dir, "LXGWWenKai-Regular.ttf");
-    if (existsSync(base) && existsSync(lxgw)) return { base, lxgw };
+    if (!existsSync(resolve(dir, "JetBrainsMonoNerdFont-Bold.ttf"))) continue;
+    for (const name of ["LXGWWenKai-Regular.ttf", "MapleMonoCN-Regular.ttf"]) {
+      const donor = resolve(dir, name);
+      if (existsSync(donor)) return { dir, donor };
+    }
   }
   return null;
 }
@@ -229,7 +226,7 @@ test.describe("round 20 / ticket 34: local loading by path+URL", () => {
 
       // The auto-selected anchor reads the family's own Regular face
       // (the 400-upright representative — the file's first face is
-      // Bold; the collapsed round-19 behavior showed exactly that).
+      // Thin; the collapsed round-19 behavior showed exactly that).
       await expect(
         page.locator('[data-role="picker-en"] .kit-hd b'),
       ).toHaveText(family);
@@ -313,23 +310,19 @@ test.describe("round 20 / ticket 34: local loading by path+URL", () => {
   test("the REAL pipeline ttc loads the same way when the real fonts are present", async ({
     page,
   }) => {
-    // The owner's exact artifact: 16 REAL JetBrainsMono faces + a REAL
-    // LXGW subset donor, merged by the REAL pipeline into a 16-face
-    // ChHsich.ttc, loaded back by path — the grafted CJK glyph renders
-    // in the family. Requires the dev font pair (FONTALLOY_DEV_FONT_DIR
-    // or the prototype fonts dir); skips on fixture-only machines
-    // (fetching real fonts is out of the suite's IO bounds).
     test.setTimeout(300_000);
-    const real = realPairPaths();
-    test.skip(real === null, "the real font pair is not present");
-    const pair = real!;
+    const real = realFamilyPaths();
+    test.skip(!process.env.CI && real === null, "need all JetBrainsMono NF faces and a CJK donor");
+    if (!real) throw new Error("The CI real-font staging step did not deliver the family");
+    const files = (await readdir(real.dir)).filter((file) => /^JetBrainsMonoNerdFont-.*\.ttf$/.test(file));
+    expect(files).toHaveLength(16);
     const root = await mkdtemp(resolve(tmpdir(), "fontalloy-r34-pipeline-"));
     const fontsDir = resolve(root, "fonts");
     await mkdir(fontsDir, { recursive: true });
-    await runE2eFonts([fontsDir, "--nf-family", pair.base]);
-    await runE2eFonts([fontsDir, "--subset-donor", pair.lxgw]);
+    for (const file of files) await copyFile(resolve(real.dir, file), resolve(fontsDir, file));
+    await runE2eFonts([fontsDir, "--subset-donor", real.donor]);
     const regular = resolve(fontsDir, "JetBrainsMonoNerdFont-Regular.ttf");
-    const donor = resolve(fontsDir, "LXGWSubset-Regular.ttf");
+    const donor = resolve(fontsDir, "CjkSubset-Regular.ttf");
     const service = await spawnServeOverFonts(fontsDir);
     try {
       // Submit the merge over the serve contract, then take the
@@ -366,6 +359,7 @@ test.describe("round 20 / ticket 34: local loading by path+URL", () => {
       ); // 'ttcf'
       const artifactPath = resolve(root, "ChHsich.ttc");
       await writeFile(artifactPath, Buffer.from(artifact));
+      await verifyJourneyFont(artifactPath, { subsetDir: fontsDir });
 
       // The browser local-load flow: the TYPED PATH against the real
       // serve — the scan expands the collection server-side and the
@@ -393,7 +387,7 @@ test.describe("round 20 / ticket 34: local loading by path+URL", () => {
 
       // The auto-selected anchor reads the family's own Regular face
       // (the 400-upright representative — the file's first face is
-      // Bold; the collapsed round-19 behavior showed exactly that).
+      // Thin; the collapsed round-19 behavior showed exactly that).
       await expect(
         page.locator('[data-role="picker-en"] .kit-hd b'),
       ).toHaveText("ChHsich");
@@ -417,22 +411,48 @@ test.describe("round 20 / ticket 34: local loading by path+URL", () => {
       expect(lazy.unloaded).toBe(14);
       expect(faceRequests.length).toBeLessThanOrEqual(3);
 
-      // Rendering the slots pulls real bytes by URL: the family's
-      // Latin AND the grafted CJK glyph, and the 700 slot is its own
-      // face — the weight matrix the pipeline wrote, not the first
-      // face.
-      const oracle = await page.evaluate(async () => {
-        await document.fonts.load('16px "ChHsich"');
-        await document.fonts.load('700 16px "ChHsich"');
-        return {
-          latin: document.fonts.check('16px "ChHsich"', "A"),
-          cjk: document.fonts.check('16px "ChHsich"', "\u4e2d"),
-          bold: document.fonts.check('700 16px "ChHsich"', "A"),
+      // FontFaceSet.check can report success for fallback text. Compare the
+      // reopened collection's ink and advance with the original files. Keep
+      // these test-only reference faces out of the lazy-load count above.
+      const samples = await Promise.all(([
+        ["400", "R", regular],
+        ["700", "R", resolve(fontsDir, "JetBrainsMonoNerdFont-Bold.ttf")],
+        ["italic 400", "R", resolve(fontsDir, "JetBrainsMonoNerdFont-Italic.ttf")],
+        ["400", "中", donor],
+      ] as const).map(async ([slot, ch, path]) => ({
+        slot, ch, source: await readFile(path, "base64"),
+      })));
+      const results = await page.evaluate(async (cases) => {
+        const canvas = document.createElement("canvas");
+        canvas.width = canvas.height = 128;
+        const ctx = canvas.getContext("2d")!;
+        const blank = canvas.toDataURL();
+        const render = (font: string, ch: string) => {
+          ctx.clearRect(0, 0, 128, 128);
+          ctx.font = font;
+          ctx.textRendering = "geometricPrecision";
+          ctx.fillText(ch, 16, 96);
+          return { pixels: canvas.toDataURL(), width: ctx.measureText(ch).width };
         };
-      });
-      expect(oracle.latin).toBe(true);
-      expect(oracle.cjk).toBe(true); // the grafted donor glyph, in the family
-      expect(oracle.bold).toBe(true); // the 700 slot is its own face
+        const distinct = new Set<string>();
+        const mismatches: string[] = [];
+        for (const { slot, ch, source } of cases) {
+          const font = slot + ' 80px "ChHsich"';
+          const faces = await document.fonts.load(font, ch);
+          const actual = render(font, ch);
+          const control = await new FontFace("Control", Uint8Array.from(atob(source), (c) => c.charCodeAt(0))).load();
+          document.fonts.add(control);
+          const expected = render('80px "Control"', ch);
+          document.fonts.delete(control);
+          if (faces.length !== 1 || expected.pixels === blank ||
+              actual.pixels !== expected.pixels || actual.width !== expected.width) {
+            mismatches.push(slot + " " + ch);
+          }
+          distinct.add(expected.pixels);
+        }
+        return { count: distinct.size, mismatches };
+      }, samples);
+      expect(results).toEqual({ count: samples.length, mismatches: [] });
       expect(faceRequests.length).toBeGreaterThanOrEqual(1); // bytes by URL
 
       // ONE local row (the family); the data-only sibling faces never
@@ -478,6 +498,7 @@ test.describe("round 20 / ticket 34: local loading by path+URL", () => {
       ).toHaveText("ChHsich");
     } finally {
       await service.dispose();
+      await rm(root, { recursive: true, force: true });
     }
   });
 

@@ -74,9 +74,9 @@ jobs:
 
       # The real-font specs (countertruth ground truth, the minimal-path
       # synthesis, design real-pair, sceneparity, round11shots) need the
-      # two real catalog binaries that never enter git. Stage them from
+      # real catalog binaries that never enter git. Stage them from
       # the manifest's pinned upstream artifacts (zip sha verified), the
-      # same pair the local runs stage: JetBrainsMono Nerd Font Regular
+      # same pair the local runs stage: all 16 JetBrainsMono Nerd Font faces
       # + the Maple Mono NF-CN Regular face (staged under the t12 name
       # MapleMonoCN-Regular.ttf the test discovery accepts; the ground
       # truth reads the actual bytes either way).
@@ -94,8 +94,11 @@ jobs:
           echo "af913b6322905348b3f50e4397fedc35b3a880db5effcce7969003051dcd3e94  ${RUNNER_TEMP}/MapleMono-NF-CN.zip" | sha256sum -c -
           .venv/bin/python -m zipfile -e "${RUNNER_TEMP}/JetBrainsMono.zip" "${RUNNER_TEMP}/jb"
           .venv/bin/python -m zipfile -e "${RUNNER_TEMP}/MapleMono-NF-CN.zip" "${RUNNER_TEMP}/mm"
-          find "${RUNNER_TEMP}/jb" -name 'JetBrainsMonoNerdFont-Regular.ttf' -exec cp {} "$stage/" \;
+          find "${RUNNER_TEMP}/jb" -name 'JetBrainsMonoNerdFont-*.ttf' -exec cp {} "$stage/" \;
           find "${RUNNER_TEMP}/mm" -name 'MapleMono-NF-CN-Regular.ttf' -exec cp {} "$stage/MapleMonoCN-Regular.ttf" \;
+          test -s "$stage/MapleMonoCN-Regular.ttf"
+          test -s "$stage/JetBrainsMonoNerdFont-Regular.ttf"
+          test "$(find "$stage" -name 'JetBrainsMonoNerdFont-*.ttf' | wc -l)" -eq 16
           ls -la "$stage"
           echo "FONTALLOY_DEV_FONT_DIR=${stage}" >> "$GITHUB_ENV"
           echo "dir=$stage" >> "$GITHUB_OUTPUT"

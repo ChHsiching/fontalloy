@@ -1,4 +1,4 @@
-"""Check every face in the two real-font journeys, without using the merger."""
+"""Check every face in real-font tests, without using the merger."""
 
 import argparse
 import json
@@ -20,14 +20,20 @@ def ink(font: TTFont, cp: int) -> tuple:
     return tuple(coords), tuple(ends), bytes(f & 1 for f in flags), font["hmtx"][name]
 
 
-def check(target: Path, fonts: Path, medium_pair: bool) -> None:
+def check(target: Path, fonts: Path, medium_pair: bool, subset: bool) -> None:
     pattern = "Medium*" if medium_pair else "*"
     sources = {}
-    for path in (fonts / "JetBrainsMono").glob(f"JetBrainsMonoNerdFont-{pattern}.ttf"):
+    family_dir = fonts if subset else fonts / "JetBrainsMono"
+    for path in family_dir.glob(f"JetBrainsMonoNerdFont-{pattern}.ttf"):
         with TTFont(path, lazy=True) as font:
             sources[style(font)] = path
     assert len(sources) == (2 if medium_pair else 16), sources
-    cjk = fonts / "MapleMono-NF-CN" / "MapleMono-NF-CN-Regular.ttf"
+    if subset:
+        cjk = fonts / "CjkSubset-Regular.ttf"
+        ideographs = (0x4E00, 0x4E2D, 0x4EBA)
+    else:
+        cjk = fonts / "MapleMono-NF-CN" / "MapleMono-NF-CN-Regular.ttf"
+        ideographs = (0x4E2D, 0x56FD, 0x6587, 0x6C49, 0x3001, 0x3042)
     expected = sorted(set(sources) | {(400, False)})
     seen = set()
     with TTCollection(target, lazy=True) as merged, TTFont(cjk, lazy=True) as donor:
@@ -53,7 +59,7 @@ def check(target: Path, fonts: Path, medium_pair: bool) -> None:
                     assert getattr(font["hhea"], name) == getattr(base["hhea"], name)
                 for cp in map(ord, "HjRg01"):
                     assert ink(font, cp) == ink(base, cp), (postscript, hex(cp), "Latin")
-                for cp in (0x4E2D, 0x56FD, 0x6587, 0x6C49, 0x3001, 0x3042):
+                for cp in ideographs:
                     assert ink(font, cp) == ink(donor, cp), (postscript, hex(cp), "CJK")
     print(json.dumps(expected))
 
@@ -63,5 +69,6 @@ if __name__ == "__main__":
     parser.add_argument("target", type=Path)
     parser.add_argument("fonts", type=Path)
     parser.add_argument("--medium-pair", action="store_true")
+    parser.add_argument("--subset", action="store_true")
     args = parser.parse_args()
-    check(args.target, args.fonts, args.medium_pair)
+    check(args.target, args.fonts, args.medium_pair, args.subset)

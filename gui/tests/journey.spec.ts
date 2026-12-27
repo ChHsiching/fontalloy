@@ -2837,7 +2837,7 @@ test.describe("user journey", () => {
           const savedLine = page.locator("[data-build-saved-path]").first();
           await expect(savedLine).toContainText(/\.ttc$/);
           const savedPath = (await savedLine.getAttribute("title"))!;
-          await verifyJourneyFont(savedPath.trim(), true);
+          await verifyJourneyFont(savedPath.trim(), { mediumPair: true });
           // Save As must transfer the same collection and keep its extension.
           await pointerClick(
             page,
@@ -2848,7 +2848,7 @@ test.describe("user journey", () => {
           });
           expect(dialogSaveCalls).toBe(1);
           const copy = await savedLine.getAttribute("title");
-          await verifyJourneyFont(copy!.trim(), true);
+          await verifyJourneyFont(copy!.trim(), { mediumPair: true });
         });
 
         await step("J9.6 a second build queues while the first owns the worker", async () => {
