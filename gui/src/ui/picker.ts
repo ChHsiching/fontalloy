@@ -95,6 +95,18 @@ let lastOpenedRole: PickerRole | null = null;
  *  尚未加载字体 cards with no visible result). */
 const pickerRegistry = new Map<PickerRole, FontPicker>();
 
+// The two pickers may request the same registration before it loads.
+// Share its validation and keep it alive until both choices settle.
+const pendingPicks = new WeakMap<LoadedFont, { ready: Promise<void>; users: number }>();
+
+function evictUnused(font: LoadedFont): void {
+  const { fonts, selected } = store.get();
+  if (fonts.includes(font) && !pendingPicks.has(font) &&
+      !Object.values(selected).includes(font.cssFamily)) {
+    evictCssFamily(font.cssFamily);
+  }
+}
+
 /** Open a mounted picker's popup by role (no-op when not mounted). */
 export function openFontPicker(role: PickerRole): void {
   pickerRegistry.get(role)?.open();
@@ -494,9 +506,38 @@ export function mountPicker(
     if (!next) return;
     const updated = { ...selected, [options.role]: cssKey };
     store.set({ selected: updated });
-    if (prior && prior.family === next.family && prior.origin === next.origin &&
-        !Object.values(updated).includes(prior.cssFamily)) {
-      evictCssFamily(prior.cssFamily);
+    // Catalog and system rows can be loaded again from their listing.
+    // Keep local imports in the picker unless replaced by a new version.
+    if (prior && (prior.origin !== "local" ||
+        (next.origin === "local" && prior.family === next.family))) {
+      evictUnused(prior);
+    }
+  };
+
+  const selectRegistered = async (
+    cssKey: string,
+    action: number,
+    chip?: { display: string; id: string | null },
+  ): Promise<boolean> => {
+    const font = store.get().fonts.find(f => f.cssFamily === cssKey);
+    if (!font) return false;
+    const pending = pendingPicks.get(font) ?? { ready: loadDefaultSlotWithBudget(cssKey), users: 0 };
+    pendingPicks.set(font, pending);
+    pending.users++;
+    try {
+      await pending.ready;
+      if (action !== intent || !store.get().fonts.includes(font)) return false;
+      if (chip) {
+        if (chip.id === null) variantSelections.delete(chip.display);
+        else variantSelections.set(chip.display, chip.id);
+      }
+      selectLoaded(cssKey);
+      return true;
+    } finally {
+      if (--pending.users === 0) {
+        pendingPicks.delete(font);
+        evictUnused(font);
+      }
     }
   };
 
@@ -610,20 +651,11 @@ export function mountPicker(
    * keeps it.
    */
   const unloadSlotPick = (): void => {
-    ++intent;
-    const prior = store.get().selected[options.role];
-    if (prior !== null) {
-      const other = options.role === "en" ? "cjk" : "en";
-      if (
-        store.get().fonts.some((f) => f.cssFamily === prior) &&
-        store.get().selected[other] !== prior
-      ) {
-        evictCssFamily(prior);
-      }
-    }
-    store.set({
-      selected: { ...store.get().selected, [options.role]: null },
-    });
+    beginPick();
+    const { fonts, selected } = store.get();
+    const prior = fonts.find(f => f.cssFamily === selected[options.role]);
+    store.set({ selected: { ...selected, [options.role]: null } });
+    if (prior) evictUnused(prior);
   };
 
   const selectCatalogEntry = async (
@@ -635,14 +667,7 @@ export function mountPicker(
     try {
       const cssKey = ensureCatalogRegistered(family, variant);
       if (!cssKey) throw new Error("no usable faces");
-      await loadDefaultSlotWithBudget(cssKey);
-      if (action !== intent) return false;
-      if (chip) {
-        if (chip.id === null) variantSelections.delete(chip.display);
-        else variantSelections.set(chip.display, chip.id);
-      }
-      selectLoaded(cssKey);
-      return true;
+      return await selectRegistered(cssKey, action, chip);
     } catch (err) {
       if (action === intent) {
         error = err instanceof FontLoadBudgetError
@@ -727,7 +752,7 @@ export function mountPicker(
     try {
       // The shared abort budget applies here too: a system face's byte
       // fetch can hang exactly like a catalog face's.
-      await loadDefaultSlotWithBudget(cssKey);
+      await selectRegistered(cssKey, action);
     } catch (err) {
       if (action !== intent) return;
       appMessages().push({
@@ -739,8 +764,6 @@ export function mountPicker(
       });
       return;
     }
-    if (action !== intent) return;
-    store.set({ selected: { ...store.get().selected, [options.role]: cssKey } });
   };
 
   /**
@@ -1209,17 +1232,15 @@ export function mountPicker(
           void selectCatalogEntry(cut?.family ?? display.id, cut?.variant ?? null);
           return;
         }
-        beginPick();
         if (
-          !fonts.some((f) => f.cssFamily === id) &&
+          !fonts.some((f) => f.cssFamily === id && f.origin !== "system") &&
           systemFamilies().some((f) => f.family === id)
         ) {
           void selectSystemFamily(id);
           return;
         }
-        store.set({
-          selected: { ...store.get().selected, [options.role]: id },
-        });
+        beginPick();
+        selectLoaded(id);
       },
       onChip: (rowId, chipId) => {
         const displayId = displayByRowId.get(rowId);
@@ -1295,6 +1316,7 @@ export function mountPicker(
     },
     close: () => popup.close(),
     destroy: () => {
+      ++intent;
       localFlows.delete(options.role);
       pickerRegistry.delete(options.role);
       unsubscribeStore();

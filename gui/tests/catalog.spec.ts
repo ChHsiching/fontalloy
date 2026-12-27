@@ -841,6 +841,49 @@ test.describe("the serve-backed catalog", () => {
     }
   });
 
+  test("replacing a catalog family releases prior and superseded faces", async ({ page }) => {
+    const { url, dispose } = await startCatalogServe(FAMILY_SPECS.slice(0, 2));
+    const gate = new Gate();
+    try {
+      const nameA = await parsedDisplayName(url, FONT_A);
+      const nameB = await parsedDisplayName(url, FONT_B);
+      await openOnServe(page, url);
+      await sweepDone(page);
+      const header = page.locator('[data-role="picker-en"] .kit-hd');
+      const pick = async (name: string) => {
+        await pointerClick(page, header);
+        await pointerClick(page, catalogRow(page, name));
+        await expect(enPopup(page)).toBeHidden();
+      };
+
+      // The first pick is still decoding when a different row wins.
+      const urlB = "**/catalog/faces/AlloySerif/**";
+      await page.route(urlB, async route => {
+        await gate.held;
+        await route.continue();
+      });
+      const requested = page.waitForRequest(urlB, { timeout: 15_000 });
+      await pick(nameB);
+      await requested;
+      await pick(nameA);
+      await expect(header.locator("b")).toHaveText(nameA);
+      gate.release();
+      await waitForFontsReady(page);
+      await expect(header.locator("b")).toHaveText(nameA);
+      expect.soft(await faceInventory(page, "AlloySerif")).toEqual([]);
+      expect(await faceInventory(page, "AlloySans")).toEqual(["400/normal"]);
+
+      // A normal replacement must also release all of the old family.
+      await pick(nameB);
+      await expect(header.locator("b")).toHaveText(nameB);
+      expect(await faceInventory(page, "AlloySans")).toEqual([]);
+      expect(await faceInventory(page, "AlloySerif")).toEqual(["400/normal"]);
+    } finally {
+      gate.release();
+      await dispose();
+    }
+  });
+
   test("a failed family gets a plain retry message and others stay pickable", async ({
     page,
   }) => {

@@ -145,14 +145,29 @@ test("system fonts list by coverage, pick as URL faces, evict on unload, and bui
     await expect(cjkPopup.locator(".kit-fp", { hasText: "AlloyBoth" })).toHaveCount(1);
     await expect(cjkPopup.locator(".kit-fp", { hasText: "AlloyEN" })).toHaveCount(0);
 
-    // Pick the both-coverage family: the faces register as URL
-    // FontFaces (lazy — bytes stream from /system-fonts/file only as
-    // slots render), and the card reads the family.
-    await pointerClick(
-      page,
-      cjkPopup.locator(".kit-fp", { hasText: "AlloyBoth" }),
-    );
+    // The same pending face must validate for both slots. A second
+    // click must not publish a still-loading registration as a pick.
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const faceUrl = /\/system-fonts\/file\?/;
+    await page.route(faceUrl, async route => {
+      await blocked;
+      await route.continue();
+    }, { times: 1 });
+    const enHeader = page.locator('[data-role="picker-en"] .kit-hd');
+    try {
+      const requested = page.waitForRequest(faceUrl);
+      await pointerClick(page, cjkPopup.locator(".kit-fp", { hasText: "AlloyBoth" }));
+      await requested;
+      await pointerClick(page, enHeader);
+      await pointerClick(page, enPopup.locator(".kit-fp", { hasText: "AlloyBoth" }));
+      await expect(enPopup).toBeHidden();
+      await expect(enHeader.locator("b")).toHaveText("尚未加载字体");
+    } finally {
+      release();
+    }
     await waitForFontsReady(page);
+    await expect(enHeader.locator("b")).toHaveText("AlloyBoth");
     await expect(
       page.locator("[data-role='picker-cjk'] .kit-hd .kit-hdc b"),
     ).toHaveText("AlloyBoth", { timeout: 30_000 });
@@ -166,6 +181,25 @@ test("system fonts list by coverage, pick as URL faces, evict on unload, and bui
     });
     expect(renders.latin).toBe(true);
     expect(renders.cjk).toBe(true);
+
+    // Two slots can share a system face. Replacing one slot may only
+    // discard a family after the last slot has stopped using it.
+    const switchTo = async (slot: "en" | "cjk", family: string) => {
+      const header = page.locator(`[data-role='picker-${slot}'] .kit-hd`);
+      await pointerClick(page, header);
+      const popup = slot === "en" ? enPopup : cjkPopup;
+      await pointerClick(page, popup.locator(".kit-fp", { hasText: family }));
+      await expect(header.locator("b")).toHaveText(family);
+    };
+    await switchTo("cjk", "AlloyCJK");
+    expect(await facesOf(page, "AlloyBoth")).toEqual(["400/normal"]);
+    expect(await facesOf(page, "AlloyCJK")).toEqual(["400/normal"]);
+    await switchTo("cjk", "AlloyBoth");
+    expect(await facesOf(page, "AlloyCJK")).toEqual([]);
+    await pointerClick(page, page.locator('[data-role="picker-en"] .kit-hd'));
+    await pointerClick(page, enPopup.locator(".kit-fp", { hasText: "AlloyBoth" }));
+    await expect(page.locator("[data-role='picker-en'] .kit-hd b")).toHaveText("尚未加载字体");
+    expect(await facesOf(page, "AlloyBoth")).toEqual(["400/normal"]);
 
     // Repeat-click unload EVICTS the system pick (ticket #34): the
     // family's faces come off document.fonts and the slot returns to
