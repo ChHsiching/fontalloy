@@ -2092,6 +2092,15 @@
   color: var(--ink2);
 }
 
+/* The scene controls line spacing. Giving each character its own full
+ * leading makes a mixed line inherit the tallest ascent and deepest
+ * descent from different fonts. Keep the shared baseline and ink size. */
+.kit-term [data-cp],
+.kit-code [data-cp],
+.kit-doc [data-cp] {
+  line-height: 1;
+}
+
 .kit-sc [data-fallback],
 .kit-zf [data-fallback] {
   text-decoration: underline dotted currentColor;
