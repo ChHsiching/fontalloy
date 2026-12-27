@@ -341,6 +341,8 @@ def _scan_face(path: Path, index: int) -> FaceInfo:
     """Read one face's identity without loading it as a merge input."""
     try:
         font = TTFont(path, fontNumber=index)
+    except MemoryError:
+        raise
     except Exception as exc:  # fontTools raises TTLibError and friends
         raise BuildError(f"file is not a valid font: {path} ({exc})") from None
     try:
@@ -355,7 +357,7 @@ def _scan_face(path: Path, index: int) -> FaceInfo:
             variable="fvar" in font,
             style_consistent=style_consistent,
         )
-    except BuildError:
+    except (BuildError, MemoryError):
         raise
     except Exception as exc:  # round 27: a truncated table read inside
         # the identity pass is as fatal as an unopenable file — convert

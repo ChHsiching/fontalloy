@@ -496,6 +496,23 @@ class TestScanPathsNeverParseInServe:
         assert document["families"][0]["family"] == "MemLocal"
         assert parse_counter == []
 
+    @pytest.mark.parametrize("step", ["TTFont", "_style_identity"])
+    def test_directory_worker_does_not_label_a_quota_failure_as_a_corrupt_font(
+        self, tmp_path, monkeypatch, step
+    ):
+        from fontalloy_core import font_worker, load
+
+        font = synth_font(tmp_path / "Dir.ttf", family="MemDir", codepoints=(0x41,))
+        out = tmp_path / "verdict.json"
+
+        def exhausted(*args, **kwargs):
+            raise MemoryError
+
+        monkeypatch.setattr(load, step, exhausted)
+        with pytest.raises(MemoryError):
+            font_worker._scan_font_dirs({"paths": [str(font)], "out": str(out)})
+        assert not out.exists()
+
     def test_the_fonts_directory_scan_never_parses_in_the_caller(
         self, tmp_path, parse_counter
     ):

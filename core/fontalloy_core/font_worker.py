@@ -155,6 +155,9 @@ def _scan_font_dirs(job: dict[str, Any]) -> None:
                 for face in family.faces
             ]
             files[raw] = {"error": False, "faces": rows}
+        except MemoryError:
+            # A quota failure is not evidence that the font is unreadable.
+            raise
         except Exception:
             files[raw] = {"error": True, "faces": []}
         _yield_between_files()

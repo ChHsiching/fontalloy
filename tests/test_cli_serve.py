@@ -1018,6 +1018,27 @@ class TestFontsScan:
     a background scan thread, a disk-backed fingerprint cache, a ready
     flag, and handlers that never run fontTools inline."""
 
+    def test_interrupted_directory_worker_does_not_hide_good_fonts_after_restart(
+        self, tmp_path: Path, monkeypatch
+    ):
+        from fontalloy_core import quota
+        from fontalloy_core.fonts_scan import load_cache, scan_font_dirs
+
+        path = tmp_path / "Good.ttf"
+        synth_font(path, family="StillReadable", codepoints=(0x41,))
+        cache = tmp_path / "cache.json"
+
+        def interrupted(job, **kwargs):
+            raise quota.WorkerError("worker was interrupted")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(quota, "run_worker", interrupted)
+            first = scan_font_dirs((tmp_path,), cache_file=cache)
+            assert first.skipped == (path,)
+
+        again = scan_font_dirs((tmp_path,), previous=load_cache(cache), cache_file=cache)
+        assert [face.family for face in again.faces] == ["StillReadable"]
+
     def test_the_disk_cache_round_trips_and_scans_incrementally(
         self, tmp_path: Path
     ):
