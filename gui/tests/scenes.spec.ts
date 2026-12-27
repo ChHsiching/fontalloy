@@ -1,7 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
-import { mkdtemp, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { resolve } from "node:path";
+import { readFile, writeFile } from "node:fs/promises";
 import { generateFonts, startServeFixture, type ServeFixture } from "./serve";
 import {
   assertNoJsErrors,
@@ -631,20 +629,21 @@ test.describe("scene previews and synthesis settings", () => {
     });
     const submissions: Array<Record<string, unknown>> = [];
     const saved: string[] = [];
+    let saveNumber = 0;
     try {
       // The save stand-in (the synthesize flow saves through it).
-      const saveDir = await mkdtemp(resolve(tmpdir(), "fontalloy-save-"));
       await page.exposeFunction("__fontalloyTestSave", async (name: string, b64: string) => {
-        const target = resolve(saveDir, name);
+        const target = test.info().outputPath(`${++saveNumber}-${name}`);
         await writeFile(target, Buffer.from(b64, "base64"));
         saved.push(target);
         return target;
       });
-      await page.addInitScript(() => {
+      await page.addInitScript((url: string) => {
         const config = window as unknown as {
           __FONTALLOY_CONFIG__: Record<string, unknown>;
         };
         config.__FONTALLOY_CONFIG__ = {
+          serveUrl: url,
           saveArtifact: async (
             _name: string,
             _bytes: Uint8Array,
@@ -658,20 +657,12 @@ test.describe("scene previews and synthesis settings", () => {
               : { saved: true, path };
           },
         };
-      });
-      await page.addInitScript((url: string) => {
-        const config = window as unknown as {
-          __FONTALLOY_CONFIG__: Record<string, unknown>;
-        };
-        config.__FONTALLOY_CONFIG__ ??= {};
-        config.__FONTALLOY_CONFIG__.serveUrl = url;
       }, service.url);
-      // Capture every recipe the page POSTs (the wire the app speaks).
-      await page.route("**/builds", async (route) => {
-        if (route.request().method() === "POST") {
-          submissions.push(route.request().postDataJSON());
+
+      page.on("request", (request) => {
+        if (request.url() === service.url + "/builds" && request.method() === "POST") {
+          submissions.push(request.postDataJSON());
         }
-        await route.continue();
       });
 
       collectJsErrors(page, jsErrors);
@@ -682,13 +673,17 @@ test.describe("scene previews and synthesis settings", () => {
       const synthesize = page.locator(".topbar [data-role='synthesize']");
       await expect(synthesize).toHaveAttribute("aria-disabled", "false");
 
+      // A queued row appears before path resolution and the save probe.
+      // Wait for the real POST as well before inspecting each recipe.
+      const submit = async (count: number) => {
+        await pointerClick(page, synthesize);
+        await expect(page.locator(".build-row").nth(count - 1)).toBeVisible({ timeout: 30_000 });
+        await expect.poll(() => submissions.length, { timeout: 30_000 }).toBe(count);
+      };
+
       // Default settings: nothing but base/donors/rules — the core
       // defaults block is simply not sent.
-      await pointerClick(page, synthesize);
-      await expect(page.locator(".build-row").first()).toBeVisible({
-        timeout: 30_000,
-      });
-      expect(submissions.length).toBe(1);
+      await submit(1);
       expect(submissions[0]!).not.toHaveProperty("normalization");
       expect(submissions[0]!).not.toHaveProperty("weights");
 
@@ -696,22 +691,14 @@ test.describe("scene previews and synthesis settings", () => {
       // block (the prototype's compacter width setting as a real knob).
       await pickSetting(page, "baseline", "按中英文字形高度缩放");
       await pickSetting(page, "cjkWidth", "1.8 倍英文宽");
-      await pointerClick(page, synthesize);
-      await expect(page.locator(".build-row").nth(1)).toBeVisible({
-        timeout: 30_000,
-      });
-      expect(submissions.length).toBe(2);
+      await submit(2);
       expect(submissions[1]!.normalization).toEqual({
         mode: "optical",
         width_factor: 1.8,
       });
 
       await pickSetting(page, "weightMode", "仅保留英文字体提供的字重");
-      await pointerClick(page, synthesize);
-      await expect(page.locator(".build-row").nth(2)).toBeVisible({
-        timeout: 30_000,
-      });
-      expect(submissions.length).toBe(3);
+      await submit(3);
       expect(submissions[2]!.normalization).toEqual({
         mode: "optical",
         width_factor: 1.8,
@@ -719,11 +706,7 @@ test.describe("scene previews and synthesis settings", () => {
       expect(submissions[2]!.weight_mode).toBe("base");
 
       await pickSetting(page, "weightMode", "仅保留中文字体提供的字重");
-      await pointerClick(page, synthesize);
-      await expect(page.locator(".build-row").nth(3)).toBeVisible({
-        timeout: 30_000,
-      });
-      expect(submissions.length).toBe(4);
+      await submit(4);
       expect(submissions[3]!.weight_mode).toBe("donor");
 
       // And the builds themselves settle done with the non-default
@@ -731,6 +714,9 @@ test.describe("scene previews and synthesis settings", () => {
       await expect(
         page.locator(".build-row", { hasText: "已保存" }).nth(3),
       ).toBeVisible({ timeout: 60_000 });
+      expect(submissions).toHaveLength(4);
+      expect(saved).toHaveLength(4);
+      for (const path of saved) expect((await readFile(path)).readUInt32BE(0)).toBe(0x00010000);
     } finally {
       await service.dispose();
     }
