@@ -274,6 +274,44 @@ test.describe("repeat-click unload (round 18, owner item 3)", () => {
     await documents.dispose();
   });
 
+  test("a late block count cannot describe a pair that was unloaded", async ({ page }) => {
+    test.setTimeout(60_000);
+    await bootWorkspace(page);
+    await pickAlloySans(page);
+    await pickWenkaiRow(page);
+    await pointerClick(page, page.locator(".kit-cat-g[data-group='latin-europe']"));
+    await pointerClick(page, page.locator(".kit-cat-s[data-block='basic-latin']"));
+    const cell = page.locator(".kit-cell[data-cp='U+0041']");
+    await expect(cell).toHaveAttribute("data-winner", "base");
+
+    // The block count and the grid share one real response. Let it
+    // finish only after the Chinese font has been unloaded.
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => { release = resolve; });
+    const url = "**/precedence-resolve";
+    await page.route(url, async (route) => {
+      await hold;
+      await route.continue();
+    }, { times: 1 });
+    const request = page.waitForRequest(url);
+    try {
+      await pointerClick(page, page.locator(".kit-toolrow .kit-mseg button", { hasText: /^用中文$/ }));
+      await request;
+      await pickWenkaiRow(page);
+      await expect(pairTag(page, "donor")).toBeHidden();
+      await expect(cell).toHaveAttribute("data-winner", "base");
+    } finally {
+      release();
+    }
+    const response = await (await request).response();
+    expect(response?.ok()).toBe(true);
+    await response!.finished();
+    await page.evaluate(() => new Promise<void>((done) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+    expect(await page.locator(".kit-msgs").textContent()).not.toContain("基本拉丁用中文字体");
+    await expect(cell).toHaveAttribute("data-winner", "base");
+  });
+
   test("re-clicking the picked row unloads that slot; the other side and the initial-state rules hold", async ({
     page,
   }) => {

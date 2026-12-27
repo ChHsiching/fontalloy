@@ -254,9 +254,11 @@ export function deeperWinner(cp: number): string | null {
 export async function documentFor(
   rules: readonly EditorRule[],
 ): Promise<PrecedenceDocument | null> {
+  const pair = cachedPair;
   const slots = await resolveSlots();
-  if (slots === null) return null;
-  return (await resolvePreview(slots, rules)).document;
+  if (!slots || pair !== cachedPair) return null;
+  const { document } = await resolvePreview(slots, rules);
+  return pair === cachedPair ? document : null;
 }
 
 /* ------------------------------ refresh ------------------------------ */
