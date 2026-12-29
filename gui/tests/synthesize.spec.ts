@@ -241,6 +241,9 @@ test.describe("sidecar synthesize", () => {
       const saved = page.locator("[data-build-saved-path]").first();
       const saveAs = page.locator("[data-build-saveas]").first();
       const notice = page.locator("[data-build-notice]").first();
+      const error = page.locator("[data-build-error]").first();
+      const stage = page.locator("[data-build-stage]").first();
+      const saving = page.locator('.build-step[title="保存输出"]').first();
       await expect(saveAs).toBeVisible({ timeout: 60_000 });
       const response = await report;
       const buildId = new URL(response.url()).pathname.split("/")[2];
@@ -249,17 +252,28 @@ test.describe("sidecar synthesize", () => {
       if (failFirst) {
         await expect(page.locator("[data-build-saved-label]").first()).toHaveText("未保存");
         await expect(page.locator("[data-build-report]").first()).toBeVisible();
-        await expect(notice).toBeVisible();
-        await expect(notice).toHaveText("无法保存：disk full first");
+        await expect(stage).toHaveText("保存失败");
+        await expect(stage).not.toHaveClass(/is-done/);
+        await expect(saving).toHaveClass(/is-failed/);
+        await expect(saving).not.toHaveClass(/is-passed/);
+        await expect(page.locator(".build-step.is-passed")).toHaveCount(6);
+        await expect(saved).toHaveCSS("display", "none");
+        await expect(error).toBeVisible();
+        await expect(error).toHaveText("无法保存：disk full first");
         await pointerClick(page, saveAs);
-        await expect(notice).toHaveText("无法另存：disk full copy1");
-        await expect(notice).toBeVisible();
+        await expect(error).toHaveText("无法另存：disk full copy1");
+        await expect(error).toBeVisible();
+        await expect(stage).toHaveText("保存失败");
         await expect(saved).toBeHidden();
       } else {
         await expect(saved).toHaveAttribute("title", "/example/output/ChHsich.ttf");
       }
       await pointerClick(page, saveAs);
       await expect(saved).toHaveAttribute("title", "/example/output/copy.ttf");
+      await expect(stage).toHaveText("完成");
+      await expect(saving).toHaveClass(/is-passed/);
+      await expect(saving).not.toHaveClass(/is-failed/);
+      await expect(error).toBeHidden();
       await expect(notice).toBeHidden();
       if (failFirst) {
         await pointerClick(page, saveAs);

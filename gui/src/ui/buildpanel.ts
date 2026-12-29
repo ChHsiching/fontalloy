@@ -211,8 +211,9 @@ function statusText(row: BuildRow): string {
     case "saving":
       return "正在保存";
     case "saved":
-    case "done":
       return "完成";
+    case "done":
+      return row.error === null ? "待保存" : "保存失败";
     case "cancelled":
       // Round 19: the neutral stopped word — the calm failure styling
       // with no error red, and no error box (a cancelled build is not
@@ -1154,10 +1155,12 @@ function renderRow(
 
   const stageEl = rowEl.querySelector<HTMLElement>("[data-build-stage]")!;
   stageEl.textContent = statusText(row);
-  stageEl.classList.toggle("is-done", row.status === "saved" || row.status === "done");
+  const unsaved = row.status === "done";
+  const saveFailed = unsaved && row.error !== null;
+  stageEl.classList.toggle("is-done", row.status === "saved");
   stageEl.classList.toggle(
     "is-failed",
-    row.status === "failed" || row.status === "error",
+    row.status === "failed" || row.status === "error" || saveFailed,
   );
   // Round 19: the cancelled row carries its own neutral class — the
   // calm register of a failure with none of the danger tone (see the
@@ -1165,9 +1168,9 @@ function renderRow(
   stageEl.classList.toggle("is-cancelled", row.status === "cancelled");
 
   // The stepper (round 6): upcoming faint / current active / done
-  // lit-solid. A settled build lights every step — never all-gray at
-  // save; a failed one keeps the completed steps lit and turns the
-  // failing step danger. A cancelled build (round 19) rides the same
+  // lit-solid. A saved build lights every step. When only the destination
+  // failed, the report is still complete and only saving shows an error.
+  // A cancelled build (round 19) rides the same
   // formulas with neither failed nor active set: the steps it finished
   // stay lit, the one it stopped at stays faint — the calm failure
   // shape with none of the danger tone.
@@ -1201,15 +1204,16 @@ function renderRow(
       : row.status === "running" && row.stage === null
         ? 0
         : order.indexOf(stageKey);
-  const settled = row.status === "saved" || row.status === "done";
+  const settled = row.status === "saved" || unsaved;
   const failed = row.status === "failed" || row.status === "error";
   const active = row.status === "running" || handoff;
   const dots = steps.querySelectorAll<HTMLElement>(".build-step");
   dots.forEach((dot, index) => {
-    const passed = settled || (current >= 0 && index < current);
+    const pendingSave = unsaved && order[index] === "saving";
+    const passed = settled ? !pendingSave : current >= 0 && index < current;
     const isCurrent =
       !settled && !failed && current >= 0 && index === current && active;
-    const isFailing = failed && (current < 0 || index === current);
+    const isFailing = (saveFailed && pendingSave) || (failed && (current < 0 || index === current));
     dot.classList.toggle("is-passed", passed);
     dot.classList.toggle("is-current", isCurrent);
     dot.classList.toggle("is-failed", isFailing);

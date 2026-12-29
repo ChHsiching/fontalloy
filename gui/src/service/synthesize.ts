@@ -660,7 +660,8 @@ async function monitorBuild(
       return;
     }
     patchBuild(id, {
-      status: doc.status,
+      // A completed service job still has to reach the user's destination.
+      status: doc.status === "done" ? "saving" : doc.status,
       stage: doc.stage,
       // Round 13's live facts: the serve's doc carries the current
       // stage's quantitative readout in `facts` — WITHOUT forwarding
@@ -693,12 +694,13 @@ async function monitorBuild(
   // that was taken in the meantime, writes NOTHING (the row settles
   // as built-but-unsaved, the artifact stays in the service's
   // scratch, retrievable from the row's 另存为).
-  patchBuild(id, { status: "saving" });
   let report: ReportDocument;
   try {
     report = await client.report(id);
   } catch (err) {
-    patchBuild(id, { status: "error", error: err instanceof Error ? err.message : String(err) });
+    patchBuild(id, {
+      status: "error", stage: "reporting", error: err instanceof Error ? err.message : String(err),
+    });
     return;
   }
   try {
@@ -724,7 +726,7 @@ async function monitorBuild(
     // offer Save As so a bad destination does not force a new merge.
     const message = err instanceof Error ? err.message : String(err);
     patchBuild(id, {
-      status: "done", report, savedPath: null, savedNotice: `无法保存：${message}`,
+      status: "done", report, savedPath: null, error: `无法保存：${message}`,
     });
   }
 }
@@ -843,7 +845,7 @@ export async function saveBuildAs(id: string): Promise<void> {
   const extension = artifactExt(row.report?.output?.format ?? "ttf");
   const suggested = `${row.family || "ChHsich"}.${extension}`;
   const restore = row.savedPath === null ? ("done" as const) : ("saved" as const);
-  patchBuild(id, { status: "saving", error: null });
+  patchBuild(id, { status: "saving", error: null, savedNotice: null });
   try {
     // The service owns the artifact bytes (its build scratch keeps the
     // newest finished builds); the row never carries multi-MB blobs.
@@ -852,7 +854,11 @@ export async function saveBuildAs(id: string): Promise<void> {
       const result = await saveArtifactAs(suggested, font, row.sourcePaths);
       if (!result.saved) {
         // A canceled dialog leaves the row exactly as it was.
-        patchBuild(id, { status: restore, savedNotice: result.notice ?? row.savedNotice });
+        patchBuild(id, {
+          status: restore,
+          error: result.notice ? null : row.error,
+          savedNotice: result.notice ?? row.savedNotice,
+        });
         return;
       }
       patchBuild(id, {
@@ -873,6 +879,9 @@ export async function saveBuildAs(id: string): Promise<void> {
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    patchBuild(id, { status: restore, savedNotice: `无法另存：${message}` });
+    // A failed copy must not invalidate a file already on disk.
+    patchBuild(id, restore === "saved"
+      ? { status: restore, savedNotice: `无法另存：${message}` }
+      : { status: restore, error: `无法另存：${message}` });
   }
 }

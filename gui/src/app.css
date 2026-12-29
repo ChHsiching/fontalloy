@@ -1144,7 +1144,8 @@ body > .kit-pop {
   color: var(--ink2);
 }
 
-.build-saved[hidden] {
+.build-saved[hidden],
+.build-saved-path[hidden] {
   display: none;
 }
 

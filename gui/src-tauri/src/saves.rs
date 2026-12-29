@@ -107,7 +107,15 @@ impl Destination {
         }
         // A full disk or a failed write must leave any prior font intact.
         // No-clobber publication also protects a file created after the probe.
-        let explain = |err| format!("无法写入 {}: {err}", path.display());
+        let explain = |err: std::io::Error| {
+            if err.kind() == ErrorKind::PermissionDenied {
+                "没有写入权限，请另存到其他位置。".to_string()
+            } else if !directory.is_dir() {
+                "输出目录不可用，请另存到其他位置。".to_string()
+            } else {
+                format!("无法写入 {}: {err}", path.display())
+            }
+        };
         let mut staged = tempfile::NamedTempFile::new_in(directory).map_err(explain)?;
         let mut digest = Sha256::new();
         let mut buffer = [0; 64 * 1024];
@@ -185,6 +193,18 @@ mod tests {
         assert!(write(&saves, &approved, b"replacement").unwrap());
         assert_eq!(fs::read(output).unwrap(), b"replacement");
         assert!(output_path("dir", "../other.ttf").is_err());
+    }
+
+    #[test]
+    fn unusable_output_folder_offers_another_location_without_a_temp_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("moved-folder");
+        fs::write(&blocked, b"occupied").unwrap();
+        let saves = Saves::default();
+        let ticket = saves.park(blocked.join("out.ttf"), false, vec![]).unwrap();
+        let message = write(&saves, &ticket, b"font").unwrap_err();
+        assert_eq!(message, "输出目录不可用，请另存到其他位置。");
+        assert_eq!(fs::read(blocked).unwrap(), b"occupied");
     }
 
     #[test]
