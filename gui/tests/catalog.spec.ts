@@ -12,6 +12,7 @@ import {
   fixtureFontPaths,
   pointerClick,
   waitForFontsReady,
+  watchCatalogTitle,
 } from "./helpers";
 import { generateNamedFace, generateWeightedFace, scanMeta, spawnServeOverFonts } from "./serve";
 import {
@@ -1279,10 +1280,12 @@ test.describe("the serve-backed catalog", () => {
     await expect(screen(page)).toBeVisible({ timeout: 10_000 });
     await expect(screen(page)).toHaveAttribute("aria-label", "正在启动字体服务");
     await expect(screen(page).locator(".catalog-bar")).toBeVisible();
+    const titles = await watchCatalogTitle(screen(page));
 
     // The null lands: never stuck on 正在启动字体服务 — the screen
     // closes and the workspace stays alive underneath.
     await expect(screen(page)).toBeHidden({ timeout: 15_000 });
+    expect(await titles()).toEqual(["正在启动字体服务"]);
     await expect(page.locator(".workspace-rail")).toBeVisible();
 
     // The failure surface is the existing picker footer branch: the

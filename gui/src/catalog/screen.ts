@@ -224,6 +224,7 @@ export function mountCatalogScreen(): void {
     return { row, status, error: null };
   };
 
+  let showingIntro = false;
   const render = (): void => {
     const { catalog } = store.get();
     // True only on the render that STARTS the exit fade without a user
@@ -240,9 +241,15 @@ export function mountCatalogScreen(): void {
       outTimer = setTimeout(() => {
         screen.classList.remove("out");
         screen.hidden = true;
+        if (showingIntro) render();
       }, 180);
       autoClosed = !userDismissed;
     }
+
+    // Fade the startup or scope screen as it was. Neither an on-demand
+    // choice nor a failed connection starts a download. Keep updating a
+    // real sync through its final frame and refresh hidden rows on exit.
+    if (!catalog.screen && !screen.hidden && showingIntro) return;
 
     // The connecting variant: the sidecar window owns the panel before
     // any status sample exists. Its label is its own — the download
@@ -256,6 +263,7 @@ export function mountCatalogScreen(): void {
       catalog.screen &&
       catalog.status === "bootstrapping" &&
       catalog.scope === null;
+    showingIntro = connecting || choosing;
     if (connecting) {
       screen.setAttribute("aria-label", "正在启动字体服务");
       titleA.textContent = "正在启动字体服务";

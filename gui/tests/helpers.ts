@@ -4,6 +4,30 @@ import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+/** Record the visible title through the exit animation, including brief flashes. */
+export async function watchCatalogTitle(panel: Locator): Promise<() => Promise<string[]>> {
+  const seen = await panel.evaluateHandle((el) => {
+    const titles = new Set<string>();
+    const heading = el.querySelector<HTMLElement>(".catalog-title")!;
+    const record = () => {
+      if (!el.getClientRects().length) {
+        observer.disconnect();
+        return;
+      }
+      titles.add(heading.innerText.trim());
+    };
+    const observer = new MutationObserver(record);
+    observer.observe(el, { childList: true, attributes: true, subtree: true });
+    record();
+    return titles;
+  });
+  return async () => {
+    const titles = await seen.evaluate((values) => [...values]);
+    await seen.dispose();
+    return titles;
+  };
+}
+
 /**
  * Seam-3 helpers (spec issue #1 "Testing Decisions" / ticket #15):
  * - real pointer/mouse events with elementFromPoint hit-testing guards

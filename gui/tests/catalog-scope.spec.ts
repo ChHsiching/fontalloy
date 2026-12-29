@@ -7,6 +7,7 @@ import {
   collectJsErrors,
   pointerClick,
   waitForFontsReady,
+  watchCatalogTitle,
 } from "./helpers";
 import { generateFonts, generateNamedFace, spawnServeOverFonts } from "./serve";
 import {
@@ -103,8 +104,10 @@ test.describe("first-run catalog scope choice (ADR-0010)", () => {
   test("skipping remembers on-demand and leaves the listing usable", async ({ page }) => {
     const panel = page.locator(".catalog-screen");
     await expect(panel.locator(".catalog-choice")).toBeVisible();
+    const titles = await watchCatalogTitle(panel);
     await pointerClick(page, panel.locator(".catalog-skip"));
     await expect(panel).toBeHidden();
+    expect(await titles()).toEqual([expect.stringContaining("选择字体目录的下载方式")]);
     await expect.poll(async () => (await fetch(`${serveUrl}/catalog/status`)).json())
       .toMatchObject({ scope: "on-demand", state: "ready" });
     await page.reload();
@@ -121,7 +124,8 @@ test.describe("first-run catalog scope choice (ADR-0010)", () => {
     page,
   }) => {
     const screen = page.locator(".catalog-screen");
-    await expect(screen).toBeVisible();
+    await expect(screen.locator(".catalog-choice")).toBeVisible();
+    const titles = await watchCatalogTitle(screen);
     await pointerClick(
       page,
       page
@@ -131,6 +135,7 @@ test.describe("first-run catalog scope choice (ADR-0010)", () => {
     // The serve settles ready on its own and the screen closes NOW —
     // the user chose to start using the app.
     await expect(screen).toBeHidden({ timeout: 15_000 });
+    expect(await titles()).toEqual([expect.stringContaining("选择字体目录的下载方式")]);
 
     // The listing is live with every family — tagged 未下载, not a
     // syncing lie.
