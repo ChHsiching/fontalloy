@@ -229,6 +229,9 @@ export function mountCharGrid(host: HTMLElement): CharGrid {
   // the outer boxes addressable for locate, selection and keyboard focus.
   const nearby = new IntersectionObserver(
     (entries) => {
+      // Detaching the map for scene mode makes every row non-intersecting.
+      // Keep the old viewport until resize has re-paged its visible cursor.
+      if (!wrap.isConnected) return;
       for (const entry of entries) {
         entry.target.classList.toggle("deferred", !entry.isIntersecting);
         if (entry.isIntersecting) {
@@ -270,10 +273,26 @@ export function mountCharGrid(host: HTMLElement): CharGrid {
     }
   };
 
-  // A resize (window, rail collapse, zoom) reflows the tracks; the page
-  // fill must follow the new column count.
-  const observer = new ResizeObserver(() => measureColumns());
+  // The scroll box can shrink while the grid keeps exactly the same
+  // tracks. Follow a cursor clipped by that change, without dragging
+  // someone who scrolled away back to an old search result.
+  let viewportHeight = 0;
+  const observer = new ResizeObserver(() => {
+    if (!wrap.isConnected) return;
+    const oldColumns = columns;
+    measureColumns();
+    const height = wrap.clientHeight;
+    if (oldColumns === columns && height < viewportHeight) {
+      const cursor = grid.querySelector<HTMLElement>(".kit-cell.cur");
+      if (cursor) {
+        const bottom = cursor.getBoundingClientRect().bottom - wrap.getBoundingClientRect().top;
+        if (bottom > height && bottom <= viewportHeight) onColumns?.(columns, cursor.dataset.ch);
+      }
+    }
+    viewportHeight = height;
+  });
   observer.observe(grid);
+  observer.observe(wrap);
 
   const render = (props: CharGridProps): void => {
     onColumns = props.onColumns;

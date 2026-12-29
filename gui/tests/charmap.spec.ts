@@ -246,6 +246,60 @@ test.describe("character map", () => {
     await expect(pager).toHaveText(`第 ${nextLast - 1}/${nextLast} 页`);
   });
 
+  test("returning to a mode keeps its own reading position", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 720 });
+    const locate = page.locator(".kit-modebar [data-role='goto']");
+    const cursor = page.locator('.charmap-grid .kit-cell.cur[data-cp="U+6C38"]');
+    const grid = page.locator(".charmap-grid .kit-gw");
+    const scenes = page.locator(".kit-scene-wrap");
+    const mode = (value: string) =>
+      pointerClick(page, page.locator(`.kit-modebar [data-value='${value}']`));
+    const offset = (el: typeof grid) => el.evaluate(node => node.scrollTop);
+    await locate.fill("U+6C38");
+    await locate.press("Enter");
+    await expect(cursor).toBeInViewport({ ratio: 0.98 });
+    await pointerClick(page, cursor);
+    await expect(page.locator("[data-char-popup].open")).toBeVisible();
+    const original = await offset(grid);
+    expect(original).toBeGreaterThan(300);
+    await mode("scene");
+    await scenes.hover();
+    await page.mouse.wheel(0, 320);
+    await expect.poll(() => offset(scenes)).toBeGreaterThan(150);
+    const reading = await offset(scenes);
+    await mode("charmap");
+    await expect.poll(() => offset(grid)).toBe(original);
+    await expect(cursor.locator(".ch")).toBeInViewport({ ratio: 0.98 });
+    await expect(page.locator("[data-char-popup]")).toBeHidden();
+
+    // Deliberately move away. Returning must not re-run the old query.
+    await grid.hover();
+    await page.mouse.wheel(0, -500);
+    await expect.poll(() => offset(grid)).toBeLessThan(original - 300);
+    const browsing = await offset(grid);
+    await mode("scene");
+    await expect.poll(() => offset(scenes)).toBe(reading);
+    await mode("charmap");
+    await expect.poll(() => offset(grid)).toBe(browsing);
+    await expect(cursor).not.toBeInViewport();
+  });
+
+  test("a shorter window keeps a visible search result, including a resize in scenes", async ({ page }) => {
+    const locate = page.locator(".kit-modebar [data-role='goto']");
+    const glyph = page.locator('.charmap-grid .kit-cell.cur[data-cp="U+6C38"] .ch');
+    for (const detached of [true, false]) {
+      await page.setViewportSize({ width: 1280, height: 1080 });
+      await locate.fill("永");
+      await locate.press("Enter");
+      await expect(glyph).toBeInViewport();
+      await expect.poll(async () => (await glyph.boundingBox())?.y ?? 0).toBeGreaterThan(590);
+      if (detached) await pointerClick(page, page.locator(".kit-modebar [data-value='scene']"));
+      await page.setViewportSize({ width: 1280, height: 600 });
+      if (detached) await pointerClick(page, page.locator(".kit-modebar [data-value='charmap']"));
+      await expect(glyph).toBeInViewport({ ratio: 0.98 });
+    }
+  });
+
   test("a located character stays in view when resizing changes its page", async ({ page }) => {
     const wide = await pageSizeAt(page, 1440);
     const narrow = await pageSizeAt(page, 960);
@@ -278,6 +332,13 @@ test.describe("character map", () => {
     await expect.poll(async () => (await gridGeometry(page)).pageSize).toBe(wide);
     await expect(cursor).toHaveAttribute("data-cp", cp);
     await expect(cursor).toBeInViewport({ ratio: 0.98 });
+
+    await pointerClick(page, page.locator(".kit-modebar [data-value='scene']"));
+    await page.setViewportSize({ width: 960, height: 720 });
+    await pointerClick(page, page.locator(".kit-modebar [data-value='charmap']"));
+    await expect.poll(async () => (await gridGeometry(page)).pageSize).toBe(narrow);
+    await expect(cursor).toHaveAttribute("data-cp", cp);
+    await expect(cursor.locator(".ch")).toBeInViewport({ ratio: 0.98 });
   });
 
   test("locate distinguishes icon allocations from the gaps between them", async ({ page }) => {

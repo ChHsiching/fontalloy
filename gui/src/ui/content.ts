@@ -68,7 +68,7 @@ export function mountContent(root: HTMLElement, fullscreenHost: HTMLElement): vo
   });
   modebar.appendChild(gotoInput);
 
-  const views = new Map<ContentMode, HTMLElement>();
+  const views = new Map<ContentMode, { el: HTMLElement; scroller: HTMLElement; top: number }>();
   let lastMode: ContentMode | null = null;
   const render = (): void => {
     const { mode, customPreview } = store.get();
@@ -78,16 +78,24 @@ export function mountContent(root: HTMLElement, fullscreenHost: HTMLElement): vo
     previewInput.style.display = mode === "scene" ? "" : "none";
     if (previewInput.value !== customPreview) previewInput.value = customPreview;
     if (mode === lastMode) return;
+    // Detaching a view resets its scroll box, even if we keep the DOM.
+    // Remember where the user was reading, including manual scrolling
+    // away from a previous search result.
+    const previous = lastMode && views.get(lastMode);
+    if (previous) previous.top = previous.scroller.scrollTop;
     lastMode = mode;
     stage.dataset.mode = mode;
     const mounted = views.get(mode);
-    const view = mounted ?? document.createElement("div");
-    stage.replaceChildren(view);
-    if (mounted) return;
-    views.set(mode, view);
-    view.className = mode === "charmap" ? "charmap" : "scenes";
-    if (mode === "charmap") mountCharmap(view);
-    else mountScenes(view, fullscreenHost);
+    if (mounted) {
+      stage.replaceChildren(mounted.el);
+      mounted.scroller.scrollTop = mounted.top;
+      return;
+    }
+    const el = document.createElement("div");
+    el.className = mode === "charmap" ? "charmap" : "scenes";
+    stage.replaceChildren(el);
+    const scroller = mode === "charmap" ? mountCharmap(el) : mountScenes(el, fullscreenHost);
+    views.set(mode, { el, scroller, top: 0 });
   };
   store.subscribe(render);
   render();

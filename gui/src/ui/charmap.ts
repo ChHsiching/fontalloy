@@ -893,7 +893,7 @@ function revealCursor(cp: number): void {
 
 /* ------------------------------ mount ------------------------------- */
 
-export function mountCharmap(root: HTMLElement): void {
+export function mountCharmap(root: HTMLElement): HTMLElement {
   // The message stack (round 8, owner item 2) mounts with the first
   // charmap and stays for the page's life (a fixed, body-level layer —
   // later stage remounts reuse the same one).
@@ -1176,6 +1176,7 @@ export function mountCharmap(root: HTMLElement): void {
   store.subscribe(render);
   precedenceStore.subscribe(render);
   render();
+  return grid.el;
 
   /* ---------------- chip bar ---------------- */
 

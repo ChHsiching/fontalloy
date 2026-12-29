@@ -172,7 +172,7 @@ function textProps(
   };
 }
 
-export function mountScenes(root: HTMLElement, fullscreenHost: HTMLElement): void {
+export function mountScenes(root: HTMLElement, fullscreenHost: HTMLElement): HTMLElement {
   zoomHost = fullscreenHost;
   root.innerHTML = `<div class="kit-scene-wrap"></div>`;
   const wrap = root.querySelector<HTMLElement>(".kit-scene-wrap")!;
@@ -230,4 +230,5 @@ export function mountScenes(root: HTMLElement, fullscreenHost: HTMLElement): voi
   store.subscribe(render);
   precedenceStore.subscribe(render);
   render();
+  return wrap;
 }
