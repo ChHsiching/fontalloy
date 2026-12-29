@@ -19,7 +19,7 @@ import pytest
 
 from conftest import fontalloy_exe  # noqa: F401
 from test_cli_serve import running_service
-from test_serve_catalog_sync import build_site, sync_args
+from test_serve_catalog_sync import build_site, sync_args, wait_for_family
 
 FAMILIES = [("FakeCode", ".zip"), ("FakeBright", ".zip")]
 
@@ -44,21 +44,6 @@ def _wait_terminal(client, timeout: float = 30.0) -> dict:
             return last
         time.sleep(0.02)
     raise AssertionError(f"catalog sync never settled: {last}")
-
-
-def _wait_family(client, family: str, timeout: float = 30.0) -> dict:
-    deadline = time.monotonic() + timeout
-    last: dict = {}
-    while time.monotonic() < deadline:
-        last = _status(client)
-        entry = next(
-            (f for f in last["families"] if f["family"] == family), None
-        )
-        if entry and entry["state"] in ("done", "failed"):
-            assert entry["state"] == "done", entry
-            return last
-        time.sleep(0.02)
-    raise AssertionError(f"{family} never fetched: {last}")
 
 
 def _downloaded(catalog_dir: Path) -> list[str]:
@@ -108,7 +93,7 @@ class TestChooseMode:
                 time.sleep(0.02)
             assert _downloaded(cache) == []
             assert client.post(a + "/fetch", {}).status == 202
-            _wait_family(client, "FakeCode")
+            wait_for_family(client, "FakeCode")
             assert _downloaded(cache) == ["FakeCode.zip", "FakeCode.zip.complete"]
 
     def test_no_byte_moves_until_the_scope_lands(
@@ -164,7 +149,7 @@ class TestOnDemandFetch:
 
             accepted = client.post("/catalog/families/FakeCode/fetch", {})
             assert accepted.status == 202, accepted.json()
-            terminal = _wait_family(client, "FakeCode")
+            terminal = wait_for_family(client, "FakeCode")
             others = [
                 f for f in terminal["families"] if f["family"] != "FakeCode"
             ]
@@ -198,7 +183,7 @@ class TestOnDemandFetch:
                 client.post("/catalog/families/FakeCode/fetch", {}).status
                 == 409
             )
-            _wait_family(client, "FakeCode", timeout=15)
+            wait_for_family(client, "FakeCode", timeout=15)
 
 
 class TestFullChoice:

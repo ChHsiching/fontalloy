@@ -204,6 +204,22 @@ def wait_for_terminal(client, timeout: float = 60.0) -> dict[str, Any]:
     raise TimeoutError(f"catalog sync never settled: {last}")
 
 
+def wait_for_family(client, family: str, timeout: float = 30.0) -> dict[str, Any]:
+    """On-demand fetches and repairs can run while the catalog is ready."""
+    deadline = time.monotonic() + timeout
+    last: dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        last = client.get("/catalog/status").json()
+        entry = next(
+            (f for f in last["families"] if f["family"] == family), None
+        )
+        if entry and entry["state"] in ("done", "failed"):
+            assert entry["state"] == "done", entry
+            return last
+        time.sleep(0.02)
+    raise AssertionError(f"{family} never fetched: {last}")
+
+
 @pytest.fixture
 def work_dir(tmp_path: Path) -> Path:
     work = tmp_path / "work"
@@ -520,12 +536,13 @@ class TestHealing:
                 response = client.post("/builds", picks)
                 assert response.status in (400, 409)
             assert "repair" in response.json()["error"]
-            deadline = time.monotonic() + 10
-            while face.read_bytes() != original:
-                assert time.monotonic() < deadline
-                time.sleep(0.05)
-            assert client.get("/catalog/faces/FakeCode/FakeCode-Regular.ttf").data == original
-
+            # ADR-0011 publishes the family marker after replacing the faces.
+            # The file can already look correct while reads still return 409.
+            wait_for_family(client, "FakeCode", timeout=10)
+            assert face.read_bytes() == original
+            response = client.get("/catalog/faces/FakeCode/FakeCode-Regular.ttf")
+            assert response.status == 200
+            assert response.data == original
 
     def test_a_killed_download_leaves_no_false_complete_and_heals(
         self, fontalloy_exe, site, catalog_dir, work_dir, tmp_path
