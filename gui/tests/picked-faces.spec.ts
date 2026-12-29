@@ -647,11 +647,27 @@ test.describe("preview and output use the same picked faces", () => {
     const { donor } = await generateFonts(root, { donorGlyphs: 120, donorAscii: 26 });
     await upload(page, "en", bold);
     await upload(page, "cjk", donor);
-    for (const [key, value] of [["weightMode", "base"], ["baseline", "auto"]]) {
+    const select = async (key: string, value: string) => {
       const row = page.locator(`.settings-rows [data-setting='${key}']`);
       await pointerClick(page, row.locator(".kit-csel"));
       await pointerClick(page, row.locator(`.kit-cso[data-value='${value}']`));
-    }
+    };
+    await select("weightMode", "base");
+    // The first automatic alignment measures both files in workers.
+    // An earlier plain response can also paint A with the base font.
+    const [measured] = await Promise.all([
+      page.waitForResponse(response => {
+        if (!response.url().endsWith("/precedence-resolve") || response.request().method() !== "POST") return false;
+        const { preview } = response.request().postDataJSON();
+        return preview?.weight_mode === "base" && preview.normalization?.mode === "auto";
+      }, { timeout: 12_000 }),
+      select("baseline", "auto"),
+    ]);
+    expect(measured.status()).toBe(200);
+    expect((await measured.json()).preview).toMatchObject({
+      weight: 700,
+      faces: { base: { weight: 700 }, "donor-0": { weight: 400 } },
+    });
     // Both fonts contain A and R. Change only A. The 700 slot borrows
     // the donor's real 400 contours for A and for the missing Han glyph.
     const a = page.locator('.charmap-grid [data-cp="U+0041"]');
