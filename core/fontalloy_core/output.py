@@ -56,6 +56,16 @@ DEFAULT_OUTPUT_FORMAT = "ttf"
 FALLBACK_TIMESTAMP = 1767225600
 
 
+def release_font(font: TTFont) -> None:
+    """Discard a private font after its last use in a build.
+
+    TTFont.close() closes the reader. A decoded cmap can still reference
+    its parent font, keeping every glyph alive until cyclic collection.
+    """
+    font.close()
+    font.tables.clear()
+
+
 def compact_collection_face(font: TTFont, timestamp: int) -> TTFont:
     """Consume one completed TTC member and keep only its encoded tables.
 
@@ -70,8 +80,7 @@ def compact_collection_face(font: TTFont, timestamp: int) -> TTFont:
     adjustment = font["head"].checkSumAdjustment
     buffer = BytesIO()
     font.save(buffer, reorderTables=False)
-    font.close()
-    font.tables.clear()
+    release_font(font)
     buffer.seek(0)
     compact = TTFont(buffer, lazy=True, recalcBBoxes=False, recalcTimestamp=False)
     compact["head"].checkSumAdjustment = adjustment

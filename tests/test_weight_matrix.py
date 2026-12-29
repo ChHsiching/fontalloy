@@ -785,6 +785,38 @@ class TestBorrowReporting:
 class TestMatrixPackaging:
     """The matrix lands through the format machinery; nothing regresses."""
 
+    def test_only_keep_donor_tables_until_their_last_slot(
+        self, tmp_path, matrix_base, weighty_donor, monkeypatch
+    ):
+        from importlib import import_module
+
+        pipeline = import_module("fontalloy_core.build")
+        load = pipeline.load_faces
+        donors = {}
+
+        def record(ref, *, role):
+            faces = load(ref, role=role)
+            if ref.path == weighty_donor:
+                donors.update((face.info.weight, face.font) for face in faces)
+            return faces
+
+        monkeypatch.setattr(pipeline, "load_faces", record)
+        recipe = _recipe(
+            tmp_path,
+            f"base: {matrix_base.name}\ndonors: [{weighty_donor.name}]\n"
+            "weight_mode: base\noutput: {format: ttc}\n",
+        )
+        live = []
+
+        def observe(stage, facts):
+            if stage in ("grafting", "saving"):
+                live.append({w for w, font in donors.items() if font.tables})
+
+        build(recipe, tmp_path / "out.ttc", progress=observe)
+        # The 400 donor serves Regular and Italic. Bold borrows 600.
+        # The unselected 300 face is needed only for source coverage.
+        assert live == [{400, 600}, {400, 600}, {600}, set()]
+
     def test_matrix_builds_are_byte_reproducible(
         self, tmp_path, matrix_base, weighty_donor
     ):

@@ -24,6 +24,7 @@ from fontTools.varLib.instancer import instantiateVariableFont
 from fontTools.varLib.varStore import NO_VARIATION_INDEX
 
 from fontalloy_core.errors import BuildError
+from fontalloy_core.output import release_font
 from fontalloy_core.recipe import FontRef
 
 #: The sfnt tag of a TrueType Collection file.
@@ -212,7 +213,7 @@ def load_faces(ref: FontRef, *, role: str) -> list[LoadedFace]:
             )
     except Exception:
         for face in faces:
-            face.font.close()
+            release_font(face.font)
         raise
     return faces
 
@@ -281,10 +282,10 @@ def _load_face_at(
             ),
         )
     except BuildError:
-        font.close()
+        release_font(font)
         raise
     except Exception as exc:
-        font.close()
+        release_font(font)
         raise BuildError(f"{role} file is not a valid font: {path} ({exc})") from None
 
 

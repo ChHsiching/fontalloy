@@ -22,6 +22,36 @@ from fontalloy_core import BuildError, RecipeError, build
 
 
 class TestSafeOutput:
+    @pytest.mark.parametrize("cancel", [False, True])
+    def test_build_discards_decoded_tables_even_on_cancel(
+        self, recipe_file, tmp_path, monkeypatch, cancel
+    ):
+        from fontalloy_core.errors import BuildCancelled
+
+        # Hold the fonts themselves alive, as a cmap subtable can do until
+        # the next cyclic collection. No timing or memory thresholds needed.
+        seen = set()
+        best_cmap = TTFont.getBestCmap
+
+        def observe(font, *args, **kwargs):
+            seen.add(font)
+            return best_cmap(font, *args, **kwargs)
+
+        monkeypatch.setattr(TTFont, "getBestCmap", observe)
+        target = tmp_path / "out.ttf"
+        if cancel:
+            stages = []
+            with pytest.raises(BuildCancelled):
+                build(
+                    recipe_file, target,
+                    progress=lambda stage, facts: stages.append(stage),
+                    cancelled=lambda: "grafting" in stages,
+                )
+        else:
+            build(recipe_file, target)
+        assert len(seen) >= (2 if cancel else 3)  # inputs plus output readback
+        assert all(not font.tables for font in seen)
+
     @pytest.mark.parametrize("target", ["base.ttf", "donor.ttf", "recipe.yaml"])
     def test_never_replace_an_input(self, recipe_file, target):
         source = recipe_file.parent / target

@@ -96,6 +96,7 @@ from fontalloy_core.output import (
     OUTPUT_FORMATS,
     compact_collection_face,
     output_timestamp,
+    release_font,
     save_output,
 )
 from fontalloy_core.placeholder import face_coverage
@@ -362,7 +363,7 @@ def _build_staged(
     _verify_pinned_sources(recipe)
     bases = load_faces(recipe.base, role="base font")
     for base in bases:
-        fonts.callback(base.font.close)
+        fonts.callback(release_font, base.font)
     # A base pattern that over-matches (two name-table families in one
     # directory — a cut prefix that also prefixes another family's
     # files) would silently mix families into one output: every face is
@@ -383,7 +384,7 @@ def _build_staged(
     for index, ref in enumerate(recipe.donors):
         faces = load_faces(ref, role=f"donor font {index}")
         for face in faces:
-            fonts.callback(face.font.close)
+            fonts.callback(release_font, face.font)
         pools[f"donor-{index}"] = _donor_pool(f"donor-{index}", faces, ref, index)
 
     _stage("planning")
@@ -406,7 +407,7 @@ def _build_staged(
     )
     for slot in slots:
         if slot.borrowed_base is not None:
-            fonts.callback(slot.base.font.close)
+            fonts.callback(release_font, slot.base.font)
     if fmt != "ttc" and len(slots) > 1:
         if recipe.weights:
             raise BuildError(
@@ -455,6 +456,17 @@ def _build_staged(
             donor_id: _pool_placeholders(pool)
             for donor_id, pool in pools.items()
         }
+        # Coverage includes the entire donor pool. After this point only
+        # the chosen faces are needed, some by more than one output slot.
+        last_use = {
+            match.face.font: index
+            for index, slot in enumerate(slots, start=1)
+            for match in slot.donors
+        }
+        for pool in pools.values():
+            for face in pool.faces:
+                if face.font not in last_use:
+                    release_font(face.font)
         # Stage: resolve the precedence rules into the effective table —
         # per slot, since each slot's container is its own output face —
         # then apply the quote/dash width policy (ADR-0003's locale
@@ -541,6 +553,9 @@ def _build_staged(
                 plan,
                 cancelled=cancelled,
             )
+            for donor in donor_fonts.values():
+                if last_use[donor] == index:
+                    release_font(donor)
             # Stage: rewrite the output identity — the full name record
             # set (both platform encodings, nameID 16/17 consistent with
             # 1/2) and the OS/2 corrections (xAvgCharWidth, PANOSE mono)
@@ -559,7 +574,7 @@ def _build_staged(
             apply_os2_corrections(slot.base.font)
             if fmt == "ttc" and len(slots) > 1:
                 compact = compact_collection_face(slot.base.font, timestamp)
-                fonts.callback(compact.close)
+                fonts.callback(release_font, compact)
                 completed.append(compact)
             else:
                 completed.append(slot.base.font)
@@ -592,9 +607,12 @@ def _build_staged(
     output_snapshots = []
     for index in range(len(slots)):
         _check_cancelled()
-        with TTFont(staged, fontNumber=index if fmt == "ttc" else -1, lazy=True) as font:
+        font = TTFont(staged, fontNumber=index if fmt == "ttc" else -1, lazy=True)
+        try:
             output_cmaps.append(set(font.getBestCmap()))
             output_snapshots.append(_face_snapshot(font))
+        finally:
+            release_font(font)
     per_slot_provenance = [
         _provenance(resolution, output_cmap)
         for resolution, output_cmap in zip(resolutions, output_cmaps)
