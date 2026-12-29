@@ -152,6 +152,44 @@ test.describe("character map", () => {
     }
   });
 
+  test("details follow a located glyph through automatic scrolling and page changes", async ({ page }) => {
+    const wide = await pageSizeAt(page, 1440);
+    const narrow = await pageSizeAt(page, 960);
+    const boundary = label(nthCodepoint("cjk-unified", Math.min(wide, narrow)));
+    const locate = page.locator(".kit-modebar [data-role='goto']");
+    const cursor = page.locator(".charmap-grid .kit-cell.cur");
+    const popup = page.getByRole("dialog", { name: "字符详情" });
+    for (const cp of ["U+0067", "U+6C38", boundary]) {
+      await locate.fill(cp);
+      await locate.press("Enter");
+      await expect(cursor).toHaveAttribute("data-cp", cp);
+      await expect(cursor).toBeInViewport({ ratio: 0.98 });
+      await pointerClick(page, cursor);
+      await expect(popup).toContainText(cp);
+      for (const [width, height] of [[1440, 720], [960, 1080], [960, 600], [1280, 720]] as const) {
+        await page.setViewportSize({ width, height });
+        // Allow both the grid's resize observer and the ensuing scroll to run.
+        await page.evaluate(() => new Promise<void>(resolve =>
+          requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
+        ));
+        await expect(cursor).toHaveAttribute("data-cp", cp);
+        await expect(cursor).toBeInViewport({ ratio: 0.98 });
+        await expect(popup).toHaveClass(/\bopen\b/);
+        await expect(popup).toBeInViewport({ ratio: 0.98 });
+        await expect(popup).toContainText(cp);
+        await expect.poll(async () => {
+          const cell = await cursor.boundingBox();
+          const card = await popup.boundingBox();
+          if (!cell || !card) return Infinity;
+          const gap = Math.min(Math.abs(card.y - cell.y - cell.height), Math.abs(cell.y - card.y - card.height));
+          const center = cell.x + cell.width / 2;
+          return Math.max(gap, card.x - center, center - card.x - card.width);
+        }, { message: `${cp} anchored after resizing to ${width}×${height}` }).toBeLessThanOrEqual(10);
+      }
+      await page.keyboard.press("Escape");
+    }
+  });
+
   test("the previous button moves from the displayed last page after a resize", async ({ page }) => {
     const size = categorySize(ALL_CATEGORY_ID);
     const wide = await pageSizeAt(page, 1440);

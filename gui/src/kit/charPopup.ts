@@ -80,12 +80,13 @@ export interface CharPopupFacts {
 export interface CharPopup {
   openAt(cell: HTMLElement, facts: CharPopupFacts): void;
   /**
-   * Re-render the OPEN popup's facts in place (same anchor): the
+   * Re-render the OPEN popup for the same character. The grid can
+   * replace its cell when a resize changes page boundaries. The
    * verdicts ride the serve's resolve document, which lands ASYNC —
    * a popup opened before the document settled must not keep showing
    * the no-document placeholder facts forever.
    */
-  refresh(facts: CharPopupFacts): void;
+  refresh(facts: CharPopupFacts, cell: HTMLElement | undefined): void;
   isOpen(): boolean;
   close(): void;
 }
@@ -222,16 +223,17 @@ export function mountCharPopup(): CharPopup {
     fitPopup(popup, cell.getBoundingClientRect());
   };
 
-  const refresh = (next: CharPopupFacts): void => {
+  const refresh = (next: CharPopupFacts, cell: HTMLElement | undefined): void => {
     if (facts === null) return; // nothing open to refresh
     // Keyboard navigation can change the cursor without an outside click.
-    if (!anchorCell?.isConnected || facts.code !== next.code) {
+    if (!cell?.isConnected || facts.code !== next.code) {
       close();
       return;
     }
+    anchorCell = cell;
     facts = next;
     render(next);
-    fitPopup(popup, anchorCell.getBoundingClientRect());
+    fitPopup(popup, cell.getBoundingClientRect());
   };
 
   baseBtn.addEventListener("click", () => {

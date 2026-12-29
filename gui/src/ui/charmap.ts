@@ -835,41 +835,39 @@ export function locateQuery(raw: string): void {
   const index = codepointIndex(categoryId, cp);
   if (index === null) return; // not browsable here — silent no-op
   navigate(categoryId, Math.floor(index / livePageSize) + 1, cp);
-  revealCursor(cp);
+  window.requestAnimationFrame(() => revealCursor(cp));
 }
 
 function revealCursor(cp: number): void {
-  window.requestAnimationFrame(() => {
-    if (store.get().selectedCodepoint !== cp) return;
-    const cell = activeGrid?.cellAt(String.fromCodePoint(cp));
-    if (!cell?.isConnected || !activeGrid) return;
-    const wrap = activeGrid.el;
-    wrap.style.paddingBottom = "";
-    cell.scrollIntoView({ block: "center" });
+  if (store.get().selectedCodepoint !== cp) return;
+  const cell = activeGrid?.cellAt(String.fromCodePoint(cp));
+  if (!cell?.isConnected || !activeGrid) return;
+  const wrap = activeGrid.el;
+  wrap.style.paddingBottom = "";
+  cell.scrollIntoView({ block: "center" });
 
-    // A tall stack of import messages can cover every visible row.
-    // Keep it on the other side of the located cell when space permits.
-    const box = cell.getBoundingClientRect();
-    const frame = wrap.getBoundingClientRect();
-    wrap.dataset.cursorSide = box.left + box.right < frame.left + frame.right ? "left" : "right";
+  // A tall stack of import messages can cover every visible row.
+  // Keep it on the other side of the located cell when space permits.
+  const box = cell.getBoundingClientRect();
+  const frame = wrap.getBoundingClientRect();
+  wrap.dataset.cursorSide = box.left + box.right < frame.left + frame.right ? "left" : "right";
 
-    // The task panel has a fixed corner. Scroll above it or the cards
-    // beside it, leaving room for the last row to clear them as well.
-    const layers = document.querySelectorAll(".kit-msgs:not(:empty), [data-kit-dock]:not([hidden])");
-    let bottom = box.bottom;
-    for (const layer of layers) {
-      const rect = layer.getBoundingClientRect();
-      if (box.right > rect.left && box.left < rect.right && box.top < rect.bottom) {
-        bottom = Math.min(bottom, rect.top - 8);
-      }
+  // The task panel has a fixed corner. Scroll above it or the cards
+  // beside it, leaving room for the last row to clear them as well.
+  const layers = document.querySelectorAll(".kit-msgs:not(:empty), [data-kit-dock]:not([hidden])");
+  let bottom = box.bottom;
+  for (const layer of layers) {
+    const rect = layer.getBoundingClientRect();
+    if (box.right > rect.left && box.left < rect.right && box.top < rect.bottom) {
+      bottom = Math.min(bottom, rect.top - 8);
     }
-    const shift = Math.min(box.bottom - bottom, box.top - frame.top - 4);
-    if (shift <= 0) return;
-    if (wrap.scrollTop + shift > wrap.scrollHeight - wrap.clientHeight) {
-      wrap.style.paddingBottom = `${Math.ceil(frame.bottom - bottom)}px`;
-    }
-    wrap.scrollTop += shift;
-  });
+  }
+  const shift = Math.min(box.bottom - bottom, box.top - frame.top - 4);
+  if (shift <= 0) return;
+  if (wrap.scrollTop + shift > wrap.scrollHeight - wrap.clientHeight) {
+    wrap.style.paddingBottom = `${Math.ceil(frame.bottom - bottom)}px`;
+  }
+  wrap.scrollTop += shift;
 }
 
 /* ------------------------------ mount ------------------------------- */
@@ -927,8 +925,35 @@ export function mountCharmap(root: HTMLElement): void {
   });
   const charPopup = mountCharPopup();
   const grid: CharGrid = mountCharGrid(gridHost);
-  grid.el.addEventListener("scroll", charPopup.close);
+  // A resize can move the selected character to a new row or page.
+  // Its automatic centering dispatches a scroll event on the next frame.
+  // Dismiss only when the grid has moved away from that position.
+  let detailScrollTop = 0;
+  let layoutFrame = 0;
+  function followLayout(cp: number): void {
+    cancelAnimationFrame(layoutFrame);
+    layoutFrame = requestAnimationFrame(() => {
+      layoutFrame = 0;
+      if (store.get().selectedCodepoint !== cp) return;
+      revealCursor(cp);
+      refreshDetail(cp);
+      detailScrollTop = grid.el.scrollTop;
+    });
+  }
+  window.addEventListener("resize", () => {
+    // A height-only change can hide the cell without changing columns.
+    const cp = store.get().selectedCodepoint;
+    if (cp !== null && charPopup.isOpen()) followLayout(cp);
+  });
+  grid.el.addEventListener("scroll", () => {
+    if (!layoutFrame && charPopup.isOpen() && grid.el.scrollTop !== detailScrollTop) charPopup.close();
+  });
   activeGrid = grid;
+
+  function refreshDetail(cp: number): void {
+    if (!charPopup.isOpen()) return;
+    charPopup.refresh(charFacts(cp), grid.cellAt(String.fromCodePoint(cp)));
+  }
 
   /**
    * The page-fill discipline (round 5): pages hold as many full ROWS as
@@ -945,7 +970,7 @@ export function mountCharmap(root: HTMLElement): void {
     if (selectedCodepoint !== null && cursor?.codePointAt(0) === selectedCodepoint) {
       const index = indexInView(categoryId, selectedCodepoint);
       if (index !== null) {
-        revealCursor(selectedCodepoint);
+        followLayout(selectedCodepoint);
         const target = Math.floor(index / next) + 1;
         if (target !== page) {
           store.set({ page: target });
@@ -1004,6 +1029,7 @@ export function mountCharmap(root: HTMLElement): void {
     // prototype does preventDefault and we follow it there.
     if (!multiMode) {
       // Anchor the popup before changing the selection.
+      detailScrollTop = grid.el.scrollTop;
       charPopup.openAt(cellEl, charFacts(cp));
       store.set({ selectedCodepoint: cp });
       return;
@@ -1124,9 +1150,7 @@ export function mountCharmap(root: HTMLElement): void {
     // An OPEN popup refreshes with the re-render: its verdicts read
     // the precedence document, which lands async — the popup must not
     // keep the no-document facts a click-before-landing froze.
-    if (charPopup.isOpen() && selectedCodepoint !== null) {
-      charPopup.refresh(charFacts(selectedCodepoint));
-    }
+    if (selectedCodepoint !== null) refreshDetail(selectedCodepoint);
   };
   store.subscribe(render);
   precedenceStore.subscribe(render);
