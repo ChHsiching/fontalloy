@@ -267,9 +267,14 @@ export function mountCharGrid(host: HTMLElement): CharGrid {
       const cursor = grid.querySelector<HTMLElement>(
         freshPage ? ".kit-cell.cur" : ".kit-grid-row:not(.deferred) .cur",
       );
-      onColumns?.(columns, cursor?.dataset.ch);
+      const ch = cursor?.dataset.ch;
+      onColumns?.(columns, ch);
       // A page change can already have installed a new set of rows.
       if (nodes.length && nodes === before) placeRows();
+      // A second resize can arrive before the new rows receive their
+      // first intersection events. Keep the previously visible cursor
+      // row active until the observer takes over, even across pages.
+      if (ch) cells.get(ch)?.parentElement?.classList.remove("deferred");
     }
   };
 

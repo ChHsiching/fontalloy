@@ -300,6 +300,41 @@ test.describe("character map", () => {
     }
   });
 
+  test("a rapid resize keeps the located glyph visible after the grid reflows", async ({ page }) => {
+    const wide = { width: 1280, height: 720 };
+    await page.setViewportSize(wide);
+    const locate = page.locator(".kit-modebar [data-role='goto']");
+    const glyph = page.locator('.charmap-grid .kit-cell.cur[data-cp="U+6C38"] .ch');
+    await locate.fill("U+6C38");
+    await locate.press("Enter");
+    await expect(glyph).toBeInViewport({ ratio: 0.98 });
+
+    const painted = () => page.evaluate(() => new Promise<void>(resolve =>
+      requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
+    ));
+
+    // Drag through a narrow window before the next paint can finish
+    // centering the previous layout. The glyph must survive every turn.
+    for (const width of [960, 1030, 960]) {
+      await page.setViewportSize({ width, height: 600 });
+      await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => resolve())));
+      await page.setViewportSize(wide);
+      await painted();
+      await expect(glyph).toBeInViewport({ ratio: 0.98 });
+    }
+
+    // A deliberate scroll away still takes precedence over the old search.
+    const grid = page.locator(".charmap-grid .kit-gw");
+    await grid.hover();
+    await page.mouse.wheel(0, -2000);
+    await expect.poll(() => grid.evaluate(el => el.scrollTop)).toBe(0);
+    await expect(glyph).toBeHidden();
+    await page.setViewportSize({ width: 960, height: 600 });
+    await painted();
+    await expect(glyph).not.toBeInViewport();
+    expect(await grid.evaluate(el => el.scrollTop)).toBe(0);
+  });
+
   test("a located character stays in view when resizing changes its page", async ({ page }) => {
     const wide = await pageSizeAt(page, 1440);
     const narrow = await pageSizeAt(page, 960);

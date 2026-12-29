@@ -1898,7 +1898,10 @@
   grid-template-columns: inherit;
   column-gap: inherit;
   content-visibility: auto;
-  contain-intrinsic-block-size: var(--row-height, 40px);
+  /* Offscreen and painted rows share the same height. Letting the
+     widest fractional track size painted rows can move the scroll
+     anchor by a pixel and dismiss the detail after a resize. */
+  block-size: var(--row-height, 40px);
   overflow-clip-margin: 4px;
 }
 

@@ -952,19 +952,20 @@ export function mountCharmap(root: HTMLElement): HTMLElement {
   let detailScrollTop = 0;
   let layoutFrame = 0;
   function followLayout(cp: number): void {
-    cancelAnimationFrame(layoutFrame);
-    layoutFrame = requestAnimationFrame(() => {
-      layoutFrame = 0;
-      if (store.get().selectedCodepoint !== cp) return;
-      revealCursor(cp);
-      refreshDetail(cp);
-      detailScrollTop = grid.el.scrollTop;
-    });
+    if (store.get().selectedCodepoint !== cp) return;
+    revealCursor(cp);
+    refreshDetail(cp);
+    detailScrollTop = grid.el.scrollTop;
   }
   window.addEventListener("resize", () => {
     // A height-only change can hide the cell without changing columns.
     const cp = store.get().selectedCodepoint;
-    if (cp !== null && charPopup.isOpen()) followLayout(cp);
+    if (cp === null || !charPopup.isOpen()) return;
+    cancelAnimationFrame(layoutFrame);
+    layoutFrame = requestAnimationFrame(() => {
+      layoutFrame = 0;
+      followLayout(cp);
+    });
   });
   grid.el.addEventListener("scroll", () => {
     if (!layoutFrame && charPopup.isOpen() && grid.el.scrollTop !== detailScrollTop) charPopup.close();
@@ -991,7 +992,9 @@ export function mountCharmap(root: HTMLElement): HTMLElement {
     if (selectedCodepoint !== null && cursor?.codePointAt(0) === selectedCodepoint) {
       const index = indexInView(categoryId, selectedCodepoint);
       if (index !== null) {
-        followLayout(selectedCodepoint);
+        // The grid replaces its rows just after this callback. Center them
+        // before the next resize can measure the cursor on an old row.
+        queueMicrotask(() => followLayout(selectedCodepoint));
         const target = Math.floor(index / next) + 1;
         if (target !== page) {
           store.set({ page: target });
