@@ -244,6 +244,45 @@ test.describe("scene previews and synthesis settings", () => {
     await expect(page.locator(".kit-sc[data-scene='terminal']")).toBeInViewport();
   });
 
+  test("custom text keeps the measured spaces and wraps long words in both views", async ({ page }) => {
+    await openWithFonts(page, makeLocalFixtures());
+    await gotoSceneMode(page);
+    const preview = page.locator("[data-role='preview-text']");
+    const card = page.locator(".kit-sc[data-scene='document']");
+    const spaces = " ".repeat(16);
+    const sample = `A${spaces}B中 ${"C".repeat(320)}`;
+    await preview.fill(sample);
+    await expect(card.locator("[data-cp~='U+4E2D'][data-winner~='donor-0']")).toBeVisible();
+
+    // textContent preserves all spaces even when the browser paints just one.
+    // Measure their actual advance at each surface's own font size.
+    for (const view of [card, page.locator(".kit-zf")]) {
+      if (view !== card) await pointerClick(page, card.locator(".kit-zb"));
+      const line = view.locator(".kit-doc p");
+      await expect(line).toBeVisible();
+      expect(await line.textContent()).toBe(sample);
+      const widths = await line.evaluate(async (p, spaces) => {
+        await document.fonts.ready;
+        const walker = document.createTreeWalker(p, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          const start = node.textContent!.indexOf(spaces);
+          if (start < 0) continue;
+          const range = document.createRange();
+          range.setStart(node, start);
+          const width = (count: number) => {
+            range.setEnd(node, start + count);
+            return range.getBoundingClientRect().width;
+          };
+          return { one: width(1), all: width(spaces.length), overflow: p.scrollWidth - p.clientWidth };
+        }
+        throw new Error("Missing space run");
+      }, spaces);
+      expect(widths.one).toBeGreaterThan(0);
+      expect(widths.all).toBeCloseTo(widths.one * spaces.length, 0);
+      expect(widths.overflow).toBe(0);
+    }
+  });
+
   test("scenes work without picks: samples render with a fallback stack", async ({
     page,
   }) => {

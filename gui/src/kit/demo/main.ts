@@ -431,7 +431,7 @@ previewInput.placeholder = "自定义预览文字";
 previewInput.setAttribute("aria-label", "自定义预览文字");
 previewInput.dataset.role = "preview-text";
 previewInput.addEventListener("input", () => {
-  state.customPreview = previewInput.value.trim();
+  state.customPreview = previewInput.value;
   if (state.mode === "scene") renderScenes(false);
 });
 modeBar.appendChild(previewInput);

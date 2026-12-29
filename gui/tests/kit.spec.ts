@@ -674,6 +674,9 @@ test.describe("kit demo page", () => {
     await input.fill("你好世界 fontalloy");
     const doc = page.locator(".kit-sc").nth(2).locator(".kit-doc");
     await expect(doc).toContainText("你好世界 fontalloy");
+    const padded = "  A    中文  ";
+    await input.fill(padded);
+    expect(await doc.textContent()).toBe(padded);
     // Entrance replay gated: the wrap carries no-in after the first render.
     expect(
       await page.locator(".kit-scene-wrap").evaluate((el) =>
