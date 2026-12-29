@@ -327,6 +327,42 @@ test.describe("status-bar counters vs fontTools ground truth", () => {
     await expect(page.locator(".statsbar [role='alert']")).toBeHidden();
   }
 
+  test("an unowned private icon shows only its code before selection and after unloading", async ({ page }) => {
+    test.setTimeout(180_000);
+    const { en } = await openWithRealCatalog(page);
+    const input = page.locator(".kit-modebar [data-role='goto']");
+    const cell = page.locator(".kit-cell.cur[data-cp='U+F0001']");
+    const ink = cell.locator(".ch");
+    const detail = page.locator("[data-char-popup]");
+    const checkEmpty = async () => {
+      await expect(cell).not.toHaveClass(/miss/);
+      await expect(cell).not.toHaveAttribute("aria-disabled", "true");
+      await expect(ink).toHaveText("");
+      await expect(cell.locator(".cp")).toHaveText("F0001");
+      await pointerClick(page, cell);
+      await expect(detail.locator("[data-role='char-from']")).toHaveText("请先选择字体");
+      await expect(detail.locator("[data-role='char-glyph']")).toBeHidden();
+      await page.keyboard.press("Escape");
+    };
+    await input.fill("U+F0001");
+    await input.press("Enter");
+    await checkEmpty();
+    for (const step of ["pick", "unload", "reload"]) {
+      await pickCatalogFont(page, "en", en.display);
+      if (step === "unload") {
+        await expect(cell).not.toHaveAttribute("data-winner");
+        await checkEmpty();
+      } else {
+        await expect(cell).toHaveAttribute("data-winner", "base", { timeout: 60_000 });
+        await expect(ink).toHaveText(String.fromCodePoint(0xf0001));
+        await expect(cell.locator(".cp")).toHaveCount(0);
+        await pointerClick(page, cell);
+        await expect(detail.locator("[data-role='char-glyph']")).toHaveText(String.fromCodePoint(0xf0001));
+        await page.keyboard.press("Escape");
+      }
+    }
+  });
+
   test("a lone EN pick: every counter equals the ground truth", async ({
     page,
   }) => {

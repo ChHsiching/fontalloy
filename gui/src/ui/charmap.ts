@@ -593,9 +593,10 @@ function charFacts(cp: number): CharPopupFacts {
   const classification = classificationOf(cp);
 
   if (doc === null) {
+    const glyphFamily = pendingFamily(picks)(cp);
     return {
-      glyph: ch,
-      glyphFamily: pendingFamily(picks)(cp),
+      glyph: !glyphFamily && isIconCodepoint(cp) ? "" : ch,
+      glyphFamily,
       code: formatCp(cp),
       classification,
       from: !effective ? "请先选择字体" : precedenceError()
@@ -1349,6 +1350,9 @@ export function mountCharmap(root: HTMLElement): void {
         continue;
       }
       const winnerFont = entry ? refFont(entry.winner, picks) : null;
+      const fontFamily = winnerFont
+        ? `${cssFamily(winnerFont.cssFamily)}, sans-serif`
+        : pending?.(cp);
       cells.push({
         ch,
         state: entry
@@ -1363,9 +1367,8 @@ export function mountCharmap(root: HTMLElement): void {
         selected: selectionSet.has(cp),
         cursor: cp === selectedCodepoint,
         glyphStyle: glyphStyle(doc, entry, cp, "grid"),
-        fontFamily: winnerFont
-          ? `${cssFamily(winnerFont.cssFamily)}, sans-serif`
-          : pending?.(cp),
+        fontFamily,
+        noFallbackGlyph: !fontFamily && isIconCodepoint(cp),
         cp: formatCp(cp),
         attrs: entry
           ? { winner: entry.winner, via: entry.via, kind: entry.kind }

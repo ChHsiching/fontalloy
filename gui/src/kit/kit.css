@@ -1991,8 +1991,13 @@
     inset 0 0 0 2px var(--sf), inset 0 0 0 3px var(--ac);
 }
 
+/* With no verdict yet, center the code and leave the frame neutral. */
+.kit-cell[data-nofallback]:not(.miss) .ch {
+  display: none;
+}
+
 /* A crossed box distinguishes unmapped icons from the font's own placeholder. */
-.kit-cell[data-nofallback]::before {
+.kit-cell.miss[data-nofallback]::before {
   content: "";
   position: absolute;
   left: 50%;

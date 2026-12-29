@@ -65,9 +65,9 @@ export interface GridCellData {
    */
   placeholderFamily?: string;
   /**
-   * Round 20: for a MISSING cell nothing maps — the 图标 ranges render
-   * NO glyph at all (the codepoint row is the only content). The NF
-   * icon area has no fixed meanings: a fallback face's tofu would lie.
+   * A private icon has no fixed meaning outside its source font.
+   * Show only the codepoint until we have a face for it, even before
+   * the first selection or after the last font is unloaded.
    */
   noFallbackGlyph?: boolean;
   /** Codepoint label (e.g. "U+4E2D") exposed as data-cp for walkability. */
@@ -150,8 +150,8 @@ function paintCell(
     }
   }
   const missing = data.state === "none";
-  const showCp = showCodepoint || missing;
-  const noFallback = missing && !data.placeholderFamily && data.noFallbackGlyph;
+  const noFallback = !data.placeholderFamily && data.noFallbackGlyph;
+  const showCp = showCodepoint || missing || noFallback;
   const classes =
     "kit-cell" +
     (data.adjusted ? " ov" : "") +
