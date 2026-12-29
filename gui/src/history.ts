@@ -56,6 +56,11 @@ export function canUndoRules(): boolean {
   return ruleHistory.length > 0;
 }
 
+/** A later edit keeps earlier outcomes valid. Undo drops the state it left. */
+export function hasRuleState(rules: readonly EditorRule[]): boolean {
+  return store.get().rules === rules || ruleHistory.some(snapshot => snapshot === rules);
+}
+
 /** Pop the last rules snapshot back into the store. */
 export function undoRules(): boolean {
   const previous = ruleHistory.pop();

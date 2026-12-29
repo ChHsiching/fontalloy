@@ -34,6 +34,7 @@ import {
   canUndoSelection,
   clearSelectionUndo,
   extendSelection,
+  hasRuleState,
   mutateRules,
   undoSelection,
   undoRules,
@@ -229,7 +230,10 @@ function applyBatchRule(fonts: string[]): void {
 let messageStack: MessageStack | null = null;
 
 function messages(): MessageStack {
-  messageStack ??= mountMessageStack();
+  if (!messageStack) {
+    messageStack = mountMessageStack();
+    store.subscribe(messageStack.refresh);
+  }
   return messageStack;
 }
 
@@ -245,6 +249,16 @@ export function appMessages(): MessageStack {
 
 /** Comma-grouped plain number (报告-style, en-US grouping). */
 const plainNum = (n: number): string => n.toLocaleString("en-US");
+
+// Only hold the picks and the rule snapshot for the life of the card,
+// never the two coverage documents used to compute its counts.
+function assignmentActive(rules: readonly EditorRule[]): () => boolean {
+  const { base, donor } = pickRefs();
+  return () => {
+    const pair = pickRefs();
+    return pair.base === base && pair.donor === donor && hasRuleState(rules);
+  };
+}
 
 /**
  * Announce one block/group assignment (round 9, owner item 3; the
@@ -267,8 +281,9 @@ function announceAssignment(
 ): void {
   const before = liveDocument();
   if (before === null) return; // no resolve: the segments are no-ops anyway
+  const isActive = assignmentActive(nextRules);
   void documentFor(nextRules).then((after) => {
-    if (after === null) return;
+    if (after === null || !isActive()) return;
     // Sweep the assigned intervals (a group assignment sweeps every
     // block interval of the group); both sides answer from compressed
     // runs, so this is a one-off walk, never a render path.
@@ -306,6 +321,7 @@ function announceAssignment(
     const sideWord = side === "base" ? "英文" : "中文";
     if (reverted) {
       messages().push({
+        isActive,
         icon: "undo",
         title: `${scope}恢复默认`,
         stats: [{ value: plainNum(switched), label: "恢复" }],
@@ -314,6 +330,7 @@ function announceAssignment(
       return;
     }
     messages().push({
+      isActive,
       icon: ineffective > 0 ? "warn" : "check",
       title: `${scope}用${sideWord}字体`,
       stats: [

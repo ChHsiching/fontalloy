@@ -274,8 +274,7 @@ test.describe("repeat-click unload (round 18, owner item 3)", () => {
     await documents.dispose();
   });
 
-  test("a late block count cannot describe a pair that was unloaded", async ({ page }) => {
-    test.setTimeout(60_000);
+  async function basicLatinPair(page: Page) {
     await bootWorkspace(page);
     await pickAlloySans(page);
     await pickWenkaiRow(page);
@@ -283,33 +282,76 @@ test.describe("repeat-click unload (round 18, owner item 3)", () => {
     await pointerClick(page, page.locator(".kit-cat-s[data-block='basic-latin']"));
     const cell = page.locator(".kit-cell[data-cp='U+0041']");
     await expect(cell).toHaveAttribute("data-winner", "base");
+    return cell;
+  }
 
-    // The block count and the grid share one real response. Let it
-    // finish only after the Chinese font has been unloaded.
-    let release!: () => void;
-    const hold = new Promise<void>((resolve) => { release = resolve; });
-    const url = "**/precedence-resolve";
-    await page.route(url, async (route) => {
-      await hold;
-      await route.continue();
-    }, { times: 1 });
-    const request = page.waitForRequest(url);
-    try {
-      await pointerClick(page, page.locator(".kit-toolrow .kit-mseg button", { hasText: /^用中文$/ }));
-      await request;
-      await pickWenkaiRow(page);
-      await expect(pairTag(page, "donor")).toBeHidden();
+  for (const change of ["unload", "undo"]) {
+    test(`a late block count cannot reappear after ${change}`, async ({ page }) => {
+      test.setTimeout(60_000);
+      const cell = await basicLatinPair(page);
+      // The block count and the grid share one real response. Let it
+      // finish only after the assignment is no longer active.
+      let release!: () => void;
+      const hold = new Promise<void>((resolve) => { release = resolve; });
+      const url = "**/precedence-resolve";
+      await page.route(url, async (route) => {
+        await hold;
+        await route.continue();
+      }, { times: 1 });
+      const request = page.waitForRequest(url);
+      try {
+        await pointerClick(page, page.locator(".kit-toolrow .kit-mseg button", { hasText: /^用中文$/ }));
+        await request;
+        if (change === "unload") {
+          await pickWenkaiRow(page);
+          await expect(pairTag(page, "donor")).toBeHidden();
+        } else {
+          await pointerClick(page, page.locator("[data-role=undo]"));
+        }
+        await expect(cell).toHaveAttribute("data-winner", "base");
+      } finally {
+        release();
+      }
+      const response = await (await request).response();
+      expect(response?.ok()).toBe(true);
+      await response!.finished();
+      await page.evaluate(() => new Promise<void>((done) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+      expect(await page.locator(".kit-msgs").textContent()).not.toContain("基本拉丁用中文字体");
       await expect(cell).toHaveAttribute("data-winner", "base");
-    } finally {
-      release();
-    }
-    const response = await (await request).response();
-    expect(response?.ok()).toBe(true);
-    await response!.finished();
-    await page.evaluate(() => new Promise<void>((done) =>
-      requestAnimationFrame(() => requestAnimationFrame(() => done()))));
-    expect(await page.locator(".kit-msgs").textContent()).not.toContain("基本拉丁用中文字体");
+    });
+  }
+
+  test("undo retires only the corresponding block message and changing fonts clears it", async ({ page }) => {
+    test.setTimeout(60_000);
+    const cell = await basicLatinPair(page);
+    const button = page.locator(".kit-toolrow .kit-mseg button", { hasText: /^用中文$/ });
+    const messages = page.locator("[data-role=message-title]");
+    const assigned = messages.filter({ hasText: "基本拉丁用中文字体" });
+    const restored = messages.filter({ hasText: "基本拉丁恢复默认" });
+
+    await pointerClick(page, button);
+    await expect(cell).toHaveAttribute("data-winner", "donor-0");
+    await expect(assigned).toBeVisible();
+    await pointerClick(page, button);
     await expect(cell).toHaveAttribute("data-winner", "base");
+    await expect(restored).toBeVisible();
+    await expect(assigned).toBeVisible();
+
+    // Return to the first assignment. Its own undo hint remains valid.
+    await page.keyboard.press("Control+z");
+    await expect(cell).toHaveAttribute("data-winner", "donor-0");
+    await expect(restored).toHaveCount(0, { timeout: 1_500 });
+    await expect(assigned).toBeVisible();
+    await pointerClick(page, page.locator("[data-role=undo]"));
+    await expect(cell).toHaveAttribute("data-winner", "base");
+    await expect(assigned).toHaveCount(0, { timeout: 1_500 });
+
+    await pointerClick(page, button);
+    await expect(assigned).toBeVisible();
+    await pickWenkaiRow(page);
+    await expect(pairTag(page, "donor")).toBeHidden();
+    await expect(assigned).toHaveCount(0, { timeout: 1_500 });
   });
 
   test("re-clicking the picked row unloads that slot; the other side and the initial-state rules hold", async ({
