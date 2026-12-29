@@ -1095,17 +1095,18 @@ export function mountPicker(
         .filter((f) => f.origin !== "system")
         .map((f) => f.cssFamily),
     );
+    const systemRows = new Map<string, string>();
     for (const family of systemFamilies()) {
       if (options.role === "cjk" ? !family.cjk : !family.latin) continue;
-      const registered = fonts.find((f) => f.cssFamily === family.family);
-      if (registered !== undefined && takenByOtherSources.has(family.family)) {
-        continue;
-      }
+      if (takenByOtherSources.has(family.family)) continue;
+      const registered = fonts.find(f => f.origin === "system" && f.family === family.family);
+      const id = registered?.cssFamily ?? "sys:" + family.family;
+      systemRows.set(id, family.family);
       rows.push({
-        id: family.family,
+        id,
         name: registered ? fontDisplayName(registered) : family.family,
         // Self-render once a pick has loaded the face (ADR-0004).
-        family: registered ? registered.cssFamily : undefined,
+        family: registered?.cssFamily,
         meta: { trait: "系统字体" },
         keywords: [
           family.family,
@@ -1250,15 +1251,24 @@ export function mountPicker(
           void selectCatalogEntry(cut?.family ?? display.id, cut?.variant ?? null);
           return;
         }
-        if (
-          !fonts.some((f) => f.cssFamily === id && f.origin !== "system") &&
-          systemFamilies().some((f) => f.family === id)
-        ) {
-          void selectSystemFamily(id);
+        const systemName = systemRows.get(id);
+        if (systemName !== undefined) {
+          void selectSystemFamily(systemName);
           return;
         }
-        beginPick();
-        selectLoaded(id);
+        // A batch import validates only its first family. A later row
+        // can still be pending or broken even if its scan succeeded.
+        const local = fonts.find(f => f.origin === "local" && f.cssFamily === id);
+        if (!local) return;
+        const action = beginPick();
+        void selectRegistered(id, action).catch(() => {
+          if (action !== intent) return;
+          appMessages().push({
+            icon: "warn",
+            title: "无法载入本地字体",
+            lines: [fontDisplayName(local) + " 加载失败，请重新选择文件。"],
+          });
+        });
       },
       onChip: (rowId, chipId) => {
         const displayId = displayByRowId.get(rowId);

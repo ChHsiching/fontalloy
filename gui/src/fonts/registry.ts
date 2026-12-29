@@ -216,13 +216,13 @@ export function bindPreviewFaces(
  * The css family name as the FontFace API reports it. A URL-source
  * FontFace's ``family`` is re-serialized through the CSS grammar — a
  * spaced family like ``Alloy Wide`` reads back as ``"Alloy Wide"``
- * WITH quotes, so every family-keyed comparison normalizes the quotes
- * away first.
+ * WITH quotes. Undo the escapes on literal quotes and backslashes
+ * inside that string as well, or the face survives a repeat-click.
  */
 function reportedFamily(face: FontFace): string {
   const name = face.family;
   return name.length > 1 && name.startsWith('"') && name.endsWith('"')
-    ? name.slice(1, -1)
+    ? name.slice(1, -1).replace(/\\(["\\])/g, "$1")
     : name;
 }
 
@@ -233,10 +233,8 @@ function reportedFamily(face: FontFace): string {
  * so a re-pick re-registers from scratch. Repeat-click unload keeps
  * working across the whole cycle.
  *
- * Scoped to one css family key; a catalog family's key is its manifest
- * id, so a same-named LOCAL load colliding with it (a family whose
- * manifest id equals its name-table family) is evicted with it — the
- * acceptable edge, re-loadable from either side.
+ * Evict only this registration. Two selected files with the same
+ * name-table family can have different CSS keys.
  */
 export function evictCssFamily(cssFamily: string): void {
   sources.delete(cssFamily);

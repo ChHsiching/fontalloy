@@ -18,7 +18,7 @@
  * the page), and unloading the pick evicts them.
  */
 
-import { registerCatalogUrlFaces } from "../fonts/registry";
+import { availableCssFamily, registerCatalogUrlFaces } from "../fonts/registry";
 import { store, type CpIntervals, type LoadedFont } from "../state";
 import { patchService, synthStore } from "./state";
 import type { ServeClient } from "./client";
@@ -45,7 +45,7 @@ export interface SystemFaceDoc {
 
 /** One installed family, as the serve GROUPED it (ticket #34). */
 export interface SystemFontFamily {
-  /** The name-table family — the css key a pick registers under. */
+  /** The family as named by the installed file. */
   family: string;
   /** Every face of the family, representative first (scan order). */
   faces: SystemFaceDoc[];
@@ -130,11 +130,9 @@ function faceFileName(
 /**
  * Load and register one picked system family (ticket #34): one URL
  * FontFace per (weight, style) slot — the document's representative
- * -first order decides among equals — under the family's own
- * name-table name. One registry record holds the representative and
- * the selected faces for synthesis. Returns the family's css key —
- * the existing record when an earlier source (catalog, local)
- * already registered the same name-table family under it.
+ * -first order decides among equals. Match existing picks by source
+ * and name. CSS family matching is case-insensitive, so the browser
+ * may need a separate key for this file.
  */
 export function registerSystemFamily(
   client: ServeClient,
@@ -143,7 +141,7 @@ export function registerSystemFamily(
   const faces = family.faces;
   if (faces.length === 0) return null;
   const existing = store.get().fonts.find(
-    (font) => font.cssFamily === family.family,
+    (font) => font.origin === "system" && font.family === family.family,
   );
   if (existing !== undefined) return existing.cssFamily;
 
@@ -159,8 +157,9 @@ export function registerSystemFamily(
   const facesPerPath = faces.filter(
     (face) => face.path === family.representative.path,
   ).length;
+  const cssFamily = availableCssFamily(family.family);
   registerCatalogUrlFaces(
-    family.family,
+    cssFamily,
     kept.map((face) => ({
       url: `${client.baseUrl}${face.href}`,
       weight: face.weight,
@@ -169,7 +168,7 @@ export function registerSystemFamily(
   );
   const rep = family.representative;
   const record: LoadedFont = {
-    cssFamily: family.family,
+    cssFamily,
     family: family.family,
     names: {
       family: family.family,
@@ -184,7 +183,7 @@ export function registerSystemFamily(
     path, face, weight, italic,
   }));
   store.set({ fonts: [...store.get().fonts, record] });
-  return family.family;
+  return cssFamily;
 }
 
 /** The service's system families, when the enumeration has landed. */

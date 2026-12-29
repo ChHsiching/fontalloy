@@ -859,6 +859,57 @@ test.describe("preview and output use the same picked faces", () => {
     expect(status).toBe("loaded");
   });
 
+  test("a broken second local family cannot replace a working preview", async ({ page }) => {
+    const second = await generateWeightedFace(root, "Second Family", "Second", 400);
+    let rejected = 0;
+    await page.route(/\/local-fonts\/face\?/, async route => {
+      const path = new URL(route.request().url()).searchParams.get("path");
+      if (path?.endsWith("Second-Regular.ttf")) {
+        rejected++;
+        await route.abort("connectionrefused");
+      } else await route.continue();
+    });
+    // Scanning succeeds for both files. Only the second face's bytes
+    // fail to load, possibly while its row is rendering in its own font.
+    await upload(page, "en", [service.baseFont, second]);
+    const header = page.locator("[data-role='picker-en'] .kit-hd");
+    const cell = page.locator(".kit-cell[data-cp='U+0041'] .ch");
+    await expect(header).toContainText("AlloyBase");
+    await expect(cell).toHaveCSS("font-family", /AlloyBase/);
+    await pointerClick(page, header);
+    const row = page.locator("[data-picker-popup='en'] .kit-fp", { hasText: "Second Family" });
+    await pointerClick(page, row);
+    await expect.poll(() => rejected).toBeGreaterThan(0);
+    await expect(header).toContainText("AlloyBase");
+    await expect(page.locator(".kit-msgs")).toContainText("无法载入本地字体");
+    await expect(header).toContainText("AlloyBase");
+    await expect(cell).toHaveCSS("font-family", /AlloyBase/);
+    // Closed pickers keep their existing rows until the next open.
+    await pointerClick(page, header);
+    await expect(row).toHaveCount(0);
+    await page.unroute(/\/local-fonts\/face\?/);
+    await page.keyboard.press("Escape");
+    await upload(page, "en", second);
+    await expect(header).toContainText("Second Family");
+    await expect(cell).toHaveCSS("font-family", /Second Family/);
+  });
+
+  test("unloading a local family with quotes and a backslash releases its face", async ({ page }) => {
+    const name = 'Example "Mono" \\ Test';
+    const regular = await generateWeightedFace(root, name, "Escaped", 400);
+    const faces = () => page.evaluate(() => [...document.fonts]
+      .filter(f => f.family.includes("Example") && f.family.includes("Mono"))
+      .map(f => f.status));
+    await upload(page, "en", regular);
+    const header = page.locator("[data-role='picker-en'] .kit-hd");
+    await expect(header).toContainText(name);
+    expect(await faces()).toEqual(["loaded"]);
+    await pointerClick(page, header);
+    await pointerClick(page, page.locator("[data-picker-popup='en'] .kit-fp", { hasText: name }));
+    await expect(header).not.toContainText(name);
+    expect(await faces()).toEqual([]);
+  });
+
   test("multi-file upload keeps every selected style without pulling in siblings", async ({ page }) => {
     const [regular, bold] = await generateFamily(root);
     await upload(page, "en", [bold!, regular!]);
