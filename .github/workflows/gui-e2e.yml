@@ -91,10 +91,16 @@ jobs:
           echo "FONTALLOY_DEV_FONT_DIR=${stage}" >> "$GITHUB_ENV"
           echo "dir=$stage" >> "$GITHUB_OUTPUT"
 
-      # Production-compile gate before the suite drives the dev server.
+      # This build also supplies the frontend for the renderer budget.
       - run: npm run build
 
-      - run: npm run test:e2e
+      # Run each test once. Give the memory probe a fresh runner and
+      # the built UI, with no concurrent specs or dev-server client.
+      # A missing tag fails the second invocation (no tests found).
+      - name: Test UI behavior and the production renderer budget
+        run: |
+          npm run test:e2e -- --grep-invert '@renderer-memory'
+          FONTALLOY_TEST_DIST=1 npm run test:e2e -- --workers=1 --grep '@renderer-memory'
         env:
           FONTALLOY_SERVE_BIN: ${{ github.workspace }}/.venv/bin/fontalloy
           FONTALLOY_PYTHON: ${{ github.workspace }}/.venv/bin/python

@@ -20,6 +20,9 @@ if (!process.env.CI && process.env.PLAYWRIGHT_DEV_PORT === undefined) {
   );
 }
 const devPort = process.env.PLAYWRIGHT_DEV_PORT ?? "5173";
+// CI measures the already-built app in a separate browser, without Vite's
+// HMR client and module graph contributing to the renderer working set.
+const server = process.env.FONTALLOY_TEST_DIST === "1" ? "preview" : "dev";
 
 export default defineConfig({
   testDir: "tests",
@@ -38,7 +41,7 @@ export default defineConfig({
     viewport: { width: 1440, height: 900 },
   },
   webServer: {
-    command: `npm run dev -- --port ${devPort} --strictPort`,
+    command: `npm run ${server} -- --port ${devPort} --strictPort`,
     url: `http://localhost:${devPort}`,
     // NEVER reuse a server that answers on the port (ticket #37, the
     // same contract as the web config): a leftover dev server could

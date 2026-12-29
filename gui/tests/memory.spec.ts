@@ -356,7 +356,7 @@ async function settle(page: Page): Promise<void> {
 
 /* ---------- the spec ---------- */
 
-test.describe("renderer memory (ticket #32: the MEMORY RED LINE)", () => {
+test.describe("renderer memory (ticket #32: the MEMORY RED LINE)", { tag: "@renderer-memory" }, () => {
   const jsErrors: string[] = [];
   const disposers: Array<() => Promise<void>> = [];
 
