@@ -652,6 +652,10 @@ def _face_entry(family: str, file: str, sha256: str, scan: FaceScan) -> dict[str
     }
 
 
+def _preview_href(family: str, etag: str) -> str:
+    return f"/catalog/families/{urllib.parse.quote(family, safe='')}/preview?v={etag}"
+
+
 def _derive_preview(
     document: dict[str, Any],
     family: str,
@@ -690,7 +694,7 @@ def _derive_preview(
         path, etag = ensure_preview(source, shas[representative], names, preview_dir)
     except Exception:
         return None  # a failed derivation costs a missing preview, never an error
-    document["preview"] = f"/catalog/families/{family}/preview"
+    document["preview"] = _preview_href(family, etag)
     return {"path": str(path), "etag": etag}
 
 
@@ -780,7 +784,8 @@ def _served_document(
     the renderer. Keep every scanned face visible to metadata clients.
     """
     family = document["family"]
-    files = [name for name, _ in key["faces"]]
+    pins = dict(key["faces"])
+    files = list(pins)
     scanned = {
         (face["file"], face["face_index"]): face
         for cut in document["cuts"] for face in cut["faces"]
@@ -820,8 +825,11 @@ def _served_document(
             name, index = face["file"], face["face_index"]
             path = root / name
             href = f"/catalog/faces/{urllib.parse.quote(family, safe='')}/{urllib.parse.quote(name, safe='')}"
-            if path.suffix.lower() in (".ttc", ".otc"):
-                href += f"?index={index}"
+            # Rebind older cached documents too. An immutable URL must
+            # change when a release reuses the same archive filenames.
+            query = {"index": str(index)} if path.suffix.lower() in (".ttc", ".otc") else {}
+            query["v"] = pins[name]
+            href += "?" + urllib.parse.urlencode(query)
             cut["faces"].append({
                 **face, "path": str(path), "href": href, "selected": (name, index) in selected,
             })
@@ -977,9 +985,11 @@ class FamilyDocuments:
             # Existing entries store absolute paths. A relocated catalog
             # must use its own subset, and a deleted one must be rebuilt.
             preview_path = preview_cache_dir(self._dir) / Path(preview["path"]).name
-            if not preview_path.is_file():
+            if not preview_path.is_file() or not preview.get("etag"):
                 return False
         self._apply_preview_pack(document)
+        if preview is not None:
+            document["preview"] = _preview_href(family, preview["etag"])
         built = _Built(
             key=key,
             document=document,
@@ -1169,7 +1179,9 @@ class FamilyDocuments:
             return None
         return None
 
-    def preview_source(self, family: str) -> tuple[Path | bytes, str] | None:
+    def preview_source(
+        self, family: str, *, version: str | None = None
+    ) -> tuple[Path | bytes, str] | None:
         """The family's preview subset (path + ETag), or None.
 
         READ-ONLY by the P0 memory rule: the preview was derived in
@@ -1180,6 +1192,10 @@ class FamilyDocuments:
         next builder pass), answers None — the endpoint's usual miss,
         never a lazy computation.
         """
+        # A picker may request a bundled subset after a download has
+        # completed. Keep that exact URL usable until the row updates.
+        if version and self._pack and self._pack.families.get(family, {}).get("sha256") == version:
+            return self._packed_preview(family)
         release = self._release_document()
         state = self._progress().get(family)
         if (
@@ -1196,7 +1212,7 @@ class FamilyDocuments:
             self._load_cached(family, key)  # a JSON read, never a parse
             with self._lock:
                 built = self._built.get(family)
-        if built is None or built.preview_path is None:
+        if built is None or built.key != key or built.preview_path is None:
             return self._packed_preview(family)
         if not built.preview_path.is_file():
             with self._lock:
@@ -1322,4 +1338,4 @@ class FamilyDocuments:
         doc["display_names"] = sorted({
             cut["display_name"] for cut in doc["cuts"] if cut["display_name"]
         })
-        doc["preview"] = f"/catalog/families/{urllib.parse.quote(family, safe='')}/preview"
+        doc["preview"] = _preview_href(family, self._pack.families[family]["sha256"])

@@ -153,11 +153,13 @@ def group_system_families(
 _FACE_ENDPOINT = "/system-fonts/file"
 
 
-def face_href(path: Path, face_index: int) -> str:
-    """The URL one scanned system face's bytes serve at."""
+def face_href(path: Path, face_index: int, fingerprint: tuple[int, int]) -> str:
+    """Address the scanned bytes even when a service port is reused."""
     return (
         f"{_FACE_ENDPOINT}?"
-        + urllib.parse.urlencode({"path": str(path), "index": face_index})
+        + urllib.parse.urlencode({
+            "path": str(path), "index": face_index, "v": face_etag(fingerprint, face_index),
+        })
     )
 
 

@@ -497,7 +497,10 @@ class TestFamiliesDocument:
             assert family["readiness"] == "done"
             assert family["display_name"] == "FakeCode"  # the default cut's own name
             assert family["display_names"] == ["FakeCode", "FakeCode Nerd Font"]
-            assert family["preview"] == "/catalog/families/FakeCode/preview"
+            preview = client.get(family["preview"])
+            preview_id = preview.headers["ETag"].strip('"')
+            assert family["preview"] == f"/catalog/families/FakeCode/preview?v={preview_id}"
+            assert client.get("/catalog/families/FakeCode/preview?v=old").status == 404
 
             nf = cut_of(family, "Nerd Font")
             assert nf["display_name"] == "FakeCode Nerd Font"
@@ -529,8 +532,12 @@ class TestFamiliesDocument:
                 site.faces["FakeCode"]["FakeCodeNerdFont-Regular.ttf"]
             )
             assert regular["href"] == (
-                "/catalog/faces/FakeCode/FakeCodeNerdFont-Regular.ttf"
+                f"/catalog/faces/FakeCode/FakeCodeNerdFont-Regular.ttf?v={regular['sha256']}"
             )
+            assert client.get(regular["href"]).data == site.faces["FakeCode"][regular["file"]]
+            stale = regular["href"].split("?")[0] + "?v=old"
+            assert client.get(stale).status == 404
+            assert client.get(stale + "&graft=invalid").status == 404
             # The plain cut keeps ONLY the plain faces (the token
             # partition, in both directions).
             plain = cut_of(family, "")
@@ -778,7 +785,9 @@ class TestPreviewSubset:
             doc = client.get("/catalog/families").json()["families"][0]
             assert doc["display_names"] == ["FakeCode", "FakeCode Nerd Font"]
             assert all(not cut["faces"] for cut in doc["cuts"])
-            with TTFont(io.BytesIO(client.get(doc["preview"]).data)) as font:
+            packed = client.get(doc["preview"])
+            assert doc["preview"].endswith("?v=" + packed.headers["ETag"].strip('"'))
+            with TTFont(io.BytesIO(packed.data)) as font:
                 assert set(map(ord, "FakeCode")) <= set(font.getBestCmap())
             assert not (catalog_dir / "catalog-release.json").exists()
             client.post("/catalog/scope", {"mode": "on-demand"})

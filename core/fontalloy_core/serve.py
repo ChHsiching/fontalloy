@@ -749,6 +749,7 @@ class ServeState:
         faces = result.faces if result else ()
 
         def _face_doc(face: Any) -> dict[str, Any]:
+            assert result is not None
             return {
                 "path": str(face.path),
                 "file": face.file,
@@ -764,7 +765,7 @@ class ServeState:
                 "intervals": [
                     [start, end] for start, end in face.intervals
                 ],
-                "href": face_href(face.path, face.face),
+                "href": face_href(face.path, face.face, result.fingerprints[str(face.path)]),
             }
 
         return {
@@ -814,6 +815,12 @@ class ServeState:
         if not indices or face_index not in indices:
             return None
         if fingerprint is None:
+            return None
+        try:
+            stat = wanted.stat()
+        except OSError:
+            return None
+        if fingerprint != (stat.st_size, stat.st_mtime_ns):
             return None
         return wanted, face_etag(fingerprint, face_index), len(indices)
 
@@ -1352,7 +1359,7 @@ class _ServeHandler(BaseHTTPRequestHandler):
             self._send_error(400, f"index must be an integer: {index!r}")
             return
         source = self.state.system_face_source(target, face_index)
-        if source is None:
+        if source is None or ("v" in query and query["v"] != [source[1]]):
             self._send_error(
                 404, f"not a scanned system font face: {target}#{index}"
             )
@@ -1628,6 +1635,9 @@ class _ServeHandler(BaseHTTPRequestHandler):
             return
         path, sha256 = source
         query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        if "v" in query and query["v"] != [sha256]:
+            self._send_error(404, f"outdated catalog face: {family}/{file}")
+            return
         if path.suffix.lower() in (".ttc", ".otc") and "index" in query:
             try:
                 index = int(query["index"][0])
@@ -1708,8 +1718,10 @@ class _ServeHandler(BaseHTTPRequestHandler):
         as its own FontFace. Served from the disk cache; the ETag is
         the subset's cache key (source checksum + names), so a name
         change means new bytes AND a new ETag."""
-        source = self.state.family_docs.preview_source(family)
-        if source is None:
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        version = query.get("v", [None])[0]
+        source = self.state.family_docs.preview_source(family, version=version)
+        if source is None or ("v" in query and query["v"] != [source[1]]):
             self._send_error(404, f"no preview subset for family: {family}")
             return
         path, etag = source

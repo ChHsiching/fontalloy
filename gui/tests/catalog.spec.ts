@@ -789,7 +789,7 @@ test.describe("the serve-backed catalog", () => {
       );
       expect(banned, `page-side byte fetches: ${banned.join(", ")}`).toEqual([]);
       const previews = requests.filter((requested) =>
-        /\/catalog\/families\/[^/]+\/preview$/.test(requested),
+        /\/catalog\/families\/[^/]+\/preview\?v=[a-f0-9]{64}$/.test(requested),
       );
       expect(previews.length).toBeGreaterThan(0);
     } finally {
@@ -988,6 +988,11 @@ test.describe("the serve-backed catalog", () => {
   });
 
   test("offline browsing uses the bundled previews and a retry enables the same row", async ({ page }) => {
+    const subsets = new Set<string>();
+    page.on("request", request => {
+      const url = new URL(request.url());
+      if (url.pathname === "/catalog/families/Offline/preview") subsets.add(url.href);
+    });
     const site = await buildFetchedLayoutSite([{
       family: "Offline",
       faces: [{ file: "Offline-Regular.ttf", fontPath: FONT_A }],
@@ -1019,6 +1024,7 @@ test.describe("the serve-backed catalog", () => {
       await expect.poll(() => page.evaluate(() =>
         [...document.fonts].find((face) => face.family.includes("fa-cat-Offline"))?.status
       )).toBe("loaded");
+      expect(subsets.size).toBe(1);
       await expect(pickerNote(page)).toContainText("仍可加载本地字体");
       await cp(fileURLToPath(site.originUri), origin, { recursive: true });
       await pointerClick(page, enPopup(page).getByRole("button", { name: "重试连接字体目录" }));
@@ -1027,6 +1033,15 @@ test.describe("the serve-backed catalog", () => {
       await pointerClick(page, row);
       await expect(page.locator("[data-role='font-pair'] [data-pair='base']"))
         .toHaveText(name, { timeout: 30_000 });
+      // The downloaded subset now owns the row. Keep only one lazy face
+      // under its CSS name, even when the bundled version loaded first.
+      await pointerClick(page, page.locator('[data-role="picker-en"] .kit-hd'));
+      await expect(row).toBeVisible();
+      await expect.poll(() => subsets.size).toBe(2);
+      await expect.poll(() => page.evaluate(() =>
+        [...document.fonts].filter(face => face.family.includes("fa-cat-Offline"))
+          .map(face => face.status)
+      )).toEqual(["loaded"]);
     } finally {
       await dispose?.();
       await rm(site.root, { recursive: true, force: true });
@@ -1181,7 +1196,7 @@ test.describe("the serve-backed catalog", () => {
 
       // A failed replacement must leave the first pick usable and the
       // chip ready to retry. The failing URL is the real selected cut.
-      const failedFace = "**/catalog/faces/CutSwitch/CutSwitchNF-Bold.ttf";
+      const failedFace = /\/catalog\/faces\/CutSwitch\/CutSwitchNF-Bold\.ttf\?v=[a-f0-9]{64}$/;
       await page.route(failedFace, (route) => route.abort("failed"));
       await pointerClick(page, row.locator(".kit-vchip[data-chip='CutSwitch::NF']"));
       await expect(page.locator("[data-role='message']").last()).toContainText("无法载入");

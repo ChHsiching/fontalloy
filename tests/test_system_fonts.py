@@ -368,6 +368,35 @@ def test_the_file_endpoint_serves_per_face_by_index(tmp_path: Path):
             thread.join(timeout=5)
 
 
+def test_replaced_system_font_invalidates_immutable_urls(tmp_path: Path):
+    """The same service address and filename can outlive a font upgrade."""
+    path = _latin(tmp_path / "Same.ttf")
+    options = ServeOptions(port=0, system_font_dirs=(tmp_path,))
+    for revision in (1, 2):
+        server = make_serve_server(options)
+        thread = serve_thread(server)
+        try:
+            port = server.server_address[1]
+            base = f"http://127.0.0.1:{port}"
+            doc = _wait_ready(port)
+            (face,) = doc["faces"]
+            href = face["href"]
+            assert href == doc["families"][0]["representative"]["href"]
+            assert _get_status(base + href) == (200, path.read_bytes())
+            if revision == 1:
+                first = href
+                _both(path)
+                # A new file must never be labeled with the earlier scan's ETag.
+                assert _get_status(base + first)[0] == 404
+            else:
+                assert face["cjk"] and href != first
+                assert _get_status(base + first)[0] == 404
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+            server.server_close()
+
+
 def test_serve_stays_responsive_while_the_scan_runs(tmp_path: Path):
     """The round-25 wedge regression: /health answers mid-scan.
 

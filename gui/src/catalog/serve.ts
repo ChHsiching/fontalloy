@@ -135,7 +135,7 @@ export function previewCssFamily(family: string): string {
   return `fa-cat-${family}`;
 }
 
-const previewRegistered = new Set<string>();
+const previewRegistered = new Map<string, { url: string; face: FontFace }>();
 
 /**
  * Register every scanned family's preview subset as its OWN lazy URL
@@ -145,15 +145,26 @@ const previewRegistered = new Set<string>();
  */
 function registerPreviewFonts(documents: readonly CatalogFamilyDoc[], base: string): void {
   if (typeof document === "undefined") return;
+  // A download can replace a bundled sample under the same family
+  // name. Keep one registration for the current subset URL only.
+  const urls = new Map<string, string>();
   for (const doc of documents) {
-    if (doc.preview === null || previewRegistered.has(doc.family)) continue;
-    previewRegistered.add(doc.family);
+    if (doc.preview) urls.set(doc.family, base + doc.preview);
+  }
+  for (const [family, current] of previewRegistered) {
+    if (urls.get(family) !== current.url) {
+      document.fonts.delete(current.face);
+      previewRegistered.delete(family);
+    }
+  }
+  for (const [family, url] of urls) {
+    if (previewRegistered.has(family)) continue;
     try {
-      document.fonts.add(
-        new FontFace(previewCssFamily(doc.family), `url(${base}${doc.preview})`),
-      );
+      const face = new FontFace(previewCssFamily(family), `url(${JSON.stringify(url)})`);
+      document.fonts.add(face);
+      previewRegistered.set(family, { url, face });
     } catch {
-      previewRegistered.delete(doc.family);
+      // A malformed subset must not prevent the other rows from loading.
     }
   }
 }
