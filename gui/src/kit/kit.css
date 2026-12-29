@@ -413,6 +413,15 @@
   animation: kit-pop-in 0.2s var(--spring-out);
 }
 
+/* A visibility-hidden glyph still participates in font matching. Once
+   the detail fades out, remove it from layout so reopening a TTC cannot
+   load every lighter face on the way to Regular. */
+.kit-pop[data-char-popup]:not(.open) {
+  display: none;
+  transition: opacity 150ms var(--spring-out), transform 150ms var(--spring-out),
+    visibility 150ms, display 150ms allow-discrete;
+}
+
 .kit-pop h5 {
   margin: 0 0 2px;
   font-size: 13px;

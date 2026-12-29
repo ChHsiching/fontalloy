@@ -128,7 +128,7 @@ async function installServe(
   delayMs?: number,
 ): Promise<void> {
   await page.addInitScript(
-    (serve: string, delay: number | undefined) => {
+    ({ serve, delay }: { serve: string; delay?: number }) => {
       const config = window as unknown as {
         __FONTALLOY_CONFIG__: Record<string, unknown>;
       };
@@ -138,8 +138,7 @@ async function installServe(
         config.__FONTALLOY_CONFIG__.testFontLoadDelayMs = delay;
       }
     },
-    url,
-    delayMs,
+    { serve: url, delay: delayMs },
   );
 }
 
@@ -211,7 +210,9 @@ test.describe("round 20 / ticket 34: local loading by path+URL", () => {
       });
       collectJsErrors(page, jsErrors);
       await installPathSeam(page);
-      await installServe(page, await service.url);
+      // Leave time for a paint between registrations. A closed detail
+      // must never request a lighter slot as the family is reattached.
+      await installServe(page, await service.url, 40);
       await page.goto("/");
       await waitForFontsReady(page);
       await pointerClick(page, page.locator('[data-role="picker-en"] .kit-hd'));
@@ -277,6 +278,12 @@ test.describe("round 20 / ticket 34: local loading by path+URL", () => {
       await page.keyboard.press("Escape");
       await expect(popup).toBeHidden();
 
+      await pointerClick(page, page.locator('.charmap-grid .kit-cell[data-cp="U+0041"]'));
+      const detail = page.locator('[data-char-popup] [data-role="char-glyph"]');
+      await expect(detail).toBeVisible();
+      await expect(detail).toHaveText("A");
+      await expect(detail).toHaveCSS("font-family", /Alloy Wide/);
+
       // Repeat-click unload EVICTS the URL registration: the family's
       // faces come off document.fonts and the selection returns to the
       // never-picked state.
@@ -287,6 +294,7 @@ test.describe("round 20 / ticket 34: local loading by path+URL", () => {
       await waitForFontsReady(page);
       const evicted = await faceCountOf(page, family);
       expect(evicted).toBe(0);
+      await expect(detail).toBeHidden();
       await expect(
         page.locator('[data-role="picker-en"] .kit-hd b'),
       ).toHaveText("尚未加载字体");
@@ -302,6 +310,14 @@ test.describe("round 20 / ticket 34: local loading by path+URL", () => {
       await expect(
         page.locator('[data-role="picker-en"] .kit-hd b'),
       ).toHaveText(family);
+      await waitForFontsReady(page);
+      const active = await page.evaluate((family) => {
+        return [...document.fonts]
+          .filter((f) => f.family.replace(/^"|"$/g, "") === family && f.status !== "unloaded")
+          .map((f) => [f.weight, f.style, f.status].join("/"))
+          .sort();
+      }, family);
+      expect(active).toEqual(["400/normal/loaded", "600/normal/loaded"]);
     } finally {
       await service.dispose();
     }
@@ -650,16 +666,9 @@ test.describe("round 20 / ticket 34: local loading by path+URL", () => {
     const dir = await mkdtemp(resolve(tmpdir(), "fontalloy-r34-async-"));
     const bigTtc = await generateBigTtc(dir);
     const service = await spawnServeOverFonts(dir);
-    // The same config bootstrap every seam rides: a per-face delay that
-    // makes the 16-face load observable mid-flight, deterministically.
-    await page.addInitScript(() => {
-      (window as unknown as { __FONTALLOY_CONFIG__: Record<string, unknown> })
-        .__FONTALLOY_CONFIG__ = { testFontLoadDelayMs: 120 };
-    });
-
     collectJsErrors(page, jsErrors);
     await installPathSeam(page);
-    await installServe(page, await service.url);
+    await installServe(page, await service.url, 120);
     try {
       await page.goto("/");
       await waitForFontsReady(page);
