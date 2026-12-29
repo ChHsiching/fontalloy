@@ -6,9 +6,8 @@
  * design contract. Rendering rules carried from the validated
  * prototype:
  *
- * - every character renders as its own span with the EFFECTIVE font
- *   for that codepoint (`resolveFont`), so the preview shows the merge
- *   result itself;
+ * - resolve every character to its effective font. Shape compatible
+ *   characters in a single run so advances accumulate before rounding.
  * - spaces inside the MONOSPACE cards' styled spans are NBSP — raw
  *   text-node spaces inherit the UI font (narrower) and collapse across
  *   span boundaries, both of which misalign monospace columns (docker
@@ -17,30 +16,29 @@
  *   comments for the editor theme classes (k / s / n / t / cm);
  * - the WHOLE document renders on the effective fonts (round 9, owner
  *   item 4): headings, body, list items, and table cells resolve per
- *   character through the same `resolveFont` the terminal and code
+ *   character through the same `resolveGlyph` the terminal and code
  *   cards use — no UI-font text remains in the sample. The document's
  *   STRUCTURE (sizes, weights, table lines) stays the consumer's CSS.
  */
 
 import { columns, headings, questions, title } from "./documentText";
 
-/** CSS font stack for one character (the effective merge preview). */
-export type FontResolver = (ch: string) => string;
-
-/** Extra data attributes for one character span (winner/via/kind...). */
-export type SpanAttrs = (ch: string) => Record<string, string> | undefined;
+/** One character's actual rendering and its per-codepoint resolution. */
+interface SceneGlyph {
+  family: string;
+  style?: Partial<CSSStyleDeclaration>;
+  cp?: string;
+  cjk?: boolean;
+  /** Native font fallback agrees with the resolved supplier. */
+  stackable?: boolean;
+  source?: { winner: string; via: string; kind: string };
+  fallback?: boolean;
+}
 
 export interface SceneContentProps {
   emphasis?: Partial<Record<600 | 700, SceneContentProps>>;
-  /** Resolve the font for each character; default: CJK vs base split. */
-  resolveFont?: FontResolver;
-  /**
-   * Data attributes for each character span (e.g. the effective
-   * resolution provenance), so consumers' scenes walk the DOM exactly
-   * like their grids. Absent keys leave the attribute unset.
-   */
-  spanAttrs?: SpanAttrs;
-  glyphStyle?: (ch: string) => Partial<CSSStyleDeclaration> | undefined;
+  /** The workspace resolves the font and provenance in one lookup. */
+  resolveGlyph?: (ch: string) => SceneGlyph;
   /** Full variant (fullscreen view) adds the extra sections. */
   full?: boolean;
   /** The document scene's custom preview text (自定义预览文字). */
@@ -100,37 +98,83 @@ export const TERMINAL_LINES_FULL: readonly TerminalLine[] = [
 ];
 
 export function buildTerminal(props: SceneContentProps = {}): HTMLElement {
-  const resolve = props.resolveFont ?? defaultResolveFont;
   const term = document.createElement("div");
   term.className = "kit-term";
   const lines = props.full ? TERMINAL_LINES_FULL : TERMINAL_LINES;
   for (const line of lines) {
-    for (const ch of line.text) {
-      const span = document.createElement("span");
-      if (line.className) span.className = line.className;
-      span.textContent = ch === " " ? "\u00A0" : ch;
-      span.style.fontFamily = resolve(ch);
-      applySpanAttrs(span, ch, props);
-      term.appendChild(span);
-    }
+    appendText(term, line.text, props, line.className);
     term.appendChild(document.createElement("br"));
   }
   return term;
 }
 
-/** Dataset attributes from the consumer's spanAttrs (dataset = safe keys). */
-function applySpanAttrs(
-  span: HTMLElement,
-  ch: string,
-  props: SceneContentProps,
-): void {
-  const style = props.glyphStyle?.(ch);
-  if (style) Object.assign(span.style, style);
-  const attrs = props.spanAttrs?.(ch);
-  if (!attrs) return;
-  for (const [key, value] of Object.entries(attrs)) {
-    span.dataset[key] = value;
+// Chromium rounds each text node's advance to a layout unit. At 13.5 px,
+// 60 separate 1.2 em boxes can overflow a 972 px line by 0.1875 px.
+// Keep script boundaries stable when the two fonts become a single file.
+// A fallback with an explicit advance box must still occupy just one cell.
+function sameRun(a: SceneGlyph, b: SceneGlyph): boolean {
+  if (a.style?.width || b.style?.width) return false;
+  if (a.stackable || b.stackable) {
+    return !!a.stackable && !!b.stackable && a.style?.fontWeight === b.style?.fontWeight &&
+      a.style?.fontStyle === b.style?.fontStyle;
   }
+  return a.family === b.family && a.style === b.style &&
+    a.cjk === b.cjk && a.fallback === b.fallback && a.source?.winner === b.source?.winner;
+}
+
+// A change of rule alone should never interrupt shaping. A uniform run
+// needs one value. Otherwise the values follow data-cp in text order.
+function provenance(values: string[]): string {
+  return values.every(value => value === values[0]) ? values[0]! : values.join(" ");
+}
+
+function appendText(
+  node: HTMLElement,
+  text: string,
+  props: SceneContentProps,
+  monoClass?: string,
+): void {
+  const glyphs: SceneGlyph[] = [];
+  let content = "";
+  const flush = (): void => {
+    const first = glyphs[0];
+    if (!first) return;
+    const span = document.createElement("span");
+    if (monoClass) span.className = monoClass;
+    span.textContent = content;
+    span.style.fontFamily = first.family;
+    if (first.style) Object.assign(span.style, first.style);
+    if (first.cp) span.dataset.cp = glyphs.map(g => g.cp).join(" ");
+    if (first.source) {
+      // In unformatted text a compatible base + fill pair shapes in one
+      // pass. Splitting every script change would accumulate rounding
+      // error again on alternating Latin and CJK characters.
+      const base = glyphs.find(g => g.source!.winner === "base");
+      const donor = glyphs.find(g => g.source!.winner === "donor-0");
+      if (base && donor) {
+        span.style.fontFamily = `${base.style?.fontFamily ?? base.family},${donor.style?.fontFamily ?? donor.family}`;
+      }
+      span.dataset.winner = provenance(glyphs.map(g => g.source!.winner));
+      span.dataset.via = provenance(glyphs.map(g => g.source!.via));
+      span.dataset.kind = provenance(glyphs.map(g => g.source!.kind));
+    }
+    if (first.fallback) span.dataset.fallback = "true";
+    node.appendChild(span);
+    glyphs.length = 0;
+    content = "";
+  };
+  for (const ch of text) {
+    if (ch === "\n") {
+      flush();
+      node.appendChild(document.createTextNode(ch));
+      continue;
+    }
+    const glyph = props.resolveGlyph?.(ch) ?? { family: defaultResolveFont(ch) };
+    if (glyphs[0] && !sameRun(glyphs[0], glyph)) flush();
+    glyphs.push(glyph);
+    content += monoClass !== undefined && ch === " " ? "\u00A0" : ch;
+  }
+  flush();
 }
 
 /* ---------- code editor ---------- */
@@ -220,7 +264,6 @@ function tokenClass(token: string): string {
 }
 
 export function buildCode(props: SceneContentProps = {}): HTMLElement {
-  const resolve = props.resolveFont ?? defaultResolveFont;
   const code = document.createElement("div");
   code.className = "kit-code";
   const lines = props.full ? CODE_LINES : CODE_LINES.slice(0, 16);
@@ -235,15 +278,7 @@ export function buildCode(props: SceneContentProps = {}): HTMLElement {
       TOKEN_RE.lastIndex = 0;
       let match: RegExpExecArray | null;
       while ((match = TOKEN_RE.exec(text)) !== null) {
-        const cls = tokenClass(match[0]);
-        for (const ch of match[0]) {
-          const span = document.createElement("span");
-          if (cls) span.className = cls;
-          span.textContent = ch === " " ? "\u00A0" : ch;
-          span.style.fontFamily = resolve(ch);
-          applySpanAttrs(span, ch, props);
-          content.appendChild(span);
-        }
+        appendText(content, match[0], props, tokenClass(match[0]));
       }
     } else {
       content.innerHTML = "&nbsp;";
@@ -257,7 +292,7 @@ export function buildCode(props: SceneContentProps = {}): HTMLElement {
 /* ---------- document ---------- */
 
 /**
- * Per-character spans for ANY document node (round 9, owner item 4):
+ * Per-character resolution for ANY document node (round 9, owner item 4):
  * every character of the sample — headings, body, list items, table
  * cells — renders in its WINNER font per codepoint, exactly like the
  * terminal and code cards. The document's STRUCTURE (sizes, weights,
@@ -274,17 +309,7 @@ function spanned(
   text: string,
   props: SceneContentProps,
 ): HTMLElement {
-  for (const ch of text) {
-    if (ch === "\n") {
-      node.appendChild(document.createTextNode("\n"));
-      continue;
-    }
-    const span = document.createElement("span");
-    span.textContent = ch;
-    span.style.fontFamily = (props.resolveFont ?? defaultResolveFont)(ch);
-    applySpanAttrs(span, ch, props);
-    node.appendChild(span);
-  }
+  appendText(node, text, props);
   return node;
 }
 
@@ -299,7 +324,7 @@ export function buildDocument(props: SceneContentProps = {}): HTMLElement {
 
   /**
    * Inline code (round 8, owner item 5): the `<pre><code>` bodies
-   * resolve PER CHARACTER through the same `resolveFont` the prose
+   * resolve PER CHARACTER through the same `resolveGlyph` the prose
    * uses — the commands render in the EFFECTIVE English font, never
    * the browser's monospace fallback (the spans carry their families;
    * tokens.css resets the UA's pre/code monospace default).
@@ -335,8 +360,7 @@ export function buildDocument(props: SceneContentProps = {}): HTMLElement {
     return ul;
   };
 
-  // The table: real rows/cells (borders come from CSS) whose text
-  // spans per character.
+  // The table uses real rows and cells. Borders come from CSS.
   const table = (
     head: readonly string[],
     rows: ReadonlyArray<readonly string[]>,

@@ -102,7 +102,7 @@ async function inspect(browser, alone) {
   await browser.waitUntil(() => browser.execute((codes, alone) => {
     const clean = family => family.replace(/["']/g, "");
     return codes.every(cp => {
-      const el = document.querySelector('.kit-term span[data-cp="' + cp + '"]');
+      const el = document.querySelector('.kit-term span[data-cp~="' + cp + '"]');
       if (!el?.getBoundingClientRect().width) return false;
       const latin = cp.startsWith("U+00");
       const expected = alone ? "ChHsich" : latin ? "JetBrainsMono Nerd Font" : "Maple Mono NF CN Preview ";
@@ -122,13 +122,18 @@ async function inspect(browser, alone) {
     const ctx = canvas.getContext("2d");
     const blank = canvas.toDataURL();
     return codes.map(cp => {
-      const el = document.querySelector('.kit-term span[data-cp="' + cp + '"]');
+      const el = document.querySelector('.kit-term span[data-cp~="' + cp + '"]');
       const style = getComputedStyle(el);
-      const rect = el.getBoundingClientRect();
+      const glyph = String.fromCodePoint(parseInt(cp.slice(2), 16));
+      const offset = el.textContent.indexOf(glyph);
+      const range = document.createRange();
+      range.setStart(el.firstChild, offset);
+      range.setEnd(el.firstChild, offset + glyph.length);
+      const rect = range.getBoundingClientRect();
       const pixels = [13, 13.5, 44, 76].map(size => {
         ctx.clearRect(0, 0, 96, 96);
         ctx.font = style.fontStyle + " " + style.fontWeight + " " + size + "px " + style.fontFamily;
-        ctx.fillText(el.textContent, 4, 76);
+        ctx.fillText(glyph, 4, 76);
         const image = canvas.toDataURL();
         if (image === blank) throw Error(cp + " has no ink");
         return image;

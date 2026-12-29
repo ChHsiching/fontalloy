@@ -135,7 +135,7 @@ test.describe("scene previews and synthesis settings", () => {
     return page.evaluate(
       ([sceneId, target]) => {
         const span = document.querySelector(
-          `.kit-sc[data-scene="${sceneId}"] span[data-cp="${target}"]`,
+          `.kit-sc[data-scene="${sceneId}"] span[data-cp~="${target}"]`,
         );
         if (!span) return "";
         return getComputedStyle(span).fontFamily.split(",")[0]!.trim();
@@ -170,14 +170,14 @@ test.describe("scene previews and synthesis settings", () => {
     // Effective rendering: Latin resolves to the base, CJK to the donor.
     expect(
       await page
-        .locator(".kit-sc[data-scene='terminal'] span[data-cp='U+0052']")
+        .locator(".kit-sc[data-scene='terminal'] span[data-cp~='U+0052']")
         .first()
         .getAttribute("data-winner"),
     ).toBe("base");
     expect(await sceneCharFamily(page, "terminal", "U+0052")).toBe("AlloyBase");
     expect(
       await page
-        .locator(".kit-sc[data-scene='terminal'] span[data-cp='U+4E2D']")
+        .locator(".kit-sc[data-scene='terminal'] span[data-cp~='U+4E2D']")
         .first()
         .getAttribute("data-winner"),
     ).toBe("donor-0");
@@ -191,7 +191,7 @@ test.describe("scene previews and synthesis settings", () => {
     expect(codeText).toContain("中文字体补齐汉字与标点");
     expect(
       await page
-        .locator(".kit-sc[data-scene='code'] span[data-cp='U+4E2D']")
+        .locator(".kit-sc[data-scene='code'] span[data-cp~='U+4E2D']")
         .first()
         .getAttribute("data-winner"),
     ).toBe("donor-0");
@@ -204,7 +204,7 @@ test.describe("scene previews and synthesis settings", () => {
     expect(docText).toContain("英文字母、数字和连字符");
     expect(
       await page
-        .locator(".kit-sc[data-scene='document'] span[data-cp='U+0043']")
+        .locator(".kit-sc[data-scene='document'] span[data-cp~='U+0043']")
         .first()
         .getAttribute("data-winner"),
     ).toBe("base");
@@ -230,13 +230,13 @@ test.describe("scene previews and synthesis settings", () => {
     const card = page.locator(".kit-sc[data-scene='document']");
     await expect(card.locator(".kit-doc")).toBeInViewport();
     await expect(
-      page.locator(".kit-sc[data-scene='document'] span[data-cp='U+4E00']").first(),
+      page.locator(".kit-sc[data-scene='document'] span[data-cp~='U+4E00']").first(),
     ).toHaveAttribute("data-winner", "donor-0");
     await expect(
-      page.locator(".kit-sc[data-scene='document'] span[data-cp='U+0041']").first(),
+      page.locator(".kit-sc[data-scene='document'] span[data-cp~='U+0041']").first(),
     ).toHaveAttribute("data-winner", "base");
     await preview.fill("AΩ");
-    await expect(card.locator('[data-cp="U+03A9"]')).toHaveAttribute("data-fallback", "true");
+    await expect(card.locator('[data-cp~="U+03A9"]')).toHaveAttribute("data-fallback", "true");
     await expect(card.locator("[data-fallback-note]")).toBeVisible();
     await preview.fill("A");
     await expect(card.locator("[data-fallback-note]")).toHaveCount(0);
@@ -274,7 +274,7 @@ test.describe("scene previews and synthesis settings", () => {
     const preview = page.locator("[data-role='preview-text']");
     await preview.fill("A");
     const a = page.locator(
-      ".kit-sc[data-scene='document'] span[data-cp='U+0041']",
+      ".kit-sc[data-scene='document'] span[data-cp~='U+0041']",
     ).first();
     await expect(a).toHaveAttribute("data-winner", "base");
     await expect(a).toHaveAttribute("data-via", "default");
@@ -295,6 +295,36 @@ test.describe("scene previews and synthesis settings", () => {
     await expect(a).toHaveAttribute("data-via", "rule-1");
     await expect(a).toHaveAttribute("data-kind", "override");
     expect(await sceneCharFamily(page, "document", "U+0041")).toBe("AlloyDonor");
+  });
+
+  test("scene text keeps neighboring glyphs and per-character rules when shaping a run", async ({ page }) => {
+    await openWithFonts(page, makeLocalFixtures());
+    await gotoSceneMode(page);
+    const preview = page.locator("[data-role='preview-text']");
+    const text = "RRARR中一中";
+    await preview.fill(text);
+    const line = page.locator(".kit-doc p").first();
+    const runs = line.locator("span[data-winner]");
+    await expect(runs).toHaveText([text]);
+    await expect(runs).toHaveAttribute("data-winner", "base base base base base donor-0 donor-0 donor-0");
+    await expect(runs).toHaveAttribute("data-via", "default default default default default rule-0 rule-0 rule-0");
+    await pointerClick(page, page.locator(".kit-modebar .kit-mseg button[data-value='charmap']"));
+    await addDonorCpRule(page, "0x41");
+    await addDonorCpRule(page, "0x4E00");
+    await gotoSceneMode(page);
+
+    // A must escape the base-first stack. The rule for 一 changes only
+    // its provenance, so 中一中 still shapes together.
+    await expect(line).toHaveText(text);
+    await expect(runs).toHaveText(["RR", "A", "RR中一中"]);
+    await expect(runs.nth(0)).toHaveAttribute("data-winner", "base");
+    await expect(runs.nth(1)).toHaveAttribute("data-winner", "donor-0");
+    await expect(runs.nth(1)).toHaveAttribute("data-via", "rule-1");
+    await expect(runs.nth(2)).toHaveAttribute("data-winner", "base base donor-0 donor-0 donor-0");
+    await expect(runs.nth(2)).toHaveAttribute("data-via", "default default rule-0 rule-2 rule-0");
+    await expect(runs.nth(2)).toHaveAttribute("data-cp", "U+0052 U+0052 U+4E2D U+4E00 U+4E2D");
+    expect(await sceneCharFamily(page, "document", "U+0041")).toBe("AlloyDonor");
+    expect(await sceneCharFamily(page, "document", "U+0052")).toBe("AlloyBase");
   });
 
   test("repeated mode changes release old cards and event handlers", async ({ page }) => {
@@ -333,7 +363,7 @@ test.describe("scene previews and synthesis settings", () => {
     // Scene and back: rules, picks, and the grid's effective result survive.
     await gotoSceneMode(page);
     await expect(
-      page.locator(".kit-sc[data-scene='terminal'] span[data-cp='U+0041']").first(),
+      page.locator(".kit-sc[data-scene='terminal'] span[data-cp~='U+0041']").first(),
     ).toHaveAttribute("data-via", "rule-1");
     await pointerClick(
       page,
@@ -354,7 +384,7 @@ test.describe("scene previews and synthesis settings", () => {
     await gotoSceneMode(page);
     await expect(page.locator(".kit-sc[data-scene='code']")).toBeVisible();
     await expect(
-      page.locator(".kit-sc[data-scene='terminal'] span[data-cp='U+0041']").first(),
+      page.locator(".kit-sc[data-scene='terminal'] span[data-cp~='U+0041']").first(),
     ).toHaveAttribute("data-via", "rule-1");
   });
 

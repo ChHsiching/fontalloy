@@ -2209,31 +2209,35 @@ test.describe("user journey", () => {
             let resolved = 0;
             const walker = document.createTreeWalker(card, NodeFilter.SHOW_TEXT);
             for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-              const ch = n.textContent ?? "";
-              if (!ch || ch === "\n") continue;
+              const text = n.textContent ?? "";
+              if (!text || text === "\n") continue;
               const span = n.parentElement!;
-              if (!span.matches("span[data-cp]") || [...ch].length !== 1) {
-                failures.push(`unresolved text: ${ch}`);
+              const codes = [...text].map(ch =>
+                "U+" + ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0"));
+              if (!span.matches("span[data-cp]") || span.dataset.cp !== codes.join(" ")) {
+                failures.push(`unresolved text: ${text}`);
                 continue;
               }
-              resolved++;
-              const han = /[一-鿿]/.test(ch);
-              if (!han && !/[A-Za-z0-9]/.test(ch)) continue;
-              const slot = span.closest("h2, strong") ? 700 : span.closest("h3, th") ? 600 : 400;
-              const css = getComputedStyle(span);
-              const [family, fallback] = css.fontFamily.split(",").map(clean);
-              const key = [family, css.fontWeight, css.fontStyle].join("/");
-              const sourceMatches = han
-                ? span.dataset.winner === "donor-0" && fallback === cjk &&
-                  family?.startsWith(cjk + " preview ") &&
-                  (!grafts.has(slot) || grafts.get(slot) === family)
-                : span.dataset.winner === "base" && family === en;
-              if (!sourceMatches || !loaded.has(key) || css.fontWeight !== String(han ? 400 : slot) ||
-                  css.fontStyle !== "normal" || css.fontSynthesis !== "none") {
-                failures.push(`${slot}: ${ch} (${span.dataset.winner}) painted using ${key}`);
+              for (const ch of text) {
+                resolved++;
+                const han = /[一-鿿]/.test(ch);
+                if (!han && !/[A-Za-z0-9]/.test(ch)) continue;
+                const slot = span.closest("h2, strong") ? 700 : span.closest("h3, th") ? 600 : 400;
+                const css = getComputedStyle(span);
+                const [family, fallback] = css.fontFamily.split(",").map(clean);
+                const key = [family, css.fontWeight, css.fontStyle].join("/");
+                const sourceMatches = han
+                  ? span.dataset.winner === "donor-0" && fallback === cjk &&
+                    family?.startsWith(cjk + " preview ") &&
+                    (!grafts.has(slot) || grafts.get(slot) === family)
+                  : span.dataset.winner === "base" && family === en;
+                if (!sourceMatches || !loaded.has(key) || css.fontWeight !== String(han ? 400 : slot) ||
+                    css.fontStyle !== "normal" || css.fontSynthesis !== "none") {
+                  failures.push(`${slot}: ${ch} (${span.dataset.winner}) painted using ${key}`);
+                }
+                if (han) grafts.set(slot, family!);
+                else baseWeights.add(slot);
               }
-              if (han) grafts.set(slot, family!);
-              else baseWeights.add(slot);
             }
             return { failures, resolved, bases: [...baseWeights].sort(), grafts: [...grafts] };
           }, { en: enCard, cjk: cjkCard });

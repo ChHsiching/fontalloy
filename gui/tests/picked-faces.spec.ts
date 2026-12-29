@@ -321,7 +321,7 @@ test.describe("preview and output use the same picked faces", () => {
       .evaluate((el) => getComputedStyle(el).fontOpticalSizing);
     await page.keyboard.press("Escape");
     await pointerClick(page, page.locator(".kit-modebar .kit-mseg button[data-value='scene']"));
-    const source = page.locator('.kit-term [data-cp="U+0052"][data-winner="base"]').first();
+    const source = page.locator('.kit-term [data-cp~="U+0052"][data-winner="base"]').first();
     const samples = await source.evaluate(async (glyph, encoded) => {
       const bytes = Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0));
       const face = await new FontFace("StaticOptical", bytes).load();
@@ -329,6 +329,7 @@ test.describe("preview and output use the same picked faces", () => {
       const probe = document.createElement("div");
       probe.style.cssText = "position:fixed;visibility:hidden;white-space:nowrap";
       const preview = glyph.cloneNode(true) as HTMLElement;
+      preview.textContent = "R";
       const control = preview.cloneNode(true) as HTMLElement;
       control.style.fontVariationSettings = '"opsz" 48';
       const output = preview.cloneNode(true) as HTMLElement;
@@ -417,7 +418,7 @@ test.describe("preview and output use the same picked faces", () => {
     try {
       await upload(page, "en", service.baseFont);
       await pointerClick(page, page.locator(".kit-modebar button[data-value='scene']"));
-      const han = page.locator('.kit-term [data-cp="U+4E2D"][data-winner="donor-0"]').first();
+      const han = page.locator('.kit-term [data-cp~="U+4E2D"][data-winner="donor-0"]').first();
       await expect(han).toHaveCSS("font-family", /AlloyKai Preview /);
       await expect.poll(() => han.evaluate(el => {
         const alias = getComputedStyle(el).fontFamily.split(",")[0];
@@ -637,35 +638,81 @@ test.describe("preview and output use the same picked faces", () => {
     await pointerClick(page, row.locator(".kit-csel"));
     await pointerClick(page, row.locator(".kit-cso[data-value='auto']"));
 
-    const paragraph = async () => {
+    const lines = ["中".repeat(60), "R".repeat(120), "R中".repeat(40), "中R".repeat(40)];
+    const paragraph = async (winner: string) => {
       await pointerClick(page, page.locator(".kit-modebar button[data-value='scene']"));
-      await page.locator('[data-role="preview-text"]').fill("中".repeat(60));
       const line = page.locator(".kit-doc p").first();
-      const glyphs = line.locator('[data-cp="U+4E2D"][data-winner="donor-0"]');
-      await expect(glyphs).toHaveCount(60, { timeout: 12_000 });
-      // At 13.5 px, 60 wide advances of 1.2 em need exactly 972 px.
-      // Rounding a CSS box and rounding an hmtx advance differ by 1/64 px
-      // here, enough to move the last glyph onto the next line.
+      const text = page.locator('[data-role="preview-text"]');
+      await text.fill("中".repeat(60));
+      await expect(line.locator('[data-cp~="U+4E2D"][data-winner="donor-0"]').first())
+        .toBeVisible({ timeout: 12_000 });
+      // At 13.5 px, 60 wide or 120 narrow advances occupy exactly 972 px.
       const width = await line.evaluate(el => el.getBoundingClientRect().width);
       await page.setViewportSize({ width: page.viewportSize()!.width + 972 - Math.round(width), height: 800 });
-      await waitForFontsReady(page);
-      return line.evaluate(el => {
-        const box = el.getBoundingClientRect();
-        const spans = [...el.querySelectorAll("[data-cp]")];
-        const first = spans[0]!.getBoundingClientRect();
-        const last = spans.at(-1)!.getBoundingClientRect();
-        return { width: box.width, height: box.height, advance: first.width,
-          lastX: last.x - first.x, lastY: last.y - first.y };
-      });
+      const samples = [];
+      for (const sample of lines) {
+        await text.fill(sample);
+        const run = line.locator("span[data-winner]");
+        await expect(run).toHaveText([sample]);
+        const sources = [...sample].map(ch => ch === "R" ? winner : "donor-0");
+        await expect(run).toHaveAttribute("data-winner",
+          new Set(sources).size === 1 ? sources[0]! : sources.join(" "));
+
+        await waitForFontsReady(page);
+        samples.push(await line.evaluate(el => {
+          const box = el.getBoundingClientRect();
+          const run = el.querySelector("span")!;
+          const node = run.firstChild!;
+          const rect = (i: number) => {
+            const range = document.createRange();
+            range.setStart(node, i);
+            range.setEnd(node, i + 1);
+            return range.getBoundingClientRect();
+          };
+          const first = rect(0);
+          const last = rect(node.textContent!.length - 1);
+          return { width: box.width, height: box.height, advance: first.width,
+            end: last.right - first.x, lastY: last.y - first.y };
+        }));
+      }
+      return samples;
     };
-    const paired = await paragraph();
+    const paired = await paragraph("base");
     await build(page, "ttf");
     await page.reload();
     await upload(page, "cjk", saved[0]!);
-    const reopened = await paragraph();
-    expect(reopened.width).toBe(972);
-    expect(reopened.advance).toBeCloseTo(16.2, 1);
+    const reopened = await paragraph("donor-0");
     expect(paired).toEqual(reopened);
+
+    // A shared rounding error in the two previews can pass that equality.
+    // Lay the actual saved bytes out as plain text without any app spans.
+    const plain = await page.evaluate(async ({ encoded, lines }) => {
+      const bytes = Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0));
+      const face = await new FontFace("StandaloneLine", bytes).load();
+      document.fonts.add(face);
+      const el = document.createElement("p");
+      el.style.cssText = "position:fixed;visibility:hidden;width:972px;font:13.5px/1.7 StandaloneLine;" +
+        "text-rendering:geometricPrecision;overflow-wrap:anywhere";
+      document.body.append(el);
+      try {
+        return lines.map(sample => {
+          el.textContent = sample;
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          return [...range.getClientRects()].map(r => r.width);
+        });
+      } finally {
+        el.remove();
+        document.fonts.delete(face);
+      }
+    }, { encoded: (await readFile(saved[0]!)).toString("base64"), lines });
+    expect(plain).toEqual(lines.map(() => [972]));
+    for (const [i, row] of paired.entries()) {
+      expect(row.width).toBe(972);
+      expect(row.advance).toBeCloseTo(lines[i]!.startsWith("中") ? 16.2 : 8.1, 1);
+      expect(row.lastY).toBe(0);
+      expect(row.end).toBeCloseTo(plain[i]![0]!, 1);
+    }
   });
 
   test("the live terminal agrees with the advances of the saved font", async ({ page }) => {
@@ -674,13 +721,13 @@ test.describe("preview and output use the same picked faces", () => {
     await upload(page, "cjk", service.donorFont);
     await pointerClick(page, page.locator(".kit-modebar .kit-mseg button[data-value='scene']"));
     const terminal = page.locator(".kit-sc[data-scene='terminal']");
-    const han = terminal.locator('span[data-cp="U+4E2D"][data-winner="donor-0"]').first();
+    const han = terminal.locator('span[data-cp~="U+4E2D"][data-winner="donor-0"]').first();
     // Sample one render. Changing normalization can temporarily remove both
     // winners while the worker measures the newly selected grid.
     const widths = () => terminal.evaluate(async (root) => {
       await document.fonts.ready;
-      const a = root.querySelector('span[data-cp="U+0052"][data-winner="base"]');
-      const b = root.querySelector('span[data-cp="U+4E2D"][data-winner="donor-0"]');
+      const a = root.querySelector('span[data-cp~="U+0052"][data-winner="base"]');
+      const b = root.querySelector('span[data-cp~="U+4E2D"][data-winner="donor-0"]');
       if (!a || !b) return NaN;
       // A fallback can have the same advance as the fixture. Require the
       // primary family of each visible run to have actually loaded.
@@ -692,7 +739,14 @@ test.describe("preview and output use the same picked faces", () => {
         const matched = await document.fonts.load(primary, text);
         if (!matched.some(face => face.weight === fontWeight && face.style === fontStyle)) return NaN;
       }
-      return b.getBoundingClientRect().width / a.getBoundingClientRect().width;
+      const width = (run: Element, ch: string) => {
+        const offset = run.textContent!.indexOf(ch);
+        const range = document.createRange();
+        range.setStart(run.firstChild!, offset);
+        range.setEnd(run.firstChild!, offset + 1);
+        return range.getBoundingClientRect().width;
+      };
+      return width(b, "中") / width(a, "R");
     });
     const choose = async (key: string, option: string) => {
       const row = page.locator(`.settings-rows [data-setting='${key}']`);
@@ -733,11 +787,11 @@ test.describe("preview and output use the same picked faces", () => {
       try {
         return [13, 13.5, 16, 23, 48].flatMap((size) =>
           ["U+0052", "U+4E2D"].map((cp) => {
-            const sample = root.querySelector(`span[data-cp="${cp}"][data-winner]`)!;
+            const sample = root.querySelector(`span[data-cp~="${cp}"][data-winner]`)!;
             const preview = sample.cloneNode(true) as HTMLElement;
             const output = document.createElement("span");
             output.dataset.cp = cp;
-            output.textContent = sample.textContent;
+            preview.textContent = output.textContent = String.fromCodePoint(parseInt(cp.slice(2), 16));
             output.style.fontFamily = "SavedGrid";
             probe.style.fontSize = `${size}px`;
             probe.replaceChildren(preview, output);
@@ -906,7 +960,7 @@ test.describe("preview and output use the same picked faces", () => {
       });
       await upload(page, "en", [regular!, bold!]);
       await pointerClick(page, page.locator(".kit-modebar button[data-value='scene']"));
-      const title = page.locator(".kit-doc h2 [data-cp='U+0046']").first();
+      const title = page.locator(".kit-doc h2 [data-cp~='U+0046']").first();
       await expect(title).toHaveAttribute("data-winner", "base");
       await expect(title).toHaveCSS("font-weight", "700");
       // CSS can still say 700 when the browser draws a fallback.

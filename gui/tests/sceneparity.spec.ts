@@ -344,15 +344,17 @@ test("scene parity v2: catalog picks vs synthesized output", async ({ page }) =>
         { timeout: 30_000 },
       )
       .toBe(true);
-    const title = (cp: string) => page.locator(`.kit-doc h2 span[data-cp="${cp}"]`).first();
-    const titleWidth = (cp: string) => title(cp).evaluate(async (el) => {
+    const title = (cp: string) => page.locator(`.kit-doc h2 span[data-cp~="${cp}"]`).first();
+    const titleWidth = (cp: string) => title(cp).evaluate(async (el, cp) => {
+      const ch = String.fromCodePoint(Number.parseInt(cp.slice(2), 16));
+      if (!el.textContent?.includes(ch)) throw new Error(`Missing ${cp} in title`);
       const { fontWeight, fontFamily, fontStyle } = getComputedStyle(el);
       const font = `${fontStyle} ${fontWeight} 100px ${fontFamily}`;
-      await document.fonts.load(font, el.textContent!);
+      await document.fonts.load(font, ch);
       const ctx = document.createElement("canvas").getContext("2d")!;
       ctx.font = font;
-      return Math.round(ctx.measureText(el.textContent!).width);
-    });
+      return Math.round(ctx.measureText(ch).width);
+    }, cp);
     await expect(title("U+4F7F")).toHaveAttribute("data-winner", "base");
     await expect(title("U+7528")).toHaveAttribute("data-winner", "donor-0");
     expect(await titleWidth("U+4F7F")).toBe(82);

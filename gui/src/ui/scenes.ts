@@ -1,5 +1,6 @@
 import { store } from "../state";
 import { inIntervals } from "../unicode/intervalMath";
+import { isCjkRegionCodepoint } from "../unicode/universe";
 import {
   liveDocument,
   glyphStyle,
@@ -132,45 +133,41 @@ function contentProps(kind: SceneKind): SceneContentProps {
 function textProps(
   doc: PrecedenceDocument | null, picks: ReturnType<typeof previewPicks>, kind: SceneKind,
 ): SceneContentProps {
+  const customText = store.get().customPreview || undefined;
+  const plainText = kind === "document" && !!customText;
+  const base = doc?.preview?.faces.base;
   return {
-    customText: store.get().customPreview || undefined,
-    glyphStyle: (ch) => {
-      if (!doc?.preview) return;
+    customText,
+    resolveGlyph: (ch) => {
       const cp = ch.codePointAt(0)!;
-      return glyphStyle(doc, lookupEntry(doc, cp), cp, kind);
-    },
-    resolveFont: (ch) => {
-      const cp = ch.codePointAt(0)!;
-      const entry = doc !== null ? lookupEntry(doc, cp) : null;
+      const entry = doc ? lookupEntry(doc, cp) : null;
+      const cjk = isCjkRegionCodepoint(cp);
+      const tail = cjk || isCjkChar(ch) ? SANS_TAIL : MONO_TAIL;
+      const code = formatCp(cp);
       if (entry) {
         const font = refFont(entry.winner, picks);
-        if (font) return `${cssFamily(font.cssFamily)},sans-serif`;
+        const style = glyphStyle(doc, entry, cp, kind);
+        // A browser stack cannot override a real base glyph or skip a
+        // mapped placeholder. Keep both cases on their pinned face.
+        const stackable = plainText && !!style && !!font && (
+          !picks.base || entry.winner === "base" ||
+          (entry.kind === "fill" && !!base && !inIntervals(base.intervals, cp) &&
+            !inIntervals(base.placeholder_intervals, cp))
+        );
+        return {
+          cp: code, cjk, source: entry, stackable, style,
+          family: font ? cssFamily(font.cssFamily) : tail,
+        };
       }
-      // The fallback stack: the picked pair (whichever holds), then the
-      // system tail — the same ordering the plain grid preview uses.
-      const candidates = doc ? [] : [picks.base, picks.donor];
-      for (const font of candidates) {
-        if (font && inIntervals(font.intervals, cp)) {
-          return `${cssFamily(font.cssFamily)},${isCjkChar(ch) ? SANS_TAIL : MONO_TAIL}`;
-        }
-      }
-      return isCjkChar(ch) ? SANS_TAIL : MONO_TAIL;
-    },
-    spanAttrs: (ch): Record<string, string> | undefined => {
-      // Every span carries its codepoint (walkable like the grid); the
-      // winner/via/kind provenance marks the covered ones — an uncovered
-      // character is a span with data-cp and no data-winner.
-      const cp = ch.codePointAt(0)!;
-      const entry = doc !== null ? lookupEntry(doc, cp) : null;
-      if (!entry) {
-        const unsupported = doc && !/[\s\p{Default_Ignorable_Code_Point}]/u.test(ch);
-        return unsupported ? { cp: formatCp(cp), fallback: "true" } : { cp: formatCp(cp) };
-      }
+      // While the document is pending, use a pick only where it covers
+      // the character. After resolution an absent entry is a real miss.
+      const candidate = doc ? null : [picks.base, picks.donor].find(
+        font => font && inIntervals(font.intervals, cp),
+      );
       return {
-        cp: formatCp(cp),
-        winner: entry.winner,
-        via: entry.via,
-        kind: entry.kind,
+        cp: code, cjk,
+        family: candidate ? `${cssFamily(candidate.cssFamily)},${tail}` : tail,
+        fallback: doc !== null && !/[\s\p{Default_Ignorable_Code_Point}]/u.test(ch),
       };
     },
   };
