@@ -1476,8 +1476,8 @@ class _ServeHandler(BaseHTTPRequestHandler):
         bytes; a collection face serves its EXTRACTED standalone sfnt
         (the server-side successor of the frontend's ttc.ts surgery),
         so the page never receives the collection blob. The ETag is the
-        scan's own identity (mtime, size, face), so cache truth and
-        index truth are one string."""
+        scan's own identity (mtime, size, face). New clients receive it
+        in the URL too, so immutable caching survives in-place rebuilds."""
         query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         target = query.get("path", [None])[0]
         index = query.get("index", [None])[0]
@@ -1490,7 +1490,7 @@ class _ServeHandler(BaseHTTPRequestHandler):
             self._send_error(400, f"index must be an integer: {index!r}")
             return
         source = self.state.local_fonts.face_source(target, face_index)
-        if source is None:
+        if source is None or ("v" in query and query["v"] != [source[1]]):
             self._send_error(
                 404, f"not a scanned local font face: {target}#{index}"
             )

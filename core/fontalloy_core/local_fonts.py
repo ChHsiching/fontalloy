@@ -128,12 +128,17 @@ def validate_local_path(raw: object) -> Path:
     return resolved
 
 
-def face_href(path: Path, face_index: int) -> str:
-    """The URL one scanned face's bytes serve at."""
-    return (
-        f"{FACE_ENDPOINT}?"
-        + urllib.parse.urlencode({"path": str(path), "index": face_index})
-    )
+def face_href(path: Path, face_index: int, identity: tuple[int, int]) -> str:
+    """An immutable response needs a new URL when the file is replaced.
+
+    A fresh browser cache hit bypasses the server and its ETag entirely.
+    Use the stamp of the scan that supplied the coverage, even for a
+    lazy weight or a preview subset requested much later.
+    """
+    query = urllib.parse.urlencode({
+        "path": str(path), "index": face_index, "v": face_etag(identity, face_index),
+    })
+    return f"{FACE_ENDPOINT}?{query}"
 
 
 def face_etag(identity: tuple[int, int], face_index: int) -> str:
@@ -188,23 +193,30 @@ class LocalFonts:
                 rejected.append(str(exc))
         if rejected:
             raise LocalFontError("; ".join(rejected))
-        scans: list[FaceScan] = []
+        snapshots: dict[str, _Indexed] = {}
         skipped: list[dict[str, Any]] = []
-        for path, verdict in self.scan_paths(resolved).items():
+        for path, verdict in self._scan_files(resolved).items():
             if isinstance(verdict, str):
                 skipped.append({"path": path, "error": verdict})
             else:
-                scans.extend(verdict)
-        return {"families": self._family_documents(scans), "skipped": skipped}
+                snapshots[path] = verdict
+        return {"families": self._family_documents(snapshots), "skipped": skipped}
 
     def scan_paths(self, paths: list[Path]) -> dict[str, list[FaceScan] | str]:
+        """Read preview metadata without changing which faces can be served."""
+        return {
+            key: entry if isinstance(entry, str) else list(entry.scans)
+            for key, entry in self._scan_files(paths).items()
+        }
+
+    def _scan_files(self, paths: list[Path]) -> dict[str, _Indexed | str]:
         """Read stamped metadata without changing which faces can be served.
 
         One cold batch crosses the quota boundary, including for previews.
         Never cache a failed scan: a worker interruption is transient and
         a user may repair a file in place before the next pick.
         """
-        results: dict[str, list[FaceScan] | str] = {}
+        results: dict[str, _Indexed | str] = {}
         pending: dict[Path, tuple[int, int]] = {}
         for path in dict.fromkeys(paths):
             key = str(path)
@@ -214,9 +226,8 @@ class LocalFonts:
             if stamp is None:
                 results[key] = f"file is no longer readable: {path}"
             elif cached is not None and cached.identity == stamp:
-                results[key] = list(cached.scans)
+                results[key] = cached
             else:
-                results[key] = []
                 pending[path] = stamp
         if not pending:
             return results
@@ -227,13 +238,16 @@ class LocalFonts:
             verdict = batch.get(key, f"no scan verdict for {path}")
             if _stamp_of(path) != stamp:
                 verdict = f"file changed during scan: {path}"
-            if not isinstance(verdict, str):
-                with self._lock:
-                    cached = self._indexed.get(key)
-                    if cached is None or cached.identity != stamp:
-                        self._indexed[key] = _Indexed(stamp, tuple(verdict), frozenset())
-            results[key] = verdict
-        return results
+            if isinstance(verdict, str):
+                results[key] = verdict
+                continue
+            with self._lock:
+                cached = self._indexed.get(key)
+                if cached is None or cached.identity != stamp:
+                    cached = self._indexed[key] = _Indexed(stamp, tuple(verdict), frozenset())
+                results[key] = cached
+        # Interleaved cache hits and misses must keep the input order.
+        return {str(path): results[str(path)] for path in paths}
 
     def _scan_via_worker(self, paths: list[Path]) -> dict[str, list[FaceScan] | str]:
         """Scan uncached files in the quota'd worker (one batch); per
@@ -322,19 +336,21 @@ class LocalFonts:
             return None
         return resolved, face_etag(indexed.identity, face_index), indexed.face_count
 
-    def _note_servable(self, servable: dict[str, frozenset[int]]) -> None:
+    def _note_servable(
+        self, snapshots: dict[str, _Indexed], servable: dict[str, set[int]]
+    ) -> None:
         """Record which of each file's faces the scan just kept."""
         with self._lock:
-            for path_str, indices in servable.items():
+            for path_str, snapshot in snapshots.items():
                 indexed = self._indexed.get(path_str)
-                if isinstance(indexed, _Indexed):
+                if indexed is not None and indexed.identity == snapshot.identity:
                     self._indexed[path_str] = replace(
-                        indexed, servable=indices
+                        indexed, servable=frozenset(servable.get(path_str, ()))
                     )
 
     # -- internals -----------------------------------------------------------
 
-    def _family_documents(self, scans: list[FaceScan]) -> list[dict[str, Any]]:
+    def _family_documents(self, snapshots: dict[str, _Indexed]) -> list[dict[str, Any]]:
         """The picker-facing documents, one per name-table family.
 
         Sibling files submitted together pool into their shared family
@@ -344,6 +360,7 @@ class LocalFonts:
         stated next to the faces it lost to.
         """
         families: list[dict[str, Any]] = []
+        scans = [scan for snapshot in snapshots.values() for scan in snapshot.scans]
         scan_of = {id(scan.info): scan for scan in scans}
         servable: dict[str, set[int]] = {}
         for family in aggregate_families([scan.info for scan in scans]):
@@ -389,7 +406,8 @@ class LocalFonts:
                             "display_name": family.name,
                             "representative": representative,
                             "faces": [
-                                self._face_document(scan) for scan in faces
+                                self._face_document(scan, snapshots[str(scan.info.path)].identity)
+                                for scan in faces
                             ],
                         }
                     ],
@@ -399,18 +417,18 @@ class LocalFonts:
         # stated: only kept faces ever serve. A file whose faces span
         # several families accumulates its servable indices across all
         # of them before the verdict is recorded.
-        self._note_servable({key: frozenset(value) for key, value in servable.items()})
+        self._note_servable(snapshots, servable)
         return families
 
     @staticmethod
-    def _face_document(scan: FaceScan) -> dict[str, Any]:
+    def _face_document(scan: FaceScan, identity: tuple[int, int]) -> dict[str, Any]:
         info = scan.info
         return {
             "file": info.path.name,
             "path": str(info.path),
             "face_index": info.face_index,
             "sha256": None,  # local files carry no release checksum
-            "href": face_href(info.path, info.face_index),
+            "href": face_href(info.path, info.face_index, identity),
             "family": info.family,
             "subfamily": info.subfamily,
             "weight": info.weight,

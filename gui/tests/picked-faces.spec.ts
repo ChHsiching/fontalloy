@@ -160,6 +160,41 @@ test.describe("preview and output use the same picked faces", () => {
     }>;
   }
 
+  test("reopening a replaced file at the same path paints its new outlines", async ({ page }) => {
+    const [first] = await generateFamily(root, "Alloy Redraw", "Same");
+    // The two Regular faces share a name and width. The ink height
+    // of A is 300 units in the first and 700 in the second.
+    const second = await generateWeightedFace(root, "Alloy Redraw", "New", 400);
+    // Deliberately avoid request routing. Playwright routes disable the
+    // browser cache and can hide a stale immutable font after a rebuild.
+    const loadInk = async (path: string) => {
+      await pointerClick(page, page.locator('[data-role="picker-en"] .kit-hd'));
+      const popup = page.locator('[data-picker-popup="en"]');
+      const input = popup.locator("input[data-role='font-path']");
+      await input.fill(path);
+      await input.press("Enter");
+      await expect(popup).toBeHidden({ timeout: 15_000 });
+      const cell = page.locator('.kit-cell[data-cp="U+0041"]');
+      await expect(cell).toHaveAttribute("data-winner", "base");
+      await waitForFontsReady(page);
+      const glyph = cell.locator(".ch");
+      const ascent = await glyph.evaluate(el => {
+        const ctx = document.createElement("canvas").getContext("2d")!;
+        ctx.font = "100px " + getComputedStyle(el).fontFamily;
+        return ctx.measureText("A").actualBoundingBoxAscent;
+      });
+      return { ascent, ink: await glyph.screenshot({ animations: "disabled" }) };
+    };
+    const before = await loadInk(first!);
+    await writeFile(first!, await readFile(second));
+    const after = await loadInk(first!);
+    const fresh = await loadInk(second);
+    expect(fresh.ascent).toBeGreaterThan(before.ascent + 20);
+    expect(fresh.ink.equals(before.ink)).toBe(false);
+    expect(after.ascent).toBe(fresh.ascent);
+    expect(after.ink.equals(fresh.ink)).toBe(true);
+  });
+
   test("a slow path lookup cannot replace a later font choice", async ({ page }) => {
     const held = await page.evaluateHandle(() => {
       let release!: () => void;
