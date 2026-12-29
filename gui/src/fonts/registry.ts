@@ -2,7 +2,7 @@ import { store, type LoadedFont } from "../state";
 import { readConfig } from "../platform/config";
 import { cssFamily } from "../kit/pickerPopup";
 import type { SceneKind } from "../kit/sceneCard";
-import type { PreviewFace } from "../service/client";
+import type { PrecedenceRun, PreviewFace } from "../service/client";
 
 /**
  * The user-facing name of a registered font (round 9, owner item 2):
@@ -101,6 +101,8 @@ export type PreviewSurface = "grid" | SceneKind;
 
 export interface PreviewBinding {
   family: string;
+  /** A single selected face limited to its winning codepoints. */
+  priorityFamily?: string;
   include?: (cp: number, surface: PreviewSurface) => void;
   dispose(): void;
 }
@@ -109,9 +111,11 @@ export interface PreviewBinding {
 // paired view can fall back to it while the derived URL is loading.
 function bindPreview(
   owner: string, source: CatalogFaceUrl, subset: boolean, onFailure: () => void,
+  scope?: PrecedenceRun[],
 ): PreviewBinding {
   const name = availableCssFamily(`${owner} Preview ${++previewId}`);
   const family = `${cssFamily(name)},${cssFamily(owner)}`;
+  const priorityFamily = scope ? cssFamily(name) : undefined;
   const register = (entry: FontFace) => {
     entry.display = "swap";
     document.fonts.add(entry);
@@ -122,8 +126,15 @@ function bindPreview(
   };
   if (!subset) {
     const entry = urlFace(name, source);
+    // Subsets already restrict each URL to the requested characters.
+    // Full faces need the equivalent mask when they precede the base.
+    if (scope) {
+      entry.unicodeRange = scope.map(({ start, end }) =>
+        `U+${start.toString(16)}-${end.toString(16)}`,
+      ).join(",");
+    }
     register(entry);
-    return { family, dispose: () => document.fonts.delete(entry) };
+    return { family, priorityFamily, dispose: () => document.fonts.delete(entry) };
   }
 
   // A page and the scene cards update independently. Cards using the
@@ -179,7 +190,7 @@ function bindPreview(
     void flush("scenes", union);
   };
   return {
-    family,
+    family, priorityFamily,
     include(cp, surface) {
       if (!pending.size) queueMicrotask(collect);
       let batch = pending.get(surface);
@@ -203,32 +214,34 @@ function bindPreview(
 let previewId = 0;
 
 export function bindPreviewFaces(
-  selections: Array<{ family: string; face: PreviewFace }>,
+  selections: Array<{ family: string; face: PreviewFace; scope?: PrecedenceRun[] }>,
   onFailure: (binding: PreviewBinding) => void,
 ): Map<PreviewFace, PreviewBinding> {
   const bindings = new Map<PreviewFace, PreviewBinding>();
   const active = new Map<string, PreviewBinding>();
-  for (const { family, face } of selections) {
-    if (!face.graft) continue;
+  for (const { family, face, scope } of selections) {
     const style = face.italic ? "italic" : "normal";
     const source = sources.get(family)?.find(entry =>
       entry.weight === face.weight && entry.style === style,
     );
     if (!source) continue;
     const url = new URL(source.url);
-    url.searchParams.set("graft", face.graft);
+    if (face.graft) url.searchParams.set("graft", face.graft);
     if (face.target_em !== undefined) {
       url.searchParams.set("em", String(face.target_em));
       url.searchParams.set("scale", String(face.scale));
       if (face.grid) url.searchParams.set("grid", face.grid);
     }
-    let binding = active.get(url.href);
+    // Headings can reuse a donor URL with a different set of winners.
+    // Never mix their character ranges into a scoped paragraph face.
+    let binding = scope ? undefined : active.get(url.href);
     if (!binding) {
       const created = bindPreview(
-        family, { ...source, url: url.href }, !!face.subset, () => onFailure(created),
+        family, { ...source, url: url.href }, !!face.subset, () => onFailure(created), scope,
       );
+      if (!face.graft) created.family = cssFamily(family);
       binding = created;
-      active.set(url.href, binding);
+      if (!scope) active.set(url.href, binding);
     }
     bindings.set(face, binding);
   }

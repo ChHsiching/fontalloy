@@ -30,6 +30,7 @@ import type { EditorRule } from "./model";
 import { applyRulesToDraft } from "./serialize";
 import { defaultDraft, fontRef, type FontSlot } from "../recipe/model";
 import { synthStore } from "../service/state";
+import { cssFamily } from "../kit/pickerPopup";
 import { documentSamples } from "../kit/documentText";
 import { bindPreviewFaces, type PreviewBinding, type PreviewSurface } from "../fonts/registry";
 import type { PrecedenceDocument, PrecedenceRun, PreviewFace } from "../service/client";
@@ -69,6 +70,41 @@ export const precedenceStore = createStore<PrecedenceState>({
 
 let bindings = new Map<PreviewFace, PreviewBinding>();
 
+// A base-first CSS stack can handle ordinary fills. When a rule displaces
+// a mapped glyph, or the donor must supply a different weight or style,
+// put a single, range-limited donor face first. It cannot steal adjacent
+// characters or select another cut from the donor family.
+function needsDonorScope(doc: PrecedenceDocument): boolean {
+  const base = doc.preview?.faces.base;
+  const donor = doc.preview?.faces["donor-0"];
+  return !!base && !!donor && (
+    base.weight !== donor.weight || base.italic !== donor.italic ||
+    base.placeholder_intervals.length > 0 ||
+    doc.runs.some(run => run.winner === "donor-0" && run.kind === "override")
+  );
+}
+
+/** The registered stack for one continuous paragraph, including overrides. */
+export function mixedTextStyle(doc: PrecedenceDocument, picks: PickRefs): GlyphStyle | undefined {
+  const base = doc.preview?.faces.base;
+  const donor = doc.preview?.faces["donor-0"];
+  if (!base || !donor || !picks.base || !picks.donor) return;
+  const primary = bindings.get(base)?.family ?? cssFamily(picks.base.cssFamily);
+  const fill = bindings.get(donor);
+  const raw = cssFamily(picks.donor.cssFamily);
+  // A failed derived font must fall back to the individually pinned
+  // spans. Using the base first would silently cancel a manual choice.
+  if (!fill?.priorityFamily && needsDonorScope(doc)) return;
+  return {
+    fontFamily: fill?.priorityFamily
+      ? `${fill.priorityFamily},${primary},${raw}`
+      : `${primary},${fill?.family ?? raw}`,
+    fontWeight: String(base.weight),
+    fontStyle: base.italic ? "italic" : "normal",
+    fontSynthesis: "none",
+  };
+}
+
 /** Apply a state change with the version bump consumers key on. */
 function apply(patch: Partial<PrecedenceState>): void {
   if ("document" in patch) {
@@ -79,9 +115,11 @@ function apply(patch: Partial<PrecedenceState>): void {
     for (const doc of docs) {
       for (const [key, face] of Object.entries(doc?.preview?.faces ?? {})) {
         const font = refFont(key, picks);
-        if (font && face.graft) {
+        const scope = doc && doc === patch.document && key === "donor-0" && needsDonorScope(doc)
+          ? doc.runs.filter(run => run.winner === key) : undefined;
+        if (font && (face.graft || scope?.length)) {
           faceStyles.delete(face);
-          selections.push({ family: font.cssFamily, face });
+          selections.push({ family: font.cssFamily, face, scope: scope?.length ? scope : undefined });
         }
       }
     }

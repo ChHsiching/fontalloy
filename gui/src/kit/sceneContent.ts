@@ -6,8 +6,8 @@
  * design contract. Rendering rules carried from the validated
  * prototype:
  *
- * - resolve every character to its effective font. Shape compatible
- *   characters in a single run so advances accumulate before rounding.
+ * - resolve every character to its effective font. Shape adjacent text
+ *   with the same face in a single run when the script is unchanged.
  * - spaces inside the MONOSPACE cards' styled spans are NBSP — raw
  *   text-node spaces inherit the UI font (narrower) and collapse across
  *   span boundaries, both of which misalign monospace columns (docker
@@ -29,14 +29,14 @@ interface SceneGlyph {
   style?: Partial<CSSStyleDeclaration>;
   cp?: string;
   cjk?: boolean;
-  /** Native font fallback agrees with the resolved supplier. */
-  stackable?: boolean;
   source?: { winner: string; via: string; kind: string };
   fallback?: boolean;
 }
 
 export interface SceneContentProps {
   emphasis?: Partial<Record<600 | 700, SceneContentProps>>;
+  /** Stack for mixed, unformatted text, restricted to the selected faces. */
+  mixedStyle?: Partial<CSSStyleDeclaration>;
   /** The workspace resolves the font and provenance in one lookup. */
   resolveGlyph?: (ch: string) => SceneGlyph;
   /** Full variant (fullscreen view) adds the extra sections. */
@@ -112,12 +112,9 @@ export function buildTerminal(props: SceneContentProps = {}): HTMLElement {
 // 60 separate 1.2 em boxes can overflow a 972 px line by 0.1875 px.
 // Keep script boundaries stable when the two fonts become a single file.
 // A fallback with an explicit advance box must still occupy just one cell.
-function sameRun(a: SceneGlyph, b: SceneGlyph): boolean {
+function sameRun(a: SceneGlyph, b: SceneGlyph, mixed: boolean): boolean {
   if (a.style?.width || b.style?.width) return false;
-  if (a.stackable || b.stackable) {
-    return !!a.stackable && !!b.stackable && a.style?.fontWeight === b.style?.fontWeight &&
-      a.style?.fontStyle === b.style?.fontStyle;
-  }
+  if (mixed && a.source && b.source) return true;
   return a.family === b.family && a.style === b.style &&
     a.cjk === b.cjk && a.fallback === b.fallback && a.source?.winner === b.source?.winner;
 }
@@ -146,13 +143,10 @@ function appendText(
     if (first.style) Object.assign(span.style, first.style);
     if (first.cp) span.dataset.cp = glyphs.map(g => g.cp).join(" ");
     if (first.source) {
-      // In unformatted text a compatible base + fill pair shapes in one
-      // pass. Splitting every script change would accumulate rounding
-      // error again on alternating Latin and CJK characters.
-      const base = glyphs.find(g => g.source!.winner === "base");
-      const donor = glyphs.find(g => g.source!.winner === "donor-0");
-      if (base && donor) {
-        span.style.fontFamily = `${base.style?.fontFamily ?? base.family},${donor.style?.fontFamily ?? donor.family}`;
+      // Only a mixed run needs the shared stack. A single source keeps
+      // its own weight and style, including a borrowed face.
+      if (props.mixedStyle && glyphs.some(g => g.source!.winner !== first.source!.winner)) {
+        Object.assign(span.style, props.mixedStyle);
       }
       span.dataset.winner = provenance(glyphs.map(g => g.source!.winner));
       span.dataset.via = provenance(glyphs.map(g => g.source!.via));
@@ -170,7 +164,7 @@ function appendText(
       continue;
     }
     const glyph = props.resolveGlyph?.(ch) ?? { family: defaultResolveFont(ch) };
-    if (glyphs[0] && !sameRun(glyphs[0], glyph)) flush();
+    if (glyphs[0] && !sameRun(glyphs[0], glyph, !!props.mixedStyle)) flush();
     glyphs.push(glyph);
     content += monoClass !== undefined && ch === " " ? "\u00A0" : ch;
   }

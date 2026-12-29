@@ -4,6 +4,7 @@ import { isCjkRegionCodepoint } from "../unicode/universe";
 import {
   liveDocument,
   glyphStyle,
+  mixedTextStyle,
   previewPicks,
   lookupEntry,
   precedenceStore,
@@ -135,9 +136,9 @@ function textProps(
 ): SceneContentProps {
   const customText = store.get().customPreview || undefined;
   const plainText = kind === "document" && !!customText;
-  const base = doc?.preview?.faces.base;
   return {
     customText,
+    mixedStyle: plainText && doc ? mixedTextStyle(doc, picks) : undefined,
     resolveGlyph: (ch) => {
       const cp = ch.codePointAt(0)!;
       const entry = doc ? lookupEntry(doc, cp) : null;
@@ -147,15 +148,8 @@ function textProps(
       if (entry) {
         const font = refFont(entry.winner, picks);
         const style = glyphStyle(doc, entry, cp, kind);
-        // A browser stack cannot override a real base glyph or skip a
-        // mapped placeholder. Keep both cases on their pinned face.
-        const stackable = plainText && !!style && !!font && (
-          !picks.base || entry.winner === "base" ||
-          (entry.kind === "fill" && !!base && !inIntervals(base.intervals, cp) &&
-            !inIntervals(base.placeholder_intervals, cp))
-        );
         return {
-          cp: code, cjk, source: entry, stackable, style,
+          cp: code, cjk: !plainText && cjk, source: entry, style,
           family: font ? cssFamily(font.cssFamily) : tail,
         };
       }

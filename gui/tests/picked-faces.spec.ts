@@ -638,7 +638,34 @@ test.describe("preview and output use the same picked faces", () => {
     await pointerClick(page, row.locator(".kit-csel"));
     await pointerClick(page, row.locator(".kit-cso[data-value='auto']"));
 
-    const lines = ["中".repeat(60), "R".repeat(120), "R中".repeat(40), "中R".repeat(40)];
+    await checkWrapping(page, ["中".repeat(60), "R".repeat(120), "R中".repeat(40), "中R".repeat(40)]);
+  });
+
+  test("a changed letter and a borrowed weight keep the saved line breaks", async ({ page }) => {
+    test.setTimeout(60_000);
+    const bold = await generateWeightedFace(root, "Only Bold", "OnlyBold", 700, "Bold");
+    const { donor } = await generateFonts(root, { donorGlyphs: 120, donorAscii: 26 });
+    await upload(page, "en", bold);
+    await upload(page, "cjk", donor);
+    for (const [key, value] of [["weightMode", "base"], ["baseline", "auto"]]) {
+      const row = page.locator(`.settings-rows [data-setting='${key}']`);
+      await pointerClick(page, row.locator(".kit-csel"));
+      await pointerClick(page, row.locator(`.kit-cso[data-value='${value}']`));
+    }
+    // Both fonts contain A and R. Change only A. The 700 slot borrows
+    // the donor's real 400 contours for A and for the missing Han glyph.
+    const a = page.locator('.charmap-grid [data-cp="U+0041"]');
+    await expect(a).toHaveAttribute("data-winner", "base");
+    await pointerClick(page, a);
+    await pointerClick(page, page.locator("[data-char-popup] [data-role=char-donor]"));
+    await expect(a).toHaveAttribute("data-winner", "donor-0");
+    await expect(page.locator('.charmap-grid [data-cp="U+0052"]')).toHaveAttribute("data-winner", "base");
+    await checkWrapping(page, [
+      "AR".repeat(60), "RA".repeat(60), "A中".repeat(40), "R中".repeat(40), "中R".repeat(40),
+    ]);
+  });
+
+  async function checkWrapping(page: Page, lines: string[]) {
     const paragraph = async (winner: string) => {
       await pointerClick(page, page.locator(".kit-modebar button[data-value='scene']"));
       const line = page.locator(".kit-doc p").first();
@@ -713,7 +740,7 @@ test.describe("preview and output use the same picked faces", () => {
       expect(row.lastY).toBe(0);
       expect(row.end).toBeCloseTo(plain[i]![0]!, 1);
     }
-  });
+  }
 
   test("the live terminal agrees with the advances of the saved font", async ({ page }) => {
     test.setTimeout(90_000);

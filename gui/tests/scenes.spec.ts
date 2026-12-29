@@ -301,7 +301,7 @@ test.describe("scene previews and synthesis settings", () => {
     await openWithFonts(page, makeLocalFixtures());
     await gotoSceneMode(page);
     const preview = page.locator("[data-role='preview-text']");
-    const text = "RRARR中一中";
+    const text = "BBABB中一中";
     await preview.fill(text);
     const line = page.locator(".kit-doc p").first();
     const runs = line.locator("span[data-winner]");
@@ -313,18 +313,41 @@ test.describe("scene previews and synthesis settings", () => {
     await addDonorCpRule(page, "0x4E00");
     await gotoSceneMode(page);
 
-    // A must escape the base-first stack. The rule for 一 changes only
-    // its provenance, so 中一中 still shapes together.
-    await expect(line).toHaveText(text);
-    await expect(runs).toHaveText(["RR", "A", "RR中一中"]);
-    await expect(runs.nth(0)).toHaveAttribute("data-winner", "base");
-    await expect(runs.nth(1)).toHaveAttribute("data-winner", "donor-0");
-    await expect(runs.nth(1)).toHaveAttribute("data-via", "rule-1");
-    await expect(runs.nth(2)).toHaveAttribute("data-winner", "base base donor-0 donor-0 donor-0");
-    await expect(runs.nth(2)).toHaveAttribute("data-via", "default default rule-0 rule-2 rule-0");
-    await expect(runs.nth(2)).toHaveAttribute("data-cp", "U+0052 U+0052 U+4E2D U+4E00 U+4E2D");
-    expect(await sceneCharFamily(page, "document", "U+0041")).toBe("AlloyDonor");
-    expect(await sceneCharFamily(page, "document", "U+0052")).toBe("AlloyBase");
+    // A and B are present in both files. Only A may displace the base.
+    // The rule for 一 changes only its provenance. Keep the line intact.
+    await expect(runs).toHaveText([text]);
+    await expect(runs).toHaveAttribute("data-winner", "base base donor-0 base base donor-0 donor-0 donor-0");
+    await expect(runs).toHaveAttribute("data-via", "default default rule-1 default default rule-0 rule-2 rule-0");
+    await expect(runs).toHaveAttribute("data-cp", "U+0042 U+0042 U+0041 U+0042 U+0042 U+4E2D U+4E00 U+4E2D");
+    const selection = await runs.evaluate(async el => {
+      const style = getComputedStyle(el);
+      const [donor, base] = style.fontFamily.split(",").map(name => name.trim());
+      const faces = async (family: string, ch: string) => {
+        const loaded = await document.fonts.load(`${style.fontWeight} 16px ${family}`, ch);
+        return loaded.map(face => face.family.replace(/"/g, ""));
+      };
+      return {
+        a: await faces(donor!, "A"),
+        b: await faces(donor!, "B"),
+        base: await faces(base!, "B"),
+        han: await faces(donor!, "中"),
+      };
+    });
+    expect(selection.a).toEqual([expect.stringMatching(/^AlloyDonor Preview /)]);
+    expect(selection.han).toEqual(selection.a);
+    expect(selection.b).toEqual([]);
+    expect(selection.base).toEqual(["AlloyBase"]);
+
+    await pointerClick(page, page.locator(".kit-modebar button[data-value='charmap']"));
+    await pointerClick(page, page.locator("[data-role='undo']"));
+    await pointerClick(page, page.locator("[data-role='undo']"));
+    await gotoSceneMode(page);
+    await expect(runs).toHaveText([text]);
+    await expect(runs).toHaveAttribute("data-winner", "base base base base base donor-0 donor-0 donor-0");
+    expect(await sceneCharFamily(page, "document", "U+0041")).toBe("AlloyBase");
+    expect(await page.evaluate((alias) => [...document.fonts].some(face =>
+      face.family.replace(/"/g, "") === alias,
+    ), selection.a[0])).toBe(false);
   });
 
   test("repeated mode changes release old cards and event handlers", async ({ page }) => {
