@@ -1,4 +1,5 @@
 import { store, type AppState } from "../state";
+import { failedSource, fontDisplayName } from "../fonts/registry";
 import { mountStatusBar, type StatusBar } from "../kit/statusBar";
 import {
   liveDocument,
@@ -117,6 +118,20 @@ function computeStats(state: AppState, picks: PickRefs): LiveStats {
   return stats;
 }
 
+function previewWarning(picks: PickRefs): string | null {
+  for (const font of [picks.base, picks.donor]) {
+    if (!font) continue;
+    const slot = failedSource(font.cssFamily);
+    if (slot) {
+      const style = slot.style === "italic" ? " 斜体" : "";
+      return `字重 ${slot.weight}${style} 加载失败，预览可能与成品不同。请重新加载 ${fontDisplayName(font)}。`;
+    }
+  }
+  return precedenceStore.get().previewFallback
+    ? "预览加载失败，部分字形可能与成品不同。请重新选择字体。"
+    : null;
+}
+
 export function mountStatsbar(root: HTMLElement): StatusBar {
   const bar = mountStatusBar(root);
   bar.el.classList.add("statsbar", "enter");
@@ -147,9 +162,8 @@ export function mountStatsbar(root: HTMLElement): StatusBar {
     const picks = previewPicks();
     bar.render(computeStats(store.get(), picks));
     const error = picks.refs.length ? precedenceError() : null;
-    if (error !== null || precedenceStore.get().previewFallback) {
-      const full = error !== null ? `优先级解析失败：${error}`
-        : "预览加载失败，部分字形可能与成品不同。请重新选择字体。";
+    const full = error !== null ? `优先级解析失败：${error}` : previewWarning(picks);
+    if (full) {
       errEl.textContent = full;
       errEl.title = full;
       // inline-block, not bare inline: maxWidth + text-overflow only
@@ -159,10 +173,13 @@ export function mountStatsbar(root: HTMLElement): StatusBar {
       errEl.style.verticalAlign = "bottom";
     } else {
       errEl.style.display = "none";
+      errEl.textContent = "";
+      errEl.removeAttribute("title");
     }
   };
   store.subscribe(render);
   precedenceStore.subscribe(render);
+  document.fonts.addEventListener("loadingerror", render);
   render();
   return bar;
 }

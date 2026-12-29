@@ -39,13 +39,35 @@ export interface CatalogFaceUrl {
 // WebKitGTK can return a new JS wrapper for a face that is still in
 // document.fonts. Track its URL by the unique CSS family and slot. No
 // FontFace or font bytes need to stay reachable through this registry.
-const sources = new Map<string, CatalogFaceUrl[]>();
+type Source = CatalogFaceUrl & { failed?: boolean };
+const sources = new Map<string, Source[]>();
 
 function urlFace(family: string, source: CatalogFaceUrl): FontFace {
   return new FontFace(family, `url(${JSON.stringify(source.url)})`, {
     weight: String(source.weight),
     style: source.style,
   });
+}
+
+function attachSource(family: string, source: Source, retry = true): void {
+  const entry = urlFace(family, source);
+  document.fonts.add(entry);
+  // The default face is validated before selection. Other weights can
+  // fail much later, for example when a heading first requests Bold.
+  // Replacing the failed object lets CSS request it once more on demand.
+  void entry.loaded.catch(() => {
+    if (!document.fonts.has(entry)) return;
+    if (retry && Object.values(store.get().selected).includes(family)) {
+      document.fonts.delete(entry);
+      attachSource(family, source, false);
+    } else {
+      source.failed = true;
+    }
+  });
+}
+
+export function failedSource(family: string): CatalogFaceUrl | undefined {
+  return sources.get(family)?.find(source => source.failed);
 }
 
 /**
@@ -68,8 +90,9 @@ export function registerCatalogUrlFaces(
   // A local file group registers one slot at a time.
   const slots = sources.get(cssFamily) ?? [];
   for (const face of faces) {
-    document.fonts.add(urlFace(cssFamily, face));
-    slots.push(face);
+    const source = { ...face };
+    slots.push(source);
+    attachSource(cssFamily, source);
   }
   sources.set(cssFamily, slots);
 }

@@ -859,6 +859,47 @@ test.describe("preview and output use the same picked faces", () => {
     expect(status).toBe("loaded");
   });
 
+  for (const transient of [true, false]) {
+    test(`a ${transient ? "temporary" : "persistent"} bold face failure cannot silently replace the title`, async ({ page }) => {
+      const [regular, bold] = await generateFamily(root, "Missing Bold", "MissingBold");
+      let attempts = 0;
+      await page.route(/\/local-fonts\/face\?/, async route => {
+        const path = new URL(route.request().url()).searchParams.get("path");
+        if (path?.endsWith("MissingBold-Bold.ttf") && (++attempts === 1 || !transient)) {
+          await route.abort("connectionrefused");
+        } else await route.continue();
+      });
+      await upload(page, "en", [regular!, bold!]);
+      await pointerClick(page, page.locator(".kit-modebar button[data-value='scene']"));
+      const title = page.locator(".kit-doc h2 [data-cp='U+0046']").first();
+      await expect(title).toHaveAttribute("data-winner", "base");
+      await expect(title).toHaveCSS("font-weight", "700");
+      // CSS can still say 700 when the browser draws a fallback.
+      const faces = () => page.evaluate(() => [...document.fonts]
+        .filter(face => face.family.includes("Missing Bold"))
+        .map(face => face.weight + "/" + face.status).sort());
+      const warning = page.locator(".statsbar [role=alert]");
+      if (!transient) {
+        await expect(warning).toBeVisible();
+        await expect(warning).toContainText("700");
+        expect(await faces()).toEqual(["400/loaded", "700/error"]);
+        await page.unroute(/\/local-fonts\/face\?/);
+        await upload(page, "en", [regular!, bold!]);
+      }
+      await expect.poll(faces).toEqual(["400/loaded", "700/loaded"]);
+      expect(attempts).toBe(2);
+      const actual = await title.evaluate(async el => {
+        const css = getComputedStyle(el);
+        const loaded = await document.fonts.load(
+          css.fontWeight + " " + css.fontSize + " " + css.fontFamily.split(",")[0], "F",
+        );
+        return loaded.map(face => face.weight + "/" + face.status);
+      });
+      expect(actual).toEqual(["700/loaded"]);
+      await expect(warning).toBeHidden();
+    });
+  }
+
   test("a broken second local family cannot replace a working preview", async ({ page }) => {
     const second = await generateWeightedFace(root, "Second Family", "Second", 400);
     let rejected = 0;
