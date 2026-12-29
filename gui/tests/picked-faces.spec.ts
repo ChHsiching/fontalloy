@@ -160,6 +160,58 @@ test.describe("preview and output use the same picked faces", () => {
     }>;
   }
 
+  test.describe("desktop at 125% display scale", () => {
+    test.use({ deviceScaleFactor: 1.25, viewport: { width: 1024, height: 640 } });
+
+    test("long font names leave the grid and the desktop controls in place", async ({ page }) => {
+      // Include the three desktop window buttons. A browser alone has
+      // more space for names and can miss the wrapped synthesis button.
+      await page.addInitScript((url) => {
+        Object.assign(window, {
+          __TAURI_INTERNALS__: {
+            invoke: async (cmd: string) => cmd === "serve_url" ? url : null,
+          },
+        });
+      }, service.url);
+      await page.reload();
+      await waitForFontsReady(page);
+      const bar = page.locator(".kit-topbar");
+      const close = bar.locator('[data-role="win-close"]');
+      const button = bar.locator('[data-role="synthesize"]');
+      await expect(close).toBeVisible();
+      const height = await bar.evaluate(el => el.offsetHeight);
+      const grid = page.locator(".charmap-grid");
+      const family = "Alloy Extended Monospace";
+      const donorName = "Alloy Traditional Han Monospace Extended";
+      const { donor } = await generateFonts(root, { donorName });
+      const base = await generateWeightedFace(root, family, "Extended", 400);
+      const load = async (slot: string, path: string) => {
+        await pointerClick(page, page.locator(`[data-role="picker-${slot}"] .kit-hd`));
+        const popup = page.locator(`[data-picker-popup="${slot}"]`);
+        const input = popup.locator('[data-role="font-path"]');
+        await input.fill(path);
+        await input.press("Enter");
+        await expect(popup).toBeHidden({ timeout: 15_000 });
+      };
+      await load("en", base);
+      await expect(page.locator('.kit-cell[data-cp="U+0041"]')).toHaveAttribute("data-winner", "base");
+      const top = (await grid.boundingBox())!.y;
+      await load("cjk", donor);
+      await expect(button).toHaveAttribute("aria-disabled", "false");
+      await expect(bar.locator("[data-pair='base']")).toHaveAttribute("title", family);
+      await expect(bar.locator("[data-pair='donor']")).toHaveAttribute("title", donorName);
+      for (const width of [1024, 960, 1280]) {
+        await page.setViewportSize({ width, height: 640 });
+        expect(await bar.evaluate(el => el.offsetHeight)).toBe(height);
+        if (width === 1024) expect((await grid.boundingBox())!.y).toBe(top);
+        await expect(button).toBeInViewport({ ratio: 0.99 });
+        await expect(close).toBeInViewport({ ratio: 0.99 });
+        await expect(bar.locator("[data-pair]")).toHaveText([family, donorName]);
+        expect(await bar.evaluate(el => el.scrollWidth)).toBeLessThanOrEqual(width);
+      }
+    });
+  });
+
   test("reopening a replaced file at the same path paints its new outlines", async ({ page }) => {
     const [first] = await generateFamily(root, "Alloy Redraw", "Same");
     // The two Regular faces share a name and width. The ink height

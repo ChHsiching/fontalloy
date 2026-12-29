@@ -132,6 +132,30 @@
   display: flex;
   align-items: center;
   gap: 4px;
+  min-width: 0;
+}
+
+/* Long names share the remaining space. Wrapping the build button
+   would move the entire grid when the second family is selected. */
+.kit-font-pair .kit-tag {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.kit-topbar .kit-btn {
+  white-space: nowrap;
+}
+
+@media (max-width: 1060px) {
+  .kit-topbar {
+    gap: 8px;
+    padding-inline: 12px;
+  }
+
+  .kit-topbar .kit-fontname-input {
+    width: 140px;
+  }
 }
 
 .kit-pair-plus {
