@@ -123,8 +123,13 @@ function isCjkChar(ch: string): boolean {
 function contentProps(kind: SceneKind): SceneContentProps {
   const picks = previewPicks();
   const doc = liveDocument();
+  const { error, previewFallback } = precedenceStore.get();
+  let previewState: SceneContentProps["previewState"];
+  if (!doc && picks.refs.length) previewState = error ? "failed" : "resolving";
+  else if (previewFallback) previewState = "fallback";
   return {
     ...textProps(doc, picks, kind),
+    previewState,
     emphasis: Object.fromEntries(Object.entries(doc?.samples ?? {}).map(
       ([weight, sample]) => [weight, textProps(sample, picks, kind)],
     )),

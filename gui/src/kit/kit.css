@@ -2177,9 +2177,14 @@
   min-width: 130px;
 }
 
-[data-fallback-note] {
+[data-fallback-note],
+[data-font-loading] {
   font-size: 11px;
   color: var(--ink2);
+}
+
+.kit-doc [aria-busy="true"] > span {
+  visibility: hidden;
 }
 
 /* The merger freezes the default optical size. Letting the browser

@@ -991,6 +991,123 @@ test.describe("preview and output use the same picked faces", () => {
     expect(status).toBe("loaded");
   });
 
+  test("document headings wait for weight resolution without blocking navigation", async ({ page }) => {
+    const scene = page.locator(".kit-modebar button[data-value='scene']");
+    const card = page.locator(".kit-sc[data-scene='document']");
+    const zoom = page.locator(".kit-zf");
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    await page.route("**/precedence-resolve", async route => {
+      await hold;
+      await route.continue();
+    });
+    try {
+      await upload(page, "en", service.baseFont);
+      await pointerClick(page, scene);
+      await pointerClick(page, card.locator(".kit-zb"));
+      await expect(zoom.locator("h2 span").first()).toHaveCSS("visibility", "hidden");
+      await expect(zoom.locator("[data-font-loading]")).toBeVisible();
+      await pointerClick(page, zoom.getByRole("button", { name: "上一项" }));
+      await expect(zoom.locator(".kit-code")).toBeVisible();
+      await expect(zoom.locator("[data-font-loading]")).toHaveCount(0);
+    } finally {
+      release();
+    }
+    await expect(card.locator("h2 [data-winner=base]").first()).toBeVisible();
+    await expect(card.locator("[data-font-loading]")).toHaveCount(0);
+    await pointerClick(page, zoom.getByRole("button", { name: "下一项" }));
+    await expect(zoom.locator("h2 [data-winner=base]").first()).toHaveCSS("font-weight", "400");
+  });
+
+  test("fullscreen discloses a failed resolution until a real retry lands", async ({ page }) => {
+    const scene = page.locator(".kit-modebar button[data-value='scene']");
+    const zoom = page.locator(".kit-zf");
+    const warning = zoom.getByText(/预览解析失败/);
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    let attempts = 0;
+    await page.route("**/precedence-resolve", async route => {
+      if (++attempts === 1) {
+        await route.fulfill({ status: 400, json: { error: "Cold scan" } });
+        return;
+      }
+      await hold;
+      await route.continue();
+    });
+    try {
+      await upload(page, "cjk", service.baseFont);
+      await expect(page.locator(".statsbar [role=alert]")).toContainText("Cold scan");
+      await pointerClick(page, scene);
+      await pointerClick(page, page.locator(".kit-sc[data-scene='document'] .kit-zb"));
+      await expect(warning).toBeVisible();
+      await expect(zoom.locator("[data-font-loading]")).toHaveCount(0);
+      await pointerClick(page, zoom.getByRole("button", { name: "上一项" }));
+      await expect(zoom.locator(".kit-code")).toBeVisible();
+      await expect(warning).toBeVisible();
+    } finally {
+      release();
+    }
+    await expect(zoom.locator("[data-winner=donor-0]").first()).toBeVisible({ timeout: 10_000 });
+    await expect(warning).toHaveCount(0);
+    await expect(page.locator(".statsbar [role=alert]")).toBeHidden();
+    expect(attempts).toBe(2);
+  });
+
+  test("a slow TTC weight never shows a fallback title in the card or fullscreen", async ({ page }) => {
+    // The picker needs 400 and 600. Only the built-in document requests
+    // Bold (index 12 in the 16-face collection). Hold the real response.
+    const mode = page.locator(".kit-modebar");
+    const scene = mode.locator("button[data-value='scene']");
+    const input = mode.locator("[data-role='preview-text']");
+    await pointerClick(page, scene);
+    await input.fill("AAA");
+    await pointerClick(page, mode.locator("button[data-value='charmap']"));
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    let requests = 0;
+    await page.route(/\/local-fonts\/face\?/, async route => {
+      if (new URL(route.request().url()).searchParams.get("index") === "12") {
+        requests++;
+        await hold;
+      }
+      await route.continue();
+    });
+    const card = page.locator(".kit-sc[data-scene='document']");
+    const zoom = page.locator(".kit-zf");
+    const face = () => page.evaluate(() => [...document.fonts].find(f =>
+      f.family.includes("Alloy Wide") && f.weight === "700" && f.style === "normal")?.status);
+    const letter = "h2 [data-cp~='U+0046']";
+    try {
+      // The comma belongs to the family, not to a fallback list.
+      await upload(page, "en", await generateBigTtc(root, "Alloy Wide, UI"));
+      await pointerClick(page, scene);
+      await expect(card.locator("p [data-winner=base]")).toHaveText("AAA");
+      expect(await face()).toBe("unloaded");
+      await input.clear();
+      await expect.poll(() => requests).toBe(1);
+      await pointerClick(page, card.locator(".kit-zb"));
+      await expect(zoom.locator(letter)).toHaveCSS("font-weight", "700");
+      expect(await face()).toBe("loading");
+      for (const view of [card, zoom]) {
+        await expect(view.locator(letter)).toHaveCSS("visibility", "hidden");
+        await expect(view.locator("p").first()).toBeVisible();
+        await expect(view.locator("[data-font-loading]")).toBeVisible();
+      }
+      await pointerClick(page, zoom.getByRole("button", { name: "上一项" }));
+      await expect(zoom.locator("[data-font-loading]")).toHaveCount(0);
+      await pointerClick(page, zoom.getByRole("button", { name: "下一项" }));
+      await expect(zoom.locator(letter)).toHaveCSS("visibility", "hidden");
+    } finally {
+      release();
+    }
+    await expect.poll(face).toBe("loaded");
+    for (const view of [card, zoom]) {
+      await expect(view.locator(letter)).toBeVisible();
+      await expect(view.locator("[data-font-loading]")).toHaveCount(0);
+    }
+    expect(requests).toBe(1);
+  });
+
   for (const transient of [true, false]) {
     test(`a ${transient ? "temporary" : "persistent"} bold face failure cannot silently replace the title`, async ({ page }) => {
       const [regular, bold] = await generateFamily(root, "Missing Bold", "MissingBold");
@@ -1015,6 +1132,13 @@ test.describe("preview and output use the same picked faces", () => {
         await expect(warning).toBeVisible();
         await expect(warning).toContainText("700");
         expect(await faces()).toEqual(["400/loaded", "700/error"]);
+        const card = page.locator(".kit-sc[data-scene='document']");
+        await pointerClick(page, card.locator(".kit-zb"));
+        const zoom = page.locator(".kit-zf");
+        await expect(zoom.getByText(/字重加载失败/)).toBeVisible();
+        await expect(zoom.locator("[data-font-loading]")).toHaveCount(0);
+        await pointerClick(page, zoom.locator("[data-role=fullscreen-close]"));
+        await expect(zoom).toBeHidden();
         await page.unroute(/\/local-fonts\/face\?/);
         await upload(page, "en", [regular!, bold!]);
       }
@@ -1029,6 +1153,7 @@ test.describe("preview and output use the same picked faces", () => {
       });
       expect(actual).toEqual(["700/loaded"]);
       await expect(warning).toBeHidden();
+      await expect(page.getByText(/字重加载失败/)).toHaveCount(0);
     });
   }
 

@@ -34,6 +34,8 @@ interface SceneGlyph {
 }
 
 export interface SceneContentProps {
+  /** The fullscreen view covers the workspace's preview status. */
+  previewState?: "resolving" | "failed" | "fallback";
   emphasis?: Partial<Record<600 | 700, SceneContentProps>>;
   /** Stack for mixed, unformatted text, restricted to the selected faces. */
   mixedStyle?: Partial<CSSStyleDeclaration>;
