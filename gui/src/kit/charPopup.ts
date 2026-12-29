@@ -214,13 +214,24 @@ export function mountCharPopup(): CharPopup {
     reset.style.display = next.showReset ? "" : "none";
   };
 
+  const placeAt = (cell: HTMLElement): void => {
+    // Hover scales a cell around its center. Its animated edges would
+    // leave the glyph a pixel away from where a faster click put it.
+    const box = cell.getBoundingClientRect();
+    const width = cell.offsetWidth;
+    const height = cell.offsetHeight;
+    const left = Math.round(box.left + (box.width - width) / 2);
+    const top = Math.round(box.top + (box.height - height) / 2);
+    fitPopup(popup, new DOMRect(left, top, width, height));
+  };
+
   const openAt = (cell: HTMLElement, next: CharPopupFacts): void => {
     if (facts !== null && facts !== next) close();
     anchorCell = cell;
     facts = next;
     render(next);
     popup.classList.add("open");
-    fitPopup(popup, cell.getBoundingClientRect());
+    placeAt(cell);
   };
 
   const refresh = (next: CharPopupFacts, cell: HTMLElement | undefined): void => {
@@ -233,7 +244,7 @@ export function mountCharPopup(): CharPopup {
     anchorCell = cell;
     facts = next;
     render(next);
-    fitPopup(popup, cell.getBoundingClientRect());
+    placeAt(cell);
   };
 
   baseBtn.addEventListener("click", () => {
@@ -269,7 +280,7 @@ export function mountCharPopup(): CharPopup {
   });
   window.addEventListener("resize", () => {
     if (facts !== null && anchorCell !== null && anchorCell.isConnected) {
-      fitPopup(popup, anchorCell.getBoundingClientRect());
+      placeAt(anchorCell);
     }
   });
 

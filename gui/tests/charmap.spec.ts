@@ -136,6 +136,42 @@ test.describe("character map", () => {
     return (await gridGeometry(page)).pageSize;
   }
 
+  test("hover timing does not shift the open glyph detail", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const locate = page.locator(".kit-modebar [data-role='goto']");
+    await locate.fill("A");
+    await locate.press("Enter");
+    const cell = page.locator('.charmap-grid .kit-cell.cur[data-cp="U+0041"]');
+    const glyph = page.locator("[data-char-popup] [data-role='char-glyph']");
+    await expect(cell).toBeInViewport();
+    const rest = (await cell.boundingBox())!;
+    const x = rest.x + rest.width / 2;
+    const y = rest.y + rest.height / 2;
+    const open = async () => {
+      await page.mouse.click(x, y);
+      await expect(glyph).toHaveText("A");
+      await expect(glyph).toBeVisible();
+      await glyph.evaluate(async el => {
+        await Promise.allSettled(document.getAnimations()
+          .filter(a => (a.effect as KeyframeEffect)?.target?.contains(el))
+          .map(a => a.finished));
+      });
+      const box = await glyph.boundingBox();
+      expect(box?.height).toBeGreaterThan(0);
+      return box;
+    };
+
+    // Compare a quick click with a click after the cell has enlarged.
+    // The popup remains open after hover ends, so its final position must
+    // use the layout box even when the click falls mid-transition.
+    const quick = await open();
+    await page.keyboard.press("Escape");
+    await expect(glyph).toBeHidden();
+    await cell.hover();
+    await expect.poll(async () => (await cell.boundingBox())!.width).toBeGreaterThan(rest.width + 1);
+    expect(await open()).toEqual(quick);
+  });
+
   test("resizing a page preserves the open detail for a cell that stays visible", async ({ page }) => {
     const first = page.locator(".charmap-grid .kit-cell").first();
     const popup = page.getByRole("dialog", { name: "字符详情" });
