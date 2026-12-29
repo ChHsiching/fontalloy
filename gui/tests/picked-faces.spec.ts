@@ -163,6 +163,57 @@ test.describe("preview and output use the same picked faces", () => {
   test.describe("desktop at 125% display scale", () => {
     test.use({ deviceScaleFactor: 1.25, viewport: { width: 1024, height: 640 } });
 
+    test("the enlarged glyph keeps its pixel alignment after reopening", async ({ page }) => {
+      await upload(page, "en", service.baseFont);
+      await upload(page, "cjk", service.donorFont);
+      const locate = page.locator(".kit-modebar [data-role='goto']");
+      const popup = page.locator("[data-char-popup].open");
+      const inspect = async (winner: string) => {
+        await locate.fill("U+4E2D");
+        await locate.press("Enter");
+        const cell = page.locator('.charmap-grid .kit-cell.cur[data-cp="U+4E2D"]');
+        await expect(cell).toHaveAttribute("data-winner", winner);
+        await pointerClick(page, cell);
+        const glyph = popup.locator("[data-role='char-glyph']");
+        await expect(glyph).toHaveText("中");
+        await expect(glyph).toBeInViewport({ ratio: 0.99 });
+        await waitForFontsReady(page);
+        // Playwright rounds a locator screenshot to whole CSS pixels.
+        // Crop the displayed pixels from one viewport capture instead.
+        const frame = await page.screenshot({ animations: "disabled" });
+        const ink = await glyph.evaluate(async (el, encoded) => {
+          const bytes = Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
+          const image = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
+          const rect = el.getBoundingClientRect();
+          const px = (v: number) => Math.round(v * devicePixelRatio);
+          const canvas = document.createElement("canvas");
+          canvas.width = px(rect.width);
+          canvas.height = px(rect.height);
+          const ctx = canvas.getContext("2d")!;
+          ctx.drawImage(image, -px(rect.x), -px(rect.y));
+          image.close();
+          const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
+          const colors = new Uint32Array(pixels.data.buffer);
+          if (!colors.some(c => c !== colors[0])) throw new Error("Empty glyph capture");
+          return canvas.toDataURL();
+        }, frame.toString("base64"));
+        // Losing the font switch changes the popup height. The new origin
+        // must have the same physical pixel alignment, even above a cell.
+        const y = await popup.evaluate(el => el.getBoundingClientRect().y * devicePixelRatio);
+        await page.keyboard.press("Escape");
+        return { ink, y };
+      };
+      const pair = await inspect("donor-0");
+      await build(page, "ttf");
+      await page.reload();
+      await upload(page, "en", saved[0]!);
+      const alone = await inspect("base");
+      const delta = alone.y - pair.y;
+      // Allow for layout units (1/64 CSS px) before comparing the actual pixels.
+      expect(Math.abs(delta - Math.round(delta))).toBeLessThan(0.025);
+      expect(alone.ink === pair.ink).toBe(true);
+    });
+
     test("long font names leave the grid and the desktop controls in place", async ({ page }) => {
       // Include the three desktop window buttons. A browser alone has
       // more space for names and can miss the wrapped synthesis button.

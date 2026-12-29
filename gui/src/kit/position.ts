@@ -63,6 +63,10 @@ export function fitPopup(
       }
     }
   }
-  popup.style.top = `${top}px`;
-  popup.style.left = `${left}px`;
+  // Above the cell, removing a button changes the popup's origin by
+  // its height. Snap the final coordinates to display pixels so the
+  // same glyph keeps its raster position at fractional display scales.
+  const scale = window.devicePixelRatio;
+  popup.style.top = `${Math.round(top * scale) / scale}px`;
+  popup.style.left = `${Math.round(left * scale) / scale}px`;
 }
