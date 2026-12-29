@@ -11,6 +11,7 @@ import {
   findBlockOf,
   findGroupCategory,
   groupCategoryId,
+  isVisibleCodepoint,
   nthCodepoint,
   pageCountFor,
   type UnicodeBlock,
@@ -277,6 +278,9 @@ function announceAssignment(
     for (const block of blocks) {
       for (const [start, end] of blockRanges(block)) {
         for (let cp = start; cp <= end; cp++) {
+          // The rule still covers the full range (including SPACE).
+          // Report the same browsable characters as the grid and status bar.
+          if (!isVisibleCodepoint(cp)) continue;
           const was = lookupEntry(before, cp);
           const now = lookupEntry(after, cp);
           if (was === null || now === null) continue; // neither pick covers

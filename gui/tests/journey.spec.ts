@@ -1826,9 +1826,14 @@ test.describe("user journey", () => {
         const nums = message.locator(".kit-msg-num");
         const labels = message.locator(".kit-msg-label");
         await expect(nums).toHaveCount(2);
-        await expect(nums.nth(0)).toHaveText(/^[\d,]+$/);
+        // Both fonts also cover SPACE. The 94 cells, dots and message
+        // describe the same visible set even when the range includes it.
+        const changed = page.locator(".charmap-grid .kit-cell.ov");
+        await expect(changed).toHaveCount(94);
+        await expect(page.locator("[data-stat='adjusted']")).toHaveText("94");
+        await expect(nums.nth(0)).toHaveText("94");
         await expect(labels.nth(0)).toHaveText("生效");
-        await expect(nums.nth(1)).toHaveText(/^[\d,]+$/);
+        await expect(nums.nth(1)).toHaveText("0");
         await expect(labels.nth(1)).toHaveText("未变");
         // The stats row carries EXACTLY the two pairs (a tooltip or a
         // stray text node must never duplicate the figures).
