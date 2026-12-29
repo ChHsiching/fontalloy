@@ -553,8 +553,8 @@ export class ServeClient {
     return (await res.json()) as SubmitResult;
   }
 
-  /** The built font bytes (`font/ttf` / `font/collection` / `font/woff2`). */
-  async fontBytes(id: string): Promise<Uint8Array> {
+  /** Only browser downloads and injected savers need the response body. */
+  async font(id: string): Promise<Response> {
     let res: Response;
     try {
       res = await fetch(`${this.baseUrl}/builds/${id}/font`, {
@@ -567,6 +567,6 @@ export class ServeClient {
       throw new ServeError("无法连接本地合成服务。", 0);
     }
     if (!res.ok) throw new ServeError(await parseError(res), res.status);
-    return new Uint8Array(await res.arrayBuffer());
+    return res;
   }
 }

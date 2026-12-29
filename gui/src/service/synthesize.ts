@@ -2,9 +2,9 @@
  * The synthesize flow (issue #16): connect to the merge service, build a
  * recipe from the current GUI state through the shared recipe modules
  * (issue #21's model/validation), submit it over the serve contract,
- * poll progress, save the artifact through the platform's DEFAULT-PATH
- * saver (round 12: the configured output directory, no dialog), and
- * fetch the verification report — all without ever blocking the
+ * poll progress, fetch the verification report and save the artifact
+ * through the platform's DEFAULT-PATH saver (round 12: the configured
+ * output directory, no dialog) — all without ever blocking the
  * workspace (each build runs as an independent async loop; the UI
  * observes the store).
  *
@@ -22,7 +22,7 @@ import { normalizeFamilyName, recipeJson } from "../recipe/json";
 import { applySettingsToDraft } from "../recipe/settings";
 import { applyRulesToDraft } from "../precedence/serialize";
 import {
-  ArtifactWriteError, probeArtifact, saveArtifact, saveArtifactAs, type ArtifactProbe,
+  ArtifactWriteError, probeArtifact, saveArtifact, saveArtifactAs, type ArtifactProbe, type BuiltFont,
 } from "../platform/artifacts";
 import { isTauri, readConfig, serveProbeAddress } from "../platform/config";
 import { ensureSystemFonts } from "./systemfonts";
@@ -683,7 +683,7 @@ async function monitorBuild(
     await sleep(doc.status === "queued" ? QUEUED_POLL_MS : RUNNING_POLL_MS);
   }
 
-  // Fetch artifact + report, then hand the font to the platform's
+  // Fetch the report, then hand the build identity to the platform's
   // DEFAULT-PATH saver (round 12: the configured output directory, no
   // dialog anywhere in the saving path — a dialog is never a
   // dependency of saving). Round 18: the same-name DECISION was made
@@ -694,11 +694,14 @@ async function monitorBuild(
   // as built-but-unsaved, the artifact stays in the service's
   // scratch, retrievable from the row's 另存为).
   patchBuild(id, { status: "saving" });
+  let report: ReportDocument;
   try {
-    const [bytes, report] = await Promise.all([
-      client.fontBytes(id),
-      client.report(id),
-    ]);
+    report = await client.report(id);
+  } catch (err) {
+    patchBuild(id, { status: "error", error: err instanceof Error ? err.message : String(err) });
+    return;
+  }
+  try {
     const filename = row.family;
     // Round 12: the saved line shows the artifact's ACTUAL format —
     // what the report read back (family picks package the whole weight
@@ -715,13 +718,20 @@ async function monitorBuild(
         return;
       }
     }
-    await settleSaved(row, suggested, bytes, report, overwriteApproved, target.directory);
+    await settleSaved(row, suggested, builtFont(client, id, report), report, overwriteApproved, target.directory);
   } catch (err) {
+    // The service still has the completed build. Keep its report and
+    // offer Save As so a bad destination does not force a new merge.
+    const message = err instanceof Error ? err.message : String(err);
     patchBuild(id, {
-      status: "error",
-      error: err instanceof Error ? err.message : String(err),
+      status: "done", report, savedPath: null, savedNotice: `无法保存：${message}`,
     });
   }
+}
+
+/** The desktop shell can save by id without materializing a browser response. */
+function builtFont(client: ServeClient, id: string, report: ReportDocument | null): BuiltFont {
+  return { buildId: id, sha256: report?.output?.sha256, download: () => client.font(id) };
 }
 
 /**
@@ -736,12 +746,12 @@ async function monitorBuild(
 async function settleSaved(
   row: BuildRow,
   suggested: string,
-  bytes: Uint8Array,
+  font: BuiltFont,
   report: ReportDocument,
   overwroteSameName = false,
   directory?: string,
 ): Promise<void> {
-  const result = await saveArtifact(suggested, bytes, {
+  const result = await saveArtifact(suggested, font, {
     overwrite: overwroteSameName, directory, sources: row.sourcePaths,
   });
   patchBuild(row.id, {
@@ -834,21 +844,12 @@ export async function saveBuildAs(id: string): Promise<void> {
   const suggested = `${row.family || "ChHsich"}.${extension}`;
   const restore = row.savedPath === null ? ("done" as const) : ("saved" as const);
   patchBuild(id, { status: "saving", error: null });
-  const failInline = (message: string): void => {
-    if (row.savedPath === null) {
-      patchBuild(id, { status: "error", error: message });
-    } else {
-      // The artifact is already on disk from the initial save; the
-      // row stays settled and the notice carries what went wrong.
-      patchBuild(id, { status: "saved", savedNotice: `无法另存：${message}` });
-    }
-  };
   try {
     // The service owns the artifact bytes (its build scratch keeps the
     // newest finished builds); the row never carries multi-MB blobs.
-    const bytes = await service.client.fontBytes(id);
+    const font = builtFont(service.client, id, row.report);
     try {
-      const result = await saveArtifactAs(suggested, bytes, row.sourcePaths);
+      const result = await saveArtifactAs(suggested, font, row.sourcePaths);
       if (!result.saved) {
         // A canceled dialog leaves the row exactly as it was.
         patchBuild(id, { status: restore, savedNotice: result.notice ?? row.savedNotice });
@@ -861,7 +862,7 @@ export async function saveBuildAs(id: string): Promise<void> {
       });
     } catch (err) {
       if (err instanceof ArtifactWriteError) throw err;
-      const fallback = await saveArtifact(suggested, bytes, { sources: row.sourcePaths });
+      const fallback = await saveArtifact(suggested, font, { sources: row.sourcePaths });
       patchBuild(id, {
         status: fallback.saved ? "saved" : restore,
         savedPath: fallback.path ?? row.savedPath,
@@ -871,6 +872,7 @@ export async function saveBuildAs(id: string): Promise<void> {
       });
     }
   } catch (err) {
-    failInline(err instanceof Error ? err.message : String(err));
+    const message = err instanceof Error ? err.message : String(err);
+    patchBuild(id, { status: restore, savedNotice: `无法另存：${message}` });
   }
 }

@@ -194,6 +194,95 @@ test.describe("sidecar synthesize", () => {
     return saveDir;
   }
 
+  async function checkNativeSave(page: Page, failFirst: boolean): Promise<void> {
+    test.setTimeout(120_000);
+    const service = await startServeFixture();
+    const downloads: string[] = [];
+    const writes: unknown[] = [];
+    try {
+      await installPathSeam(page);
+      await page.exposeFunction("recordNativeSave", (args: unknown) => writes.push(args));
+      await page.addInitScript(({ serveUrl, failFirst }) => {
+        const w = window as unknown as Record<string, unknown>;
+        w.__FONTALLOY_CONFIG__ = {
+          ...(w.__FONTALLOY_CONFIG__ as object), serveUrl, catalogBootstrapUrl: null,
+        };
+        const dir = "/example/output";
+        let dialog = 0;
+        w.__TAURI_INTERNALS__ = {
+          async invoke(command: string, args: Record<string, unknown>) {
+            switch (command) {
+              case "default_output_dir": return dir;
+              case "artifact_exists": return [false, dir + "/" + args.name];
+              case "park_save_path": return { path: dir + "/" + args.name, token: "first" };
+              case "prepare_save": return { path: dir + "/copy.ttf", token: "copy" + ++dialog };
+              case "discard_save": return;
+              case "save_artifact": {
+                const record = w.recordNativeSave as (args: unknown) => Promise<void>;
+                await record(ArrayBuffer.isView(args) ? "buffer" : args);
+                if (failFirst && args.token !== "copy2") throw new Error("disk full " + args.token);
+                return true;
+              }
+              default: throw new Error("Unexpected native command " + command);
+            }
+          },
+        };
+      }, { serveUrl: service.url, failFirst });
+      page.on("request", (req) => {
+        if (/\/builds\/[^/]+\/font$/.test(req.url())) downloads.push(req.url());
+      });
+      collectJsErrors(page, jsErrors);
+      await page.goto("/");
+      await waitForFontsReady(page);
+      await commitPath(page, "en", service.baseFont);
+      await commitPath(page, "cjk", service.donorFont);
+      const report = page.waitForResponse((res) => /\/builds\/[^/]+\/report$/.test(res.url()));
+      await pointerClick(page, page.locator(".topbar [data-role='synthesize']"));
+      const saved = page.locator("[data-build-saved-path]").first();
+      const saveAs = page.locator("[data-build-saveas]").first();
+      const notice = page.locator("[data-build-notice]").first();
+      await expect(saveAs).toBeVisible({ timeout: 60_000 });
+      const response = await report;
+      const buildId = new URL(response.url()).pathname.split("/")[2];
+      const sha256 = (await response.json()).output.sha256;
+      expect(sha256).toMatch(/^[a-f0-9]{64}$/);
+      if (failFirst) {
+        await expect(page.locator("[data-build-saved-label]").first()).toHaveText("未保存");
+        await expect(page.locator("[data-build-report]").first()).toBeVisible();
+        await expect(notice).toBeVisible();
+        await expect(notice).toHaveText("无法保存：disk full first");
+        await pointerClick(page, saveAs);
+        await expect(notice).toHaveText("无法另存：disk full copy1");
+        await expect(notice).toBeVisible();
+        await expect(saved).toBeHidden();
+      } else {
+        await expect(saved).toHaveAttribute("title", "/example/output/ChHsich.ttf");
+      }
+      await pointerClick(page, saveAs);
+      await expect(saved).toHaveAttribute("title", "/example/output/copy.ttf");
+      await expect(notice).toBeHidden();
+      if (failFirst) {
+        await pointerClick(page, saveAs);
+        await expect(notice).toHaveText("无法另存：disk full copy3");
+        await expect(notice).toBeVisible();
+        await expect(saved).toHaveAttribute("title", "/example/output/copy.ttf");
+      }
+      expect(downloads).toEqual([]);
+      const tokens = failFirst ? ["first", "copy1", "copy2", "copy3"] : ["first", "copy1"];
+      expect(writes).toEqual(tokens.map(token => ({ token, buildId, sha256 })));
+    } finally {
+      await service.dispose();
+    }
+  }
+
+  test("native saves pass only the build identity to the shell, including Save As", async ({ page }) => {
+    await checkNativeSave(page, false);
+  });
+
+  test("native saves keep the report and allow retry after a failed write", async ({ page }) => {
+    await checkNativeSave(page, true);
+  });
+
   test("synthesizes a font over the real service, saves it, and renders the report", async ({
     page,
   }) => {

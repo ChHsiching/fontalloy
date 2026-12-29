@@ -25,11 +25,11 @@
 ///    files submitted together pool into their family server-side.
 /// 3. **The artifact save** (round 12): synthesis writes each built
 ///    font straight into the configured output directory — `park_save_path`
-///    joins and parks `<output dir>/<name>` (no dialog), and
-///    `save_artifact` then receives the font bytes as a raw IPC body (no
-///    JSON serialization of a multi-MB font) and writes them there.
+///    joins and parks `<output dir>/<name>` (no dialog). The shell
+///    streams the artifact from the sidecar and verifies its digest
+///    before publishing it. Only the build identity crosses IPC.
 ///    `default_output_dir` resolves the directory (`<OS Downloads>/fontalloy`,
-///    the app-data fonts dir as the fallback when no download dir
+///    the documents directory as the fallback when no download dir
 ///    exists), and `pick_output_dir` backs the 设置 entry 输出目录.
 ///    The native save dialog survives as the EXPLICIT export:
 ///    `prepare_save` runs it and parks the chosen path for
@@ -86,7 +86,7 @@ struct ShellState {
     serve_url_changed: Condvar,
     /// Keep the stdin writer alive until the app closes.
     sidecar: Mutex<Option<CommandChild>>,
-    /// One-shot destinations for raw uploads, keyed by save ticket.
+    /// One-shot destinations for completed builds, keyed by save ticket.
     saves: saves::Saves,
 }
 
@@ -298,16 +298,24 @@ fn park_save_path(
     state.saves.park(path, overwrite, sources)
 }
 
-/// Stream the raw body into the matching staged output without cloning it.
+/// Keep both the HTTP transfer and the disk write off the window thread.
 #[tauri::command]
-fn save_artifact(state: State<'_, ShellState>, request: tauri::ipc::Request) -> Result<bool, String> {
-    let token = request.headers().get("x-fontalloy-save")
-        .and_then(|value| value.to_str().ok())
-        .ok_or("缺少保存位置")?;
-    match request.body() {
-        tauri::ipc::InvokeBody::Raw(bytes) => state.saves.write(token, bytes),
-        _ => Err("没有收到字体文件".into()),
-    }
+async fn save_artifact(
+    state: State<'_, ShellState>,
+    token: String,
+    build_id: String,
+    sha256: String,
+) -> Result<bool, String> {
+    let target = state.saves.take(&token)?;
+    let url = state
+        .serve_url
+        .lock()
+        .map_err(|_| "无法读取本地合成服务地址")?
+        .clone()
+        .ok_or("本地合成服务未启动")?;
+    tauri::async_runtime::spawn_blocking(move || target.save(&url, &build_id, &sha256))
+        .await
+        .map_err(|_| "保存中断，请重试".to_string())?
 }
 
 #[tauri::command]

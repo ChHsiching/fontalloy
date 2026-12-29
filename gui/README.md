@@ -12,6 +12,7 @@ On Windows, keep `fontalloy-gui.exe` and `fontalloy.exe` in the same directory. 
 - Scene previews use the output weight selected by the core. Document headings can use a different output slot from the body. Dotted underlines identify fallback characters. Entering custom text moves its preview into view. Clearing it restores the default card order.
 - Plain merging preserves each source's proportions after unit conversion. Grid, optical and auto alignment are optional. The width selector has no effect in plain mode.
 - The output directory defaults to `Downloads/fontalloy`. Check the report and open the saved font independently before installing it. A TTC viewer can start with a different face from the regular preview. Compare like weights and styles.
+- For both Save and Save As, the desktop shell retrieves the font from its bundled service in bounded chunks. It verifies the SHA-256 digest from the build report before publishing the staged file. An interrupted or mismatched download leaves any previous file intact. If the destination cannot be written, the report stays available and Save As can retry while the service retains the build.
 
 ## Build and run
 
