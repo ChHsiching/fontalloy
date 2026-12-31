@@ -13,6 +13,7 @@ On Windows, keep `fontalloy-gui.exe` and `fontalloy.exe` in the same directory. 
 - Plain merging preserves each source's proportions after unit conversion. Grid, optical and auto alignment are optional. The width selector has no effect in plain mode.
 - The output directory defaults to `Downloads/fontalloy`. Check the report and open the saved font independently before installing it. A TTC viewer can start with a different face from the regular preview. Compare like weights and styles.
 - To inspect a single weight or use a viewer that cannot open a large TTC, open the verification report, select the output weight and style, and save that face separately. The initial selection matches the text preview. The app copies the finished face without merging again or changing the saved collection.
+- When a face would exceed the glyph limit, the app keeps every selected character and its default appearance. If optional stylistic alternates have to be left out, the saved row says so and the report identifies the affected weights. If the required characters alone exceed the limit, choose a smaller font. An existing output remains intact.
 - For both Save and Save As, the desktop shell retrieves the font from its bundled service in bounded chunks. It verifies the SHA-256 digest from the build report before publishing the staged file. An interrupted or mismatched download leaves any previous file intact. If the destination cannot be written, the report stays available and Save As can retry while the service retains the build.
 
 ## Build and run

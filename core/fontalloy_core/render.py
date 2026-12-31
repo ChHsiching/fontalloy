@@ -151,6 +151,13 @@ def render_html(report: VerificationReport) -> str:
         for borrow in slot.borrows:
             parts.append(_slot_row_html(slot, html.escape(_borrow_text(borrow)), borrow))
     parts.append("</table>")
+    for slot in report.weights:
+        if slot.omitted_features:
+            parts.append(
+                f"<details><summary>Slot {slot.index} kept all characters and omitted "
+                f"{len(slot.omitted_features)} optional base features to fit the glyph limit."
+                f"</summary><p>{html.escape(', '.join(slot.omitted_features))}</p></details>"
+            )
 
     parts.append("<h2 id='metrics'>Metric comparison</h2>")
     for face in report.metrics:
@@ -282,6 +289,11 @@ def _weights_lines(report: VerificationReport) -> list[str]:
                 filter(None, (f"base from {slot.base_borrow} (borrowed)", borrows))
             )
         lines.append(f"  weight {slot.weight} {style}: {borrows or 'no donors'}")
+        if slot.omitted_features:
+            lines.append(
+                f"    Kept all characters. Omitted {len(slot.omitted_features)} optional "
+                "base features to fit the glyph limit. See the report for feature tags."
+            )
     return lines
 
 

@@ -534,6 +534,7 @@ def _build_staged(
         base_snapshots = [_face_snapshot(slot.base.font) for slot in slots]
         completed: list[TTFont] = []
         slot_normalization: list[tuple[DonorNormalizationRecord, ...]] = []
+        omitted_features: list[tuple[str, ...]] = []
         measured_donors: dict[TTFont, DonorMetrics] = {}
         for index, (slot, resolution) in enumerate(zip(slots, resolutions), start=1):
             if index > 1:
@@ -546,13 +547,14 @@ def _build_staged(
                 slot.base.font, donor_fonts, recipe.normalization, measured=measured_donors
             )
             slot_normalization.append(_normalization_records(plan, donor_fonts))
-            graft_effective_glyphs(
+            omitted = graft_effective_glyphs(
                 slot.base.font,
                 donor_fonts,
                 resolution.effective_table,
                 plan,
                 cancelled=cancelled,
             )
+            omitted_features.append(omitted)
             for donor in donor_fonts.values():
                 if last_use[donor] == index:
                     release_font(donor)
@@ -692,6 +694,7 @@ def _build_staged(
                 italic=slot.base.info.italic,
                 base_face=slot.base.info.face_index,
                 base_borrow=slot.borrowed_base,
+                omitted_features=omitted_features[index],
                 borrows=tuple(
                     BorrowRecord(
                         donor=match.donor_id,

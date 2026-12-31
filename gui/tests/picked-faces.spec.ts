@@ -138,13 +138,13 @@ test.describe("preview and output use the same picked faces", () => {
     await waitForFontsReady(page);
   }
 
-  async function build(page: Page, extension: string) {
+  async function build(page: Page, extension: string, timeout = 12_000) {
     const button = page.locator(".topbar [data-role='synthesize']");
     await expect(button).toHaveAttribute("aria-disabled", "false");
     await pointerClick(page, button);
     await expect.poll(async () =>
       saved[0] ?? await page.locator('[data-testid="build-panel"]').textContent(),
-      { timeout: 12_000 }
+      { timeout }
     ).toBe(resolve(root, `ChHsich.${extension}`));
     const result = await page.request.post(service.url + "/local-fonts", {
       data: { paths: saved },
@@ -159,6 +159,52 @@ test.describe("preview and output use the same picked faces", () => {
       coverage: { latin: boolean; cjk: boolean };
     }>;
   }
+
+  test("a full output face keeps every character and reports its omitted alternates", async ({ page }) => {
+    test.setTimeout(120_000);
+    const pair = await generateFonts(root, { capacityBase: true, donorGlyphs: 700 });
+    await upload(page, "en", pair.base);
+    await upload(page, "cjk", pair.donor);
+    const response = page.waitForResponse((r) => /\/builds\/[^/]+\/report$/.test(r.url()), {
+      timeout: 60_000,
+    });
+    const faces = await build(page, "ttf", 60_000);
+    expect(faces).toHaveLength(1);
+    expect(faces[0]).toMatchObject({
+      glyphs: 65_535, coverage: { codepoints: 65_534, latin: true, cjk: true },
+    });
+    const report = await (await response).json();
+    expect(report.weights[0].omitted_features).toEqual(["ss01"]);
+    const panel = page.getByTestId("build-panel");
+    await expect(panel).toContainText("部分备选字形未写入");
+    await pointerClick(page, panel.locator(".report-details > summary"));
+    await expect(panel.locator(".report-fact").filter({ hasText: "省略备选字形" }))
+      .toContainText("400 常规");
+
+    // The browser must also accept the full face with no source selected.
+    const original = await readFile(saved[0]!);
+    await page.reload();
+    await waitForFontsReady(page);
+    await upload(page, "en", saved[0]!);
+    await expect(page.locator(".topbar [data-pair='base']")).toHaveText("ChHsich");
+    const locate = page.locator(".kit-modebar [data-role='goto']");
+    await locate.fill("U+4E2D");
+    await locate.press("Enter");
+    await expect(page.locator('.charmap-grid .kit-cell.cur[data-cp="U+4E2D"]'))
+      .toHaveAttribute("data-winner", "base");
+
+    // One more required character cannot fit. Never drop it or replace
+    // the valid download with a silently truncated result.
+    const larger = await generateFonts(resolve(root, "more"), { donorGlyphs: 701 });
+    await upload(page, "en", pair.base);
+    await upload(page, "cjk", larger.donor);
+    await pointerClick(page, page.locator(".topbar [data-role='synthesize']"));
+    await expect(panel.locator("[data-build-error]").first()).toContainText(
+      "超过单个字体能容纳的字形数量", { timeout: 30_000 },
+    );
+    expect(saved).toHaveLength(1);
+    expect(original.equals(await readFile(saved[0]!))).toBe(true);
+  });
 
   test.describe("desktop at 125% display scale", () => {
     test.use({ deviceScaleFactor: 1.25, viewport: { width: 1024, height: 640 } });

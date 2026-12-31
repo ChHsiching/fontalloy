@@ -225,6 +225,7 @@ export interface ReportDocument {
     style?: string;
     base_face?: number;
     base_borrow?: number;
+    omitted_features?: string[];
     borrows?: Array<{
       donor?: string;
       family?: string;

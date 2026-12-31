@@ -42,6 +42,8 @@ export interface ServeFixture {
 export interface FixtureFontOptions {
   /** Glyph count of the CJK donor run (build-duration knob). */
   donorGlyphs?: number;
+  /** Mapped winners and .notdef fit, but the base's optional ss01 does not. */
+  capacityBase?: boolean;
   /**
    * The donor ALSO covers the first N ASCII letters (default 0), so the
    * two coverages overlap and override cases exist (precedence tests).
@@ -87,6 +89,7 @@ export async function generateFonts(
     "--donor-glyphs",
     String(options.donorGlyphs ?? 2000),
   ];
+  if (options.capacityBase) args.push("--capacity-base");
   if (options.donorAscii) {
     args.push("--donor-ascii", String(options.donorAscii));
   }

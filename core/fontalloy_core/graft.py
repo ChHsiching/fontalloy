@@ -58,6 +58,7 @@ from fontTools.misc.transform import Transform
 from fontTools.ttLib import TTFont, newTable
 from fontTools.ttLib.tables._g_l_y_f import USE_MY_METRICS
 
+from fontalloy_core.capacity import compact_base
 from fontalloy_core.errors import BuildCancelled, BuildError
 from fontalloy_core.normalize import AdvanceGrid, NormalizationPlan
 from fontalloy_core.precedence import VIA_DEFAULT, EffectiveEntry
@@ -70,6 +71,7 @@ _DONOR_SEPARATOR = "."
 #: cancel lands within a fraction of a wide graft, cheap enough that the
 #: predicate call never measures against the per-glyph work.
 _CANCEL_CADENCE = 2000
+MAX_GLYPHS = 0xFFFF  # OpenType maxp.numGlyphs is a uint16.
 
 
 def graft_effective_glyphs(
@@ -79,8 +81,8 @@ def graft_effective_glyphs(
     plan: NormalizationPlan,
     *,
     cancelled: Callable[[], bool] | None = None,
-) -> None:
-    """Graft donor glyphs into ``base`` per the effective table, in place.
+) -> tuple[str, ...]:
+    """Graft in place and report optional features omitted for capacity.
 
     ``donors`` maps donor ids (``"donor-<index>"``) to loaded fonts, in
     join order. Base-won codepoints keep the base font's own glyphs and
@@ -93,7 +95,7 @@ def graft_effective_glyphs(
     :class:`~fontalloy_core.errors.BuildCancelled` the moment it flips —
     the graft is where a wide CJK build spends its seconds.
     """
-    _graft(
+    return _graft(
         base, donors, effective_table, plan.scale_for,
         None if plan.uses_donor_advances() else plan.advance_for, cancelled,
     )
@@ -106,7 +108,7 @@ def _graft(
     scale_for: Callable[[str], float],
     advance_for: Callable[[int], int] | None,
     cancelled: Callable[[], bool] | None = None,
-) -> None:
+) -> tuple[str, ...]:
     """Both a visible subset and an exported font must split width aliases alike."""
 
     def _check_cancelled() -> None:
@@ -146,17 +148,24 @@ def _graft(
                 target = aliases[alias]
         mapping[cp] = target
 
-    if len(reserved) > 65535:
-        raise BuildError(
-            f"this face requires {len(reserved)} glyphs, exceeding the OpenType "
-            "limit of 65535. Choose a smaller source font."
-        )
+    omitted: tuple[str, ...] = ()
+    if len(reserved) > MAX_GLYPHS:
+        added = len(reserved) - len(order)
+        winners = set(order).intersection(mapping.values())
+        if len(winners | {order[0]}) + added <= MAX_GLYPHS:
+            omitted = compact_base(base, winners, MAX_GLYPHS - added, _check_cancelled)
+            order = list(base.getGlyphOrder())
+        if len(order) + added > MAX_GLYPHS:
+            raise BuildError(
+                f"this face requires {len(order) + added} glyphs, exceeding the OpenType "
+                f"limit of {MAX_GLYPHS}. Choose a smaller source font."
+            )
     if "glyf" not in base:
         convert_cff_to_glyf(base, _check_cancelled)
     if not any(closure.values()):
         if mapping != base_cmap:
             _rebuild_cmap(base, mapping)
-        return
+        return omitted
 
     # Force metrics to load against the original glyph order.
     vertical = base.get("vmtx")
@@ -185,6 +194,7 @@ def _graft(
     _rebuild_cmap(base, mapping)
     _grow_win_metrics(base, grafted)
     _persist_glyph_names(base)
+    return omitted
 
 
 def _unique_name(name: str, reserved: set[str]) -> str:

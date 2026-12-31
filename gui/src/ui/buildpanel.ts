@@ -421,6 +421,9 @@ function basename(path: string | undefined): string {
  * (word-break), so nothing here hard-truncates at an edge.
  */
 function userFacingError(raw: string): string {
+  if (raw.includes("exceeding the OpenType limit of 65535")) {
+    return "两款字体合并后超过单个字体能容纳的字形数量。请换用字符较少的字体。";
+  }
   return raw
     .replace(/`[^`]*`/g, "…")
     .replace(/\s*\((?:the\s+)?CLI[^)]*\)/gi, "")
@@ -999,6 +1002,20 @@ function renderReport(
   if ((report.weights?.length ?? 0) > 1 && firstFace?.weight !== undefined) {
     const style = firstFace.style === "italic" ? "斜体" : "常规";
     output.append(fact("统计与尺寸", `首个字面 ${fmt(firstFace.weight)} ${style}`));
+  }
+  const reduced = report.weights?.filter((slot) => slot.omitted_features?.length) ?? [];
+  if (reduced.length) {
+    const notice = document.createElement("div");
+    notice.className = "build-notice";
+    notice.textContent = "已保留全部字符。受字体容量限制，部分备选字形未写入。";
+    container.append(notice);
+
+    const affected = reduced.length > 1 && reduced.length === report.weights?.length
+      ? `全部 ${reduced.length} 档`
+      : reduced.map((slot) =>
+          `${slot.weight} ${slot.style === "italic" ? "斜体" : "常规"}`,
+        ).join("、");
+    output.append(fact("省略备选字形", affected));
   }
   addFaceSelector(container, output, row);
   body.appendChild(output);

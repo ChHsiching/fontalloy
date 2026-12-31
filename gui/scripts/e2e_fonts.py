@@ -541,6 +541,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("outdir", type=Path)
     parser.add_argument(
+        "--capacity-base", action="store_true",
+        help="fill a face to the exact glyph limit with the donor and one optional alternate",
+    )
+    parser.add_argument(
         "--donor-glyphs",
         type=int,
         default=2000,
@@ -710,11 +714,24 @@ def main() -> int:
         )
         print("wrote " + ", ".join(str(p) for p in paths))
         return 0
-    synth_font(
-        args.outdir / "base.ttf",
-        family="AlloyBase",
-        codepoints=BASE_CODEPOINTS,
-    )
+    base = args.outdir / "base.ttf"
+    if args.capacity_base:
+        from fontTools.feaLib.builder import addOpenTypeFeaturesFromString
+
+        # The mapped union plus .notdef takes all 65,535 IDs. Even after
+        # removing the unused placeholderBox, ss01 no longer fits.
+        extra = 65534 - len(BASE_CODEPOINTS) - args.donor_glyphs
+        buffer = io.BytesIO()
+        synth_font(
+            buffer, family="AlloyBase",
+            codepoints=BASE_CODEPOINTS + tuple(range(0xF0000, 0xF0000 + extra)),
+        )
+        buffer.seek(0)
+        with TTFont(buffer) as font:
+            addOpenTypeFeaturesFromString(font, "feature ss01 { sub uni0041 by sharedBox; } ss01;")
+            font.save(base)
+    else:
+        synth_font(base, family="AlloyBase", codepoints=BASE_CODEPOINTS)
     donor_codepoints = tuple(
         range(DONOR_FIRST, DONOR_FIRST + args.donor_glyphs)
     ) + tuple(range(0x41, 0x41 + args.donor_ascii))
