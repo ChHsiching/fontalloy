@@ -494,18 +494,22 @@ test.describe("repeat-click unload (round 18, owner item 3)", () => {
   test("re-clicking the CJK row's ACTIVE chip clears the family pick — the fully initial state", async ({
     page,
   }) => {
-    await bootWorkspace(page);
+    const { nameA, nameB } = await bootWorkspace(page);
 
     await pickAlloySans(page);
     await pickWenkaiRow(page);
+    // A closed popup only means a pick started. Clicking an unchecked
+    // row requests the font again, so wait for both picks to land.
+    await expect(pairTag(page, "base")).toHaveText(nameA);
+    await expect(pairTag(page, "donor")).toHaveText(nameB);
     // Unload the EN slot first (the row toggle, pinned above): the
     // chip toggle then lands the FULLY initial state.
     await openPicker(page, "en");
-    await pointerClick(
-      page,
-      popupOf(page, "en").locator(".kit-fp").first(),
-    );
+    const english = popupOf(page, "en").locator(".kit-fp").first();
+    await expect(english.locator(".kit-chk")).toHaveCount(1);
+    await pointerClick(page, english);
     await expect(popupOf(page, "en")).toBeHidden();
+    await expect(pairTag(page, "base")).toBeHidden();
 
     // The WenKai row is the CJK pick; its default cut 标准 is the
     // ACTIVE chip (plain — only an EXPLICIT pick carries the accent).
@@ -583,8 +587,9 @@ test.describe("repeat-click unload (round 18, owner item 3)", () => {
   test("the build notice clears when the missing font is picked and leaves the locator usable", async ({
     page,
   }) => {
-    await bootWorkspace(page);
+    const { nameA } = await bootWorkspace(page);
     await pickAlloySans(page);
+    await expect(pairTag(page, "base")).toHaveText(nameA);
     const action = synthesize(page);
     const background = () => action.evaluate((el) => getComputedStyle(el).backgroundColor);
     const notice = page.locator(".synthesize-notice");
