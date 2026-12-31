@@ -50,7 +50,7 @@ class Preview:
                 "placeholder_intervals": face.placeholder_intervals,
             }
             if key == "base":
-                if len(self.faces) > 1 and face.cubic:
+                if len(self.faces) > 1 and (face.cubic or face.info.variable):
                     row.update(graft=profile, subset=True)
             elif self.grid is not None:
                 grid = self.grid.advances
@@ -58,8 +58,9 @@ class Preview:
                     graft=graft, subset=True, target_em=self.upem,
                     grid=f"{grid.narrow}.{grid.wide}.{int(grid.full_quotes)}",
                 )
-            elif face.cubic or face.upem != self.faces["base"].upem:
-                # Convert cubic outlines and round to the base em in the graft.
+            elif face.cubic or face.info.variable or face.upem != self.faces["base"].upem:
+                # The output uses static outlines in the base em, including
+                # the overlap flags of a default variable instance.
                 row.update(graft=graft, subset=True, target_em=self.faces["base"].upem)
             elif self.base_key or face.has_layout or face.hinted or face.raster_profile != profile:
                 row["graft"] = graft

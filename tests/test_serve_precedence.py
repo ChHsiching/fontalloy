@@ -475,6 +475,52 @@ def test_cff_preview_converts_only_requested_characters_on_either_side(prec_serv
     assert prec_service.get(href).data == original
 
 
+@pytest.mark.parametrize("role,em", [("base", 1000), ("donor-0", 1000), ("donor-0", 2048)])
+def test_paired_variable_ink_uses_static_overlap_flags(prec_service, tmp_path, role, em):
+    from fontTools.ttLib.tables._g_l_y_f import flagOverlapSimple
+
+    from conftest import synth_variable_font
+    from fontalloy_core.load import load_face
+    from fontalloy_core.recipe import FontRef
+
+    variable = synth_variable_font(
+        tmp_path / "variable.ttf", family="Variable", codepoints=(0x41, 0x4E2D, 0x4E09),
+    )
+    _set_size_program(variable, 273)
+    original = variable.read_bytes()
+    if role == "base":
+        base, cp = variable, 0x41
+        donor = synth_font(tmp_path / "han.ttf", family="Han", codepoints=(0x6C38,))
+    else:
+        base = synth_font(tmp_path / "latin.ttf", family="Roman", codepoints=(0x41,), upem=em)
+        donor, cp = variable, 0x4E2D
+    scan = prec_service.post("/local-fonts", {"paths": [str(variable)]}).json()
+    href = scan["families"][0]["cuts"][0]["faces"][0]["href"]
+    doc = prec_service.post("/precedence-resolve", {
+        "picks": {"base": str(base), "donors": [str(donor)]}, "preview": {},
+    }).json()
+    face = doc["preview"]["faces"][role]
+    assert face.get("subset"), "a paired variable face needs its static display instance"
+    url = href + f'&graft={face["graft"]}&chars={cp:X}'
+    if role != "base":
+        assert face["target_em"] == em
+        url += f'&em={em}&scale={face["scale"]}'
+    served = prec_service.get(url)
+    assert served.status == 200, served.data[:100]
+    instance = load_face(FontRef(path=variable), role=role)
+    with TTFont(io.BytesIO(served.data)) as font, instance.font as output:
+        assert "fvar" not in font and set(font.getBestCmap()) == {cp}
+        glyph = font["glyf"][font.getBestCmap()[cp]]
+        expected = output["glyf"][output.getBestCmap()[cp]]
+        assert glyph.flags[0] & flagOverlapSimple
+        assert glyph.flags == expected.flags
+        if role == "base":
+            assert font.getTableData("prep") == output.getTableData("prep")
+        else:
+            assert "prep" not in font
+    assert variable.read_bytes() == original
+
+
 def test_cubic_base_keeps_latin_hinting_references_only_for_display(prec_service, tmp_path):
     base = synth_cff_font(tmp_path / "roman.otf", family="Roman")
     with TTFont(base) as font:

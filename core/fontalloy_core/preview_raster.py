@@ -225,6 +225,13 @@ def write_preview(job: dict[str, Any]) -> None:
 
             em, scale, grid = job["size"]
             font = normalized_preview(source, job["chars"], em, scale, AdvanceGrid(*grid) if grid else None)
+            if "glyf" in source and "fvar" in source:
+                # fontTools marks overlapping contours when producing the
+                # static instance. FreeType uses those bits for grayscale
+                # coverage. Only touch the small, newly grafted table.
+                from fontTools.varLib.instancer import setMacOverlapFlags
+
+                setMacOverlapFlags(font["glyf"])
         elif job["chars"]:
             from fontTools.subset import Subsetter
             from fontalloy_core.graft import convert_cff_to_glyf
@@ -232,8 +239,20 @@ def write_preview(job: dict[str, Any]) -> None:
             # Full CJK CFF conversion takes tens of seconds. Limit the work
             # to the requested page or text, preserving component closure.
             subset = Subsetter()
+            variable_base = "glyf" in font and "fvar" in font
+            if variable_base:
+                subset.options.layout_features = ["*"]
             subset.populate(unicodes=job["chars"])
             subset.subset(font)
+            if variable_base:
+                # Keep the base's own layout, instructions and size program.
+                # Freeze just this page, never a whole variable CJK font.
+                from fontalloy_core.load import instantiate_static
+
+                instantiate_static(font, None, "preview", Path(job["path"]))
+                font.flavor = None
+                font.save(job["out"])
+                return
             convert_cff_to_glyf(font, lambda: None)
         else:
             # A same-em donor can reuse its outlines, but its layout tables

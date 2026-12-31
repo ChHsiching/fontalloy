@@ -278,7 +278,7 @@ def _load_face_at(
             raise BuildError(f"{role} has no Unicode coverage (no usable cmap): {path}")
 
         if "fvar" in font:
-            _instantiate(font, instance, role, path)
+            instantiate_static(font, instance, role, path)
 
         # A woff2 input is decoded: clearing the flavor makes every later
         # save (and the pass-through output) a plain TTF.
@@ -403,7 +403,7 @@ def _sanitize_layout_deltas(font: TTFont) -> None:
         font.lazy = lazy
 
 
-def _instantiate(
+def instantiate_static(
     font: TTFont,
     instance: tuple[tuple[str, int | float], ...] | None,
     role: str,
