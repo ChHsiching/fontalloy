@@ -81,7 +81,7 @@ def package_recipe_release(
 
     for recipe_path in recipe_paths:
         recipe_file = Path(recipe_path)
-        recipe = load_recipe(recipe_file)  # strict: invalid recipes stop here
+        load_recipe(recipe_file)  # Reject invalid recipes before collecting their outputs.
         stem = recipe_file.stem
         font = _find_font(builds, stem)
         members: dict[str, Path] = {

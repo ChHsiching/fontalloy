@@ -18,7 +18,6 @@ untouched-line-height proof.
 from __future__ import annotations
 
 import html
-from pathlib import Path
 
 from fontalloy_core.report import (
     MISSING_CAP,
@@ -84,7 +83,7 @@ def render_html(report: VerificationReport) -> str:
     parts.append(f"<style>{_STYLESHEET}</style>")
     parts.append("</head>")
     parts.append("<body>")
-    parts.append(f"<h1>FontAlloy verification report</h1>")
+    parts.append("<h1>FontAlloy verification report</h1>")
     parts.append(f"<p class='schema'>{SCHEMA}</p>")
     parts.append(
         "<p class='output'>output <code>"

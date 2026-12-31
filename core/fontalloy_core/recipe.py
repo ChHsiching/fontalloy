@@ -105,7 +105,6 @@ import yaml
 from fontalloy_core.catalog import font_suffixes
 from fontalloy_core.errors import RecipeError
 from fontalloy_core.normalize import (
-    AUTO,
     DEFAULT_OPTICAL_RATIO,
     DEFAULT_WIDTH_FACTOR,
     FULLWIDTH,
