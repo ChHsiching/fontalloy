@@ -11,13 +11,10 @@ everywhere else) is the classic sync — covered by the sync suite.
 from __future__ import annotations
 
 import json
-import os
 import time
 from pathlib import Path
 
-import pytest
 
-from conftest import fontalloy_exe  # noqa: F401
 from test_cli_serve import running_service
 from test_serve_catalog_sync import build_site, sync_args, wait_for_family
 

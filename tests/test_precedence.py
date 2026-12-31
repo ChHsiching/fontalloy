@@ -743,7 +743,7 @@ class TestConflictAndFillReport:
 
         report = _report(result)
         assert report["precedence"]["same_layer_conflicts"] == []
-        assert (entries := _entries(report))[0x4E01]["via"] == "rule-1"
+        assert _entries(report)[0x4E01]["via"] == "rule-1"
 
     def test_the_report_lists_the_rule_declarations(
         self, tmp_path, synth_font_factory

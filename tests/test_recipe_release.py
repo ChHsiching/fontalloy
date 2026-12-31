@@ -8,12 +8,13 @@ so the same builds stage identical bytes on any machine.
 
 from __future__ import annotations
 
+import subprocess
 import zipfile
 from pathlib import Path
 
 import pytest
 
-from conftest import base_font, donor_font, run_cli  # noqa: F401
+from conftest import run_cli
 
 from fontalloy_core.errors import ReleaseError
 from fontalloy_core.recipe_release import package_recipe_release

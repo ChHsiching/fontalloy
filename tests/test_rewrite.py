@@ -577,13 +577,13 @@ class TestOS2Corrections:
         # sum must take the output's post-normalization advance,
         # proving the measurement happens after the graft, against the
         # output cmap and hmtx.
-        base = synth_font(
+        synth_font(
             tmp_path / "base.ttf",
             family="SynthBase",
             codepoints=(0x61, 0x62),
             advances={0x61: 500, 0x62: 700},
         )
-        donor = synth_font(
+        synth_font(
             tmp_path / "donor.ttf",
             family="SynthDonor",
             codepoints=(0x62,),

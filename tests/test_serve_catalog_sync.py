@@ -39,7 +39,7 @@ from typing import Any
 import py7zr
 import pytest
 
-from conftest import fontalloy_exe, synth_font  # noqa: F401
+from conftest import synth_font
 from fontalloy_core.assets import sha256_of as _real_sha256_of
 from fontalloy_core.catalog_sync import CatalogSync
 from test_cli_serve import running_service

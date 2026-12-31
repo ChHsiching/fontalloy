@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 from fontTools.ttLib import TTFont
 
-from conftest import fontalloy_exe, run_cli, synth_font  # noqa: F401
+from conftest import run_cli, synth_font
 from fontalloy_core import load_catalog_release
 from fontalloy_core.catalog_release import Origin
 from fontalloy_core.release import package_catalog_release

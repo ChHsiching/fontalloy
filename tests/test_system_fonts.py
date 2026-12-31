@@ -19,14 +19,12 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-import pytest
 from fontTools.ttLib import TTFont
 
 from fontalloy_core.serve import ServeOptions, make_serve_server
 from fontalloy_core.systemfonts import (
     SCAN_DELAY_ENV,
     load_cache,
-    save_cache,
     scan_system_fonts,
     scan_system_fonts_sync,
     system_font_dirs,

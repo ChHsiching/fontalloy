@@ -16,7 +16,6 @@ from __future__ import annotations
 import json
 import shutil
 import zipfile
-from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -30,7 +29,7 @@ from fontalloy_core.assets import (
 )
 from fontalloy_core.build import build
 from fontalloy_core.errors import AssetsError, RecipeError
-from fontalloy_core.recipe import load_recipe, parse_recipe
+from fontalloy_core.recipe import load_recipe
 
 MANIFEST_SCHEMA = "fontalloy/font-catalog@v1"
 

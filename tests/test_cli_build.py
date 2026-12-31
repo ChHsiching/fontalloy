@@ -8,17 +8,11 @@ installed console script, read the output files back.
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import pytest
 from fontTools.ttLib import TTCollection, TTFont
 
-from conftest import (  # noqa: F401
-    BASE_CODEPOINTS,
-    DONOR_CODEPOINTS,
-    fontalloy_exe,
-    run_cli,
-)
+from conftest import BASE_CODEPOINTS, DONOR_CODEPOINTS, run_cli
 
 pytest.register_assert_rewrite("conftest")
 

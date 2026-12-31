@@ -698,12 +698,12 @@ class TestPrecedenceResolve:
         }
         table = expand_runs(doc["runs"])
         assert set(table) == set(expected), "the tables cover different codepoints"
-        for codepoint, entry in expected.items():
+        for codepoint, expected_entry in expected.items():
             run = table[codepoint]
             assert (run["winner"], run["via"], run["kind"]) == (
-                entry.winner,
-                entry.via,
-                entry.kind,
+                expected_entry.winner,
+                expected_entry.via,
+                expected_entry.kind,
             ), codepoint
         assert doc["counts"] == resolution.counts
         assert doc["codepoints"] == len(resolution.effective_table)

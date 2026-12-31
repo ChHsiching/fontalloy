@@ -33,12 +33,7 @@ from fontTools.fontBuilder import FontBuilder
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.ttLib import TTFont
 
-from conftest import (  # noqa: F401
-    FIXED_TIMESTAMP,
-    fontalloy_exe,
-    synth_font,
-    synth_ttc,
-)
+from conftest import FIXED_TIMESTAMP, synth_font, synth_ttc
 from fontalloy_core import serve as fontalloy_core_serve
 from test_cli_assets import FAKE_OFL, entry, write_manifest
 

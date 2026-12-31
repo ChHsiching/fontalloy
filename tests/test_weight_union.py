@@ -31,7 +31,7 @@ from pathlib import Path
 import pytest
 from fontTools.ttLib import TTCollection, TTFont
 
-from conftest import BASE_CODEPOINTS, synth_font, synth_ttc
+from conftest import BASE_CODEPOINTS, synth_ttc
 from fontalloy_core import BuildError, RecipeError, build
 from fontalloy_core.recipe import parse_recipe
 

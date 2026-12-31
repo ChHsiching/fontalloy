@@ -22,14 +22,7 @@ from pathlib import Path
 import pytest
 from fontTools.ttLib import TTFont
 
-from conftest import (  # noqa: F401
-    BASE_CODEPOINTS,
-    DONOR_CODEPOINTS,
-    fontalloy_exe,
-    recipe_file,
-    run_cli,
-    synth_font_factory,
-)
+from conftest import BASE_CODEPOINTS, DONOR_CODEPOINTS, run_cli
 from fontalloy_core import build, render_html, render_text
 
 SCHEMA_V2 = "fontalloy/verification-report@v2"

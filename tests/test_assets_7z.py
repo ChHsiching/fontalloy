@@ -20,7 +20,7 @@ from pathlib import Path
 import py7zr
 import pytest
 
-from conftest import fontalloy_exe, run_cli, synth_font  # noqa: F401
+from conftest import run_cli, synth_font
 
 from fontalloy_core.assets import fetch_catalog, resolve_recipe_fonts
 from fontalloy_core.errors import AssetsError

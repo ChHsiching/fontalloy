@@ -12,7 +12,6 @@ the code recomputes. Recipe-driven behavior is observed through ``build``
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import pytest
 
@@ -174,10 +173,10 @@ class TestPresetRulesAtTheBuildSeam:
         self, tmp_path, synth_font_factory
     ):
         ja_first, ja_second = sorted(presets.LANGUAGE_SETS["ja"])[:2]
-        base = synth_font_factory(
+        synth_font_factory(
             tmp_path / "base.ttf", family="Base", codepoints=(0x41,)
         )
-        donor = synth_font_factory(
+        synth_font_factory(
             tmp_path / "donor.ttf", family="Donor", codepoints=(ja_first, ja_second)
         )
         recipe = tmp_path / "recipe.yaml"
@@ -222,17 +221,17 @@ class TestPresetRulesAtTheBuildSeam:
         overlap_first = min(
             presets.LANGUAGE_SETS["zh_cn"] & presets.LANGUAGE_SETS["ja"]
         )
-        base = synth_font_factory(
+        synth_font_factory(
             tmp_path / "base.ttf", family="Base", codepoints=(0x41,)
         )
         # donor-0 carries the ja-only codepoint and the overlap; donor-1
         # carries the zh_cn-only codepoint and the same overlap codepoint.
-        donor_ja = synth_font_factory(
+        synth_font_factory(
             tmp_path / "donor_ja.ttf",
             family="DonorJa",
             codepoints=(ja_only, overlap_first),
         )
-        donor_zh = synth_font_factory(
+        synth_font_factory(
             tmp_path / "donor_zh.ttf",
             family="DonorZh",
             codepoints=(zh_cn_only, overlap_first),
@@ -281,17 +280,17 @@ class TestPresetRulesAtTheBuildSeam:
         self, tmp_path, synth_font_factory
     ):
         in_range, preset_only = sorted(presets.LANGUAGE_SETS["zh_cn"])[:2]
-        base = synth_font_factory(
+        synth_font_factory(
             tmp_path / "base.ttf",
             family="Base",
             codepoints=(0x41, in_range),  # holds the codepoint-rule target
         )
-        donor_for_set = synth_font_factory(
+        synth_font_factory(
             tmp_path / "donor_set.ttf",
             family="DonorSet",
             codepoints=(preset_only,),
         )
-        donor_for_range = synth_font_factory(
+        synth_font_factory(
             tmp_path / "donor_range.ttf",
             family="DonorRange",
             codepoints=(in_range, preset_only),
@@ -330,10 +329,10 @@ class TestPresetRulesAtTheBuildSeam:
         # A user set named like a language replaces the preset for that
         # recipe: Latin codepoints handed to a donor only because the
         # user redefined zh_cn to contain them.
-        base = synth_font_factory(
+        synth_font_factory(
             tmp_path / "base.ttf", family="Base", codepoints=(0x41, 0x42)
         )
-        donor = synth_font_factory(
+        synth_font_factory(
             tmp_path / "donor.ttf", family="Donor", codepoints=(0x41,)
         )
         recipe = tmp_path / "recipe.yaml"

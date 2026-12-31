@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import fontalloy_exe, run_cli  # noqa: F401
+from conftest import run_cli
 
 MANIFEST_SCHEMA = "fontalloy/font-catalog@v1"
 

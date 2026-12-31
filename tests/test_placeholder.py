@@ -204,13 +204,13 @@ class TestBuild:
     def test_base_placeholder_codepoints_count_as_missing(
         self, tmp_path: Path
     ):
-        base = synth_placeholder_font(
+        synth_placeholder_font(
             tmp_path / "base.ttf",
             family="BoxyBase",
             codepoints=(0x41, 0x42),
             placeholder_codepoints=PLACEHOLDER_RUN,
         )
-        donor = synth_font(
+        synth_font(
             tmp_path / "donor.ttf",
             family="RealDonor",
             codepoints=(0x4E2D,),
@@ -250,12 +250,12 @@ class TestBuild:
     def test_donor_placeholder_codepoints_never_graft(
         self, tmp_path: Path
     ):
-        base = synth_font(
+        synth_font(
             tmp_path / "base.ttf",
             family="CleanBase",
             codepoints=(0x41, 0x42),
         )
-        donor = synth_placeholder_font(
+        synth_placeholder_font(
             tmp_path / "donor.ttf",
             family="BoxyDonor",
             codepoints=(0x4E2D,),
@@ -294,19 +294,19 @@ class TestBuild:
         assert rule["missing_total"] == PLACEHOLDER_COUNT
 
     def test_clean_fonts_report_no_placeholders(self, tmp_path: Path):
-        base = synth_font(
+        synth_font(
             tmp_path / "base.ttf",
             family="CleanBase",
             codepoints=(0x41, 0x42),
         )
-        donor = synth_font(
+        synth_font(
             tmp_path / "donor.ttf",
             family="CleanDonor",
             codepoints=(0x4E2D, 0x56FD),
         )
         recipe = tmp_path / "recipe.yaml"
         recipe.write_text(
-            f"base: base.ttf\ndonors:\n  - donor.ttf\n",
+            "base: base.ttf\ndonors:\n  - donor.ttf\n",
             encoding="utf-8",
         )
 
