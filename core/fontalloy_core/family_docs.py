@@ -19,8 +19,8 @@ The model is a faithful port, not a redesign:
   semantics — nf/cn/hw/mono/vf/gb/tc/screen/plus ride the file's own
   words after the family-name strip, weight words stay one-directional,
   and a variant naming no axis matches only the faces carrying no
-  discriminator. A cut whose token matches nothing falls back to every
-  face of the family (a one-cut family serves all its faces).
+  discriminator. Only single-cut families may fall back to the full
+  file set when no name matches.
 - **Representative** (:func:`pick_variant_representative`): the cut's
   plainest Regular-named face (shortest name among the Regulars), the
   identity every surface reads.
@@ -168,26 +168,29 @@ def face_matches_variant(file: str, variant: str, family: str = "") -> bool:
 
 
 def variant_face_files(
-    files: list[str] | tuple[str, ...], variant: str | None, family: str = ""
+    files: list[str] | tuple[str, ...], variant: str | None, family: str = "",
+    *, only_cut: bool,
 ) -> list[str]:
-    """Every face file of a family+variant, with the fallback: no
-    matching file means the cut serves the family's whole file set
-    (a one-cut family serves all its faces whatever its variant word
-    happens to contain)."""
-    if variant is None or len(files) <= 1:
+    """An absent edition must never borrow another edition's faces.
+
+    Single-cut releases can use names unrelated to the variant token.
+    A single *file* in a multi-cut release does not imply a single cut.
+    """
+    if variant is None:
         return list(files)
     matches = [f for f in files if face_matches_variant(f, variant, family)]
-    return matches if matches else list(files)
+    return list(files) if only_cut and not matches else matches
 
 
 def pick_variant_representative(
-    files: list[str] | tuple[str, ...], variant: str | None, family: str = ""
+    files: list[str] | tuple[str, ...], variant: str | None, family: str = "",
+    *, only_cut: bool,
 ) -> str | None:
     """The cut's plainest Regular-named face — among the Regulars, the
     SHORTEST file name, so an artifact's sub-face suffixes never outrank
     the cut's own plain Regular. With no Regular-named face the set's
     plainest face is the pick."""
-    chosen = variant_face_files(files, variant, family)
+    chosen = variant_face_files(files, variant, family, only_cut=only_cut)
     if not chosen:
         return None
     regulars = [f for f in chosen if re.search(r"regular", f, re.IGNORECASE)]
@@ -484,7 +487,8 @@ def stub_document(
     """The unscanned shape: full cut structure, no face metadata."""
     cuts: list[dict[str, Any]] = []
     if entries:
-        for cut in variant_cuts(entries):
+        choices = variant_cuts(entries)
+        for cut in choices:
             cuts.append(
                 {
                     "variant": cut.entry.variant,
@@ -497,7 +501,7 @@ def stub_document(
                     "upstream_url": cut.entry.upstream_url,
                     "display_name": None,
                     "representative": pick_variant_representative(
-                        files, cut.entry.variant, family
+                        files, cut.entry.variant, family, only_cut=len(choices) == 1
                     ),
                     "faces": [],
                 }
@@ -514,7 +518,7 @@ def stub_document(
                 "axes": {},
                 "upstream_url": None,
                 "display_name": None,
-                "representative": pick_variant_representative(files, "", family),
+                "representative": pick_variant_representative(files, "", family, only_cut=True),
                 "faces": [],
             }
         )
@@ -593,7 +597,7 @@ def build_family_document(
     cut_names: list[str] = []
     for cut in document["cuts"]:
         variant = cut["variant"]
-        for file in variant_face_files(files, variant, family):
+        for file in variant_face_files(files, variant, family, only_cut=len(document["cuts"]) == 1):
             for scan in scans.get(file, ()):
                 cut["faces"].append(_face_entry(family, file, shas[file], scan))
         representative = cut["representative"]
@@ -796,8 +800,14 @@ def _served_document(
     }
     if entries:
         cuts = stub_document(family, entries, key["zip"], key["sha256"], files)["cuts"]
+        # A manifest change can split a former cut without changing
+        # the release hashes. Rescan only if the old partition omitted
+        # files that are now needed. Known unreadable files stay skipped.
+        available = {name for name, _ in scanned} | set(document.get("skipped", []))
         for cut in cuts:
-            names = set(variant_face_files(files, cut["variant"], family))
+            names = set(variant_face_files(files, cut["variant"], family, only_cut=len(cuts) == 1))
+            if not names <= available:
+                raise ValueError("cached scans do not cover the current cuts")
             cut["faces"] = [face for (name, _), face in scanned.items() if name in names]
     else:
         cuts = [dict(cut) for cut in document["cuts"]]

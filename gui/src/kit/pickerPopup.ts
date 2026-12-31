@@ -459,16 +459,15 @@ export function mountPickerPopup(
             tag.textContent = chip.tag;
             el.appendChild(tag);
           }
-          if (!chip.disabled) {
-            el.tabIndex = -1; // pointer-driven (the row is the key target)
-            el.addEventListener("click", (e) => {
-              e.stopPropagation();
-              if (font.disabled) return;
-              props.onChip?.(font.id, chip.id);
-            });
-          } else {
-            el.setAttribute("aria-disabled", "true");
-          }
+          if (chip.disabled) el.setAttribute("aria-disabled", "true");
+          else el.tabIndex = -1; // pointer-driven (the row is the key target)
+          // Even an unavailable chip owns its hit area. Letting a click
+          // reach the row would select another edition instead.
+          el.addEventListener("click", (e) => {
+            e.stopPropagation();
+            if (chip.disabled || font.disabled) return;
+            props.onChip?.(font.id, chip.id);
+          });
           chips.appendChild(el);
         }
         row.appendChild(chips);

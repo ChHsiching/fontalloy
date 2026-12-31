@@ -1120,6 +1120,42 @@ test.describe("the serve-backed catalog", () => {
     }
   });
 
+  test("a missing edition stays disabled and cannot select a sibling by bubbling", async ({ page }) => {
+    const root = await mkdtemp(resolve(tmpdir(), "fontalloy-partial-"));
+    let service: Awaited<ReturnType<typeof startCatalogServe>> | undefined;
+    try {
+      const nf = await generateNamedFace(root, "UDEV NF Cut", "UDEVGothicNF");
+      service = await startCatalogServe([{
+        family: "UDEVGothic",
+        faces: [{ file: "UDEVGothicNF-Regular.ttf", fontPath: nf }],
+        manifestEntries: [
+          { variant: "Standard", file: "UDEVGothic.zip" },
+          { variant: "NF", file: "UDEVGothic_NF.zip", axes: { icons: "nf" } },
+        ],
+      }], { manifest: true });
+      await openOnServe(page, service.url);
+      await sweepDone(page);
+      const header = page.locator('[data-role="picker-cjk"] .kit-hd');
+      await pointerClick(page, header);
+      const row = cjkPopup(page).locator(".kit-fp").filter({
+        has: page.locator("[data-chip='UDEVGothic::NF']"),
+      });
+      const missing = row.locator("[data-chip='UDEVGothic::Standard']");
+      await expect(missing).toHaveAttribute("aria-disabled", "true");
+      await expect(missing).toContainText("不可用");
+      await pointerClick(page, missing);
+      await expect(header).toHaveAttribute("aria-expanded", "true");
+      const donor = page.locator("[data-role='font-pair'] [data-pair='donor']");
+      await expect(donor).not.toHaveText("UDEV NF Cut");
+      await pointerClick(page, row.locator(".kit-nm"));
+      await waitForFontsReady(page);
+      await expect(donor).toHaveText("UDEV NF Cut");
+    } finally {
+      await service?.dispose();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test("switching cuts evicts the prior cut's FontFaces under the family", async ({
     page,
   }) => {

@@ -399,6 +399,49 @@ class TestFamiliesDocument:
             assert cuts["Nerd Font"]["faces"] == []
             assert cuts[""]["faces"] == []
 
+    def test_newly_distinct_cuts_rescan_only_incomplete_metadata(
+        self, fontalloy_exe, catalog_dir, work_dir, tmp_path,
+    ):
+        plus = CutSpec("Plus", [FaceSpec("TestKaiPlus.ttf", "Test Kai Plus")],
+                       {"charset": "full"})
+        regular = CutSpec("Regular", [FaceSpec("TestKai.ttf", "Test Kai")])
+        site = build_picker_site(tmp_path, [FamilySpec("TestKai", [plus, regular])])
+        manifest = write_site_manifest(tmp_path / "metadata", site)
+        args = picker_args(site.release_origin, catalog_dir, work_dir, manifest)
+        with running_service(fontalloy_exe, args, cwd=tmp_path) as (client, _):
+            assert wait_for_terminal(client)["state"] == "ready"
+            old = wait_for_scanned(client, "TestKai")
+            assert [cut["variant"] for cut in old["cuts"]] == ["Plus"]
+        saved = catalog_dir / "TestKai" / "TestKai.ttf"
+        stamp = saved.stat().st_mtime_ns
+        regular.axes = {"charset": "standard"}
+        write_site_manifest(tmp_path / "metadata", site)
+        with running_service(fontalloy_exe, args, cwd=tmp_path) as (client, _):
+            assert wait_for_terminal(client)["state"] == "ready"
+            new = wait_for_scanned(client, "TestKai")
+            assert saved.stat().st_mtime_ns == stamp
+            assert [cut["display_name"] for cut in new["cuts"]] == ["Test Kai Plus", "Test Kai"]
+            for cut in new["cuts"]:
+                assert [f["file"] for f in cut["faces"]] == [cut["representative"]]
+
+    def test_missing_cut_does_not_select_its_siblings_faces(
+        self, fontalloy_exe, catalog_dir, work_dir, tmp_path,
+    ):
+        partial = build_picker_site(tmp_path, [FamilySpec("TestMono", [
+            CutSpec("NF", [FaceSpec("TestMono-NF-Regular.ttf", "Test Mono NF")],
+                    {"icons": "nf"}),
+            CutSpec("NF-CN", [], {"icons": "nf", "region": "SC", "cjk_width": "mono"}),
+        ])])
+        manifest = write_site_manifest(tmp_path / "metadata", partial)
+        args = picker_args(partial.release_origin, catalog_dir, work_dir, manifest)
+        with running_service(fontalloy_exe, args, cwd=tmp_path) as (client, _):
+            assert wait_for_terminal(client)["state"] == "ready"
+            doc = wait_for_scanned(client, "TestMono")
+            assert cut_of(doc, "NF")["faces"][0]["selected"]
+            missing = cut_of(doc, "NF-CN")
+            assert missing["faces"] == []
+            assert missing["representative"] is None and missing["display_name"] is None
+
     def test_cut_model_ports_the_variant_axes_semantics(
         self, fontalloy_exe, catalog_dir, work_dir, tmp_path
     ):

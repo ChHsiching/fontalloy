@@ -340,9 +340,13 @@ function docCuts(display: DisplayFamily): DocCut[] {
       cut.faces.length
         ? cut.faces.some((face) => face.selected !== false && face.coverage.cjk)
         : cut.has_cjk === true;
-    const variants = CJK_SLOT_FAMILIES.has(family)
-      ? [...doc.cuts].sort((a, b) => Number(supportsCjk(b)) - Number(supportsCjk(a)))
-      : doc.cuts;
+    // Once scanned, an absent edition cannot be the row's default,
+    // even if its offline preview advertised Chinese coverage.
+    const rank = (cut: CatalogFamilyDoc["cuts"][number]): number => {
+      if (doc.scanned && cut.faces.length === 0) return -1;
+      return Number(CJK_SLOT_FAMILIES.has(family) && supportsCjk(cut));
+    };
+    const variants = [...doc.cuts].sort((a, b) => rank(b) - rank(a));
     for (const cut of variants) {
       cuts.push({
         id: `${family}::${cut.variant}`,
@@ -456,15 +460,14 @@ function rowChips(
   return cuts.map((cut) => {
     const doc = docOf(cut.family);
     const synced = doc !== undefined && doc.readiness === "done";
-    const label =
-      doc?.cuts.find((docCut) => docCut.variant === cut.variant)
-        ?.display_name ?? cut.label;
+    const edition = doc?.cuts.find((docCut) => docCut.variant === cut.variant);
+    const unavailable = synced && doc.scanned && edition?.faces.length === 0;
     return {
       id: cut.id,
-      label,
+      label: edition?.display_name ?? cut.label,
       on: selectedCutId === cut.id,
-      disabled: !synced && (!downloadable || indexFailed(doc)),
-      tag: synced ? undefined : (readinessTag(doc) ?? "未收录"),
+      disabled: unavailable || (!synced && (!downloadable || indexFailed(doc))),
+      tag: unavailable ? "不可用" : synced ? undefined : (readinessTag(doc) ?? "未收录"),
     };
   });
 }
