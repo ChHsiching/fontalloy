@@ -1197,14 +1197,24 @@ test.describe("the serve-backed catalog", () => {
 
       // A failed replacement must leave the first pick usable and the
       // chip ready to retry. The failing URL is the real selected cut.
-      const failedFace = /\/catalog\/faces\/CutSwitch\/CutSwitchNF-Bold\.ttf\?v=[a-f0-9]{64}$/;
-      await page.route(failedFace, (route) => route.abort("failed"));
+      const failedFace = (url: URL) => url.pathname === "/catalog/faces/CutSwitch/CutSwitchNF-Bold.ttf" &&
+        /^[a-f0-9]{64}$/.test(url.searchParams.get("v") ?? "");
+      const attempts = new Set<string>();
+      let originalAvailable = false;
+      await page.route(failedFace, (route) => {
+        const format = new URL(route.request().url()).searchParams.get("webfont") ?? "original";
+        attempts.add(format);
+        return originalAvailable && format === "original" ? route.continue() : route.abort("failed");
+      });
       await pointerClick(page, row.locator(".kit-vchip[data-chip='CutSwitch::NF']"));
       await expect(page.locator("[data-role='message']").last()).toContainText("无法载入");
       await expect(page.locator("[data-role='font-pair'] [data-pair='base']")).toHaveText("Cut Switch Plain");
       expect(await faceInventory(page, "CutSwitch")).toEqual(["400/normal"]);
-      await page.unroute(failedFace);
+      expect([...attempts]).toEqual(["woff", "original"]);
+      attempts.clear();
+      originalAvailable = true;
 
+      // A failed WOFF alone must not hide a usable original.
       // Cut B (NF): exactly B's inventory — the 700/normal Bold, with
       // A's 400/normal face evicted, not piled on top of.
       await pointerClick(
@@ -1213,6 +1223,8 @@ test.describe("the serve-backed catalog", () => {
       );
       await waitForFontsReady(page);
       expect(await faceInventory(page, "CutSwitch")).toEqual(["700/normal"]);
+      expect(attempts.has("original")).toBe(true);
+      await page.unroute(failedFace);
     } finally {
       await disposeServe?.();
       await rm(root, { recursive: true, force: true });

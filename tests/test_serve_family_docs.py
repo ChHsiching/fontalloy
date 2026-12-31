@@ -680,6 +680,39 @@ def test_cached_collection_identifies_the_representative_face_within_the_file(tm
 class TestFaceBytes:
     """GET /catalog/faces/{family}/{file} — streamed bytes + cache truth."""
 
+    def test_catalog_webfont_retains_source_tables_and_has_a_separate_cache_key(
+        self, fontalloy_exe, site, manifest, catalog_dir, work_dir, tmp_path
+    ):
+        with running_service(
+            fontalloy_exe,
+            picker_args(site.release_origin, catalog_dir, work_dir, manifest),
+            cwd=tmp_path,
+        ) as (client, _):
+            assert wait_for_terminal(client)["state"] == "ready"
+            wait_for_scanned(client, "FakeCode")
+            url = "/catalog/faces/FakeCode/FakeCodeNerdFont-Regular.ttf"
+            raw = client.get(url)
+            packed = client.get(url + "?webfont=woff")
+            assert packed.status == 200
+            assert packed.headers["Content-Type"] == "font/woff"
+            assert packed.data[:4] == b"wOFF"
+            assert len(packed.data) < len(raw.data)
+            assert packed.headers["ETag"] != raw.headers["ETag"]
+            headers = {"If-None-Match": packed.headers["ETag"]}
+            assert client.get(url + "?webfont=woff", headers=headers).status == 304
+            assert client.get(url, headers=headers).data == raw.data
+            assert client.get(url + "?v=outdated&webfont=woff").status == 404
+            with TTFont(io.BytesIO(raw.data)) as source, TTFont(io.BytesIO(packed.data)) as decoded:
+                assert sorted(source.reader.keys()) == sorted(decoded.reader.keys())
+                for tag in source.reader.keys():
+                    original = source.getTableData(tag)
+                    restored = decoded.getTableData(tag)
+                    if tag == "head":
+                        # A new container recomputes the global checksum.
+                        assert original[:8] + original[12:] == restored[:8] + restored[12:]
+                    else:
+                        assert original == restored, tag
+
     def test_serves_the_exact_face_bytes_with_cache_headers(
         self, fontalloy_exe, site, manifest, catalog_dir, work_dir, tmp_path
     ):
@@ -1037,6 +1070,7 @@ class TestWorstFixtureTiming:
             doc = client.get("/catalog/families").json()
             elapsed = time.monotonic() - started
             assert elapsed < 1.0, f"/catalog/families took {elapsed:.2f}s cached"
+            assert any(row["family"] == "Worst" and row["scanned"] for row in doc["families"])
             started = time.monotonic()
             preview = client.get("/catalog/families/Worst/preview")
             elapsed = time.monotonic() - started

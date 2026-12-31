@@ -355,6 +355,14 @@ with tempfile.TemporaryDirectory(prefix="sidecar-smoke-") as tmp:
         assert entry is not None, doc
         faces = [len(c.get("faces", [])) for c in entry.get("cuts", [])]
         assert any(n > 0 for n in faces), f"zero-faced stub served: {entry}"
+        sample = next(cut["faces"][0] for cut in entry["cuts"] if cut["faces"])
+        href = sample["href"]
+        url = base + href + ("&" if "?" in href else "?") + "webfont=woff"
+        with urllib.request.urlopen(url, timeout=60) as response:
+            assert response.headers["Content-Type"] == "font/woff"
+            with TTFont(io.BytesIO(response.read())) as packed, TTFont(face) as original:
+                assert packed.reader["glyf"] == original.reader["glyf"]
+                assert packed.getBestCmap() == original.getBestCmap()
         err = entry.get("error")
         assert not err, f"family carried a worker error: {err}"
         print(f"SMOKE 3 OK: catalog family document landed with faces {faces} "

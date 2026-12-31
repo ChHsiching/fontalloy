@@ -1948,6 +1948,8 @@
 
 .kit-cell {
   position: relative;
+  /* Replacing a preview only changes the contents of a fixed square. */
+  contain: layout style;
   aspect-ratio: 1;
   display: flex;
   align-items: center;
@@ -2048,7 +2050,8 @@
 }
 
 .kit-cell.miss .ch {
-  opacity: 0.6;
+  /* Fade the reference ink without a separate opacity layer per cell. */
+  color: color-mix(in srgb, currentColor 60%, transparent);
 }
 
 .kit-cell.hascp {

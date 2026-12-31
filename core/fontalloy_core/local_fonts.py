@@ -31,7 +31,6 @@ reader.
 
 from __future__ import annotations
 
-import io
 import json
 import os
 import tempfile
@@ -41,8 +40,6 @@ import urllib.parse
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
-
-from fontTools.ttLib import TTFont
 
 from fontalloy_core.errors import FontAlloyError, LocalFontError
 from fontalloy_core.family_docs import (
@@ -463,22 +460,3 @@ def _stamp_of(path: Path) -> tuple[int, int] | None:
     except OSError:
         return None
     return (stat.st_mtime_ns, stat.st_size)
-
-
-def extract_face(path: Path, face_index: int) -> tuple[bytes, str]:
-    """One collection face as (standalone font bytes, content type).
-
-    The server-side successor of the frontend's ``ttc.ts`` surgery:
-    fontTools re-serializes the single face with recomputed checksums,
-    so the page receives a plain loadable TTF/OTF carrying exactly that
-    face's identity — never the collection blob (user story 8's 428 MB
-    non-transfer).
-    """
-    font = TTFont(path, fontNumber=face_index)
-    try:
-        content_type = "font/otf" if font.sfntVersion == "OTTO" else "font/ttf"
-        buffer = io.BytesIO()
-        font.save(buffer)
-    finally:
-        font.close()
-    return buffer.getvalue(), content_type

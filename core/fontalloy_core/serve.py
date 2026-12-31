@@ -106,7 +106,7 @@ from fontalloy_core.fonts_scan import (
     scan_font_dirs,
 )
 from fontalloy_core.load import aggregate_families
-from fontalloy_core.local_fonts import FONT_SUFFIXES, LocalFonts, extract_face
+from fontalloy_core.local_fonts import FONT_SUFFIXES, LocalFonts
 from fontalloy_core.precedence_api import resolve_document
 from fontalloy_core.preview_raster import PreviewBases
 from fontalloy_core.quota import WorkerRequests
@@ -148,6 +148,7 @@ FONT_CONTENT_TYPES = {
     "ttf": "font/ttf",
     "otf": "font/otf",
     "ttc": "font/collection",
+    "woff": "font/woff",
     "woff2": "font/woff2",
 }
 
@@ -1524,16 +1525,27 @@ class _ServeHandler(BaseHTTPRequestHandler):
                 etag=etag,
             )
             return
-        # One face of a collection: the extracted standalone font. The
-        # extraction itself is bounded per face (fontTools re-serializes
-        # that face only), and the immutable+ETag discipline keeps the
-        # browser from asking twice.
-        try:
-            payload, content_type = extract_face(path, face_index)
-        except Exception:
-            self._send_error(404, f"face is no longer readable: {path.name}")
+        self._web_face(path, face_index, etag, woff=query.get("webfont") == ["woff"])
+
+    def _web_face(self, path: Path, index: int, etag: str, *, woff: bool) -> None:
+        """Stream one browser face from a disposable, quota-limited worker."""
+        from fontalloy_core.preview_raster import prepare_web_face
+
+        headers = self._font_headers(f"{etag}-woff" if woff else etag)
+        if headers is None:
             return
-        self._send_font_bytes(payload, content_type, etag=etag)
+        with (
+            self.state.worker_requests.track(),
+            tempfile.TemporaryDirectory(prefix="fontalloy-web-face-") as folder,
+        ):
+            try:
+                target = prepare_web_face(path, index, Path(folder), woff=woff)
+            except FontAlloyError:
+                target = None
+            if target is None:
+                self._send_error(404, f"face is no longer readable: {path.name}")
+                return
+            self._write_streamed(target, FONT_CONTENT_TYPES[target.suffix[1:]], headers)
 
     def _graft_preview(
         self, path: Path, index: int, etag: str, query: dict[str, list[str]]
@@ -1654,6 +1666,9 @@ class _ServeHandler(BaseHTTPRequestHandler):
         if "graft" in query:
             self._graft_preview(path, 0, sha256, query)
             return
+        if query.get("webfont") == ["woff"] and path.suffix.lower() in (".ttf", ".otf"):
+            self._web_face(path, 0, sha256, woff=True)
+            return
         self._send_font_file(
             path,
             FONT_CONTENT_TYPES.get(
@@ -1744,6 +1759,12 @@ class _ServeHandler(BaseHTTPRequestHandler):
         cache keys pin them) and the ETag itself, so a matching
         ``If-None-Match`` revalidates to a 304 without reading the file.
         """
+        headers = self._font_headers(etag)
+        if headers is not None:
+            self._write_streamed(path, content_type, headers)
+
+    def _font_headers(self, etag: str | None) -> dict[str, str] | None:
+        """Handle revalidation before starting a worker or opening a large file."""
         headers = {"Cache-Control": "public, max-age=31536000, immutable"}
         if etag is not None:
             headers["ETag"] = f'"{etag}"'
@@ -1753,8 +1774,8 @@ class _ServeHandler(BaseHTTPRequestHandler):
             for name, value in {**self._cors_headers(), **headers}.items():
                 self.send_header(name, value)
             self.end_headers()
-            return
-        self._write_streamed(path, content_type, headers)
+            return None
+        return headers
 
     def _write_streamed(
         self,
@@ -1787,20 +1808,10 @@ class _ServeHandler(BaseHTTPRequestHandler):
     def _send_font_bytes(
         self, payload: bytes, content_type: str, etag: str | None = None
     ) -> None:
-        """Serve font bytes already in memory with the byte-source cache
-        discipline (an extracted collection face — the extraction had to
-        hold the face anyway; a disk-backed artifact uses
-        :meth:`_send_font_file` and streams)."""
-        headers = {"Cache-Control": "public, max-age=31536000, immutable"}
-        if etag is not None:
-            headers["ETag"] = f'"{etag}"'
-        if etag is not None and self.headers.get("If-None-Match") == f'"{etag}"':
-            self.send_response(304)
-            for name, value in {**self._cors_headers(), **headers}.items():
-                self.send_header(name, value)
-            self.end_headers()
-            return
-        self._send(200, payload, content_type, extra_headers=headers)
+        """Serve a bundled name subset with the same cache policy as a disk file."""
+        headers = self._font_headers(etag)
+        if headers is not None:
+            self._send(200, payload, content_type, extra_headers=headers)
 
 
 def _health_document(state: ServeState) -> dict[str, Any]:

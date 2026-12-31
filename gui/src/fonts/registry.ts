@@ -31,6 +31,8 @@ export function availableCssFamily(name: string): string {
 export interface CatalogFaceUrl {
   /** The serve's absolute face URL (streamed bytes, cache headers). */
   url: string;
+  /** Allow a losslessly compressed transfer of the same catalog face. */
+  preferWoff?: boolean;
   /** The face's OS/2 weight, as the family document reports it. */
   weight: number;
   style: "normal" | "italic";
@@ -43,7 +45,14 @@ type Source = CatalogFaceUrl & { failed?: boolean };
 const sources = new Map<string, Source[]>();
 
 function urlFace(family: string, source: CatalogFaceUrl): FontFace {
-  return new FontFace(family, `url(${JSON.stringify(source.url)})`, {
+  // Browsers can retain the encoded resource alongside the decoded face.
+  // Keep the original as a CSS fallback if conversion or decoding fails.
+  // A graft has its own raster settings and must never fall back to raw ink.
+  const url = new URL(source.url);
+  const packed = source.preferWoff && !url.searchParams.has("graft");
+  if (packed) url.searchParams.set("webfont", "woff");
+  const fallback = packed ? `, url(${JSON.stringify(source.url)})` : "";
+  return new FontFace(family, `url(${JSON.stringify(url.href)})${fallback}`, {
     weight: String(source.weight),
     style: source.style,
   });

@@ -549,6 +549,7 @@ export function ensureCatalogRegistered(
     cssKey,
     winners.map((face) => ({
       url: `${client.baseUrl}${face.href}`,
+      preferWoff: true,
       weight: face.weight,
       style: face.italic ? ("italic" as const) : ("normal" as const),
     })),

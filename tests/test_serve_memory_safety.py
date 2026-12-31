@@ -76,42 +76,21 @@ HOLD_ENV = "FONTALLOY_TEST_SCAN_HOLD_SECONDS"
 #: parent; the parent only ever reads small JSON.
 PARENT_RSS_BUDGET_MB = 128
 
-#: Every module attribute a face parse goes through. Counting these
-#: counts every fontTools face open the serve's scan paths can make.
-_PARSE_REFS = (
-    "fontTools.ttLib.TTFont",
-    "fontalloy_core.load.TTFont",
-    "fontalloy_core.family_docs.TTFont",
-    "fontalloy_core.placeholder.TTFont",
-    "fontalloy_core.systemfonts.TTFont",
-    "fontalloy_core.local_fonts.TTFont",
-)
-
-
 @pytest.fixture
 def parse_counter(monkeypatch) -> list[str]:
-    """Every face construction the SERVE PROCESS performs, via a
-    counting wrapper that still delegates to the real fontTools."""
+    """Count every file open, including aliases imported before the test."""
+    from fontTools.ttLib import TTFont
+
     calls: list[str] = []
+    original = TTFont.__init__
 
-    def counting(*args: Any, **kwargs: Any):
-        first = args[0] if args else kwargs.get("file", "?")
-        calls.append(str(first))
-        return _real_ttfont(*args, **kwargs)
+    def counting(self, *args: Any, **kwargs: Any):
+        source = args[0] if args else kwargs.get("file")
+        if source is not None:  # FontBuilder also constructs empty fixtures.
+            calls.append(str(source))
+        original(self, *args, **kwargs)
 
-    import fontTools.ttLib
-    from fontalloy_core import (
-        family_docs,
-        load as load_mod,
-        local_fonts,
-        placeholder,
-        systemfonts,
-    )
-
-    _real_ttfont = fontTools.ttLib.TTFont
-    monkeypatch.setattr(fontTools.ttLib, "TTFont", counting)
-    for module in (load_mod, family_docs, placeholder, systemfonts, local_fonts):
-        monkeypatch.setattr(module, "TTFont", counting)
+    monkeypatch.setattr(TTFont, "__init__", counting)
     return calls
 
 
@@ -495,6 +474,40 @@ class TestScanPathsNeverParseInServe:
         assert len(document["families"]) == 1
         assert document["families"][0]["family"] == "MemLocal"
         assert parse_counter == []
+
+    def test_serving_a_collection_member_never_parses_in_the_caller(
+        self, tmp_path, parse_counter
+    ):
+        """A scan alone does not exercise a browser's lazy face request."""
+        from threading import Thread
+
+        from conftest import synth_ttc
+        from fontalloy_core.serve import ServeOptions, ServeState, _ServeHTTPServer
+        from test_cli_serve import ServeClient
+
+        path = tmp_path / "Pair.ttc"
+        synth_ttc(path, faces=[
+            {"family": "Pair", "weight": 400, "codepoints": (0x41,)},
+            {"family": "Pair", "weight": 700, "codepoints": (0x42,), "subfamily": "Bold"},
+        ])
+        options = ServeOptions(work_dir=tmp_path / "jobs", port=0)
+        state = ServeState(options, 0, tmp_path)
+        doc = state.local_fonts.scan_document({"paths": [str(path)]})
+        faces = doc["families"][0]["cuts"][0]["faces"]
+        bold = next(face for face in faces if face["weight"] == 700)
+        parse_counter.clear()
+        with _ServeHTTPServer(options, state) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                client = ServeClient(state.port)
+                response = client.get(bold["href"])
+                assert response.status == 200
+                assert response.data.startswith(b"\x00\x01\x00\x00")
+                assert parse_counter == []
+            finally:
+                server.shutdown()
+                thread.join(timeout=10)
 
     @pytest.mark.parametrize("step", ["TTFont", "_style_identity"])
     def test_directory_worker_does_not_label_a_quota_failure_as_a_corrupt_font(

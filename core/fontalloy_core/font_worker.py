@@ -63,6 +63,10 @@ def main(argv: list[str]) -> int:
             _scan_local_files(job)
         elif command == "measure-preview":
             _measure_preview(job)
+        elif command == "web-face":
+            from fontalloy_core.preview_raster import write_web_face
+
+            write_web_face(job)
         elif command == "preview-raster":
             from fontalloy_core.preview_raster import write_preview
 

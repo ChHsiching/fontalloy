@@ -224,6 +224,37 @@ def write_preview(job: dict[str, Any]) -> None:
 _lock = Lock()
 
 
+def write_web_face(job: dict[str, Any]) -> None:
+    """Extract one TTC member or losslessly pack a catalog face for CSS.
+
+    Copy encoded tables without decompiling the outlines. WOFF compresses
+    each table independently, keeping hinting and layout programs intact.
+    """
+    with TTFont(
+        job["path"], fontNumber=job["index"], lazy=True,
+        recalcBBoxes=False, recalcTimestamp=False,
+    ) as font:
+        font.flavor = "woff" if job["woff"] else None
+        suffix = font.flavor or ("otf" if font.sfntVersion == "OTTO" else "ttf")
+        font.save(Path(job["out"]) / f"face.{suffix}", reorderTables=False)
+
+
+def prepare_web_face(path: Path, index: int, folder: Path, *, woff: bool) -> Path | None:
+    """The service only handles paths. A failed worker cannot publish partial data."""
+    with _lock:
+        result = run_worker({
+            "command": "web-face", "path": str(path), "index": index,
+            "woff": woff, "out": str(folder),
+        })
+    if result.returncode != 0:
+        return None
+    for suffix in ("woff",) if woff else ("ttf", "otf"):
+        target = folder / f"face.{suffix}"
+        if target.is_file():
+            return target
+    return None
+
+
 def prepare_preview(
     path: Path, index: int, profile: str, chars: list[int], out: Path,
     *, size: PreviewSize | None = None, base: PreviewSource | None = None,
