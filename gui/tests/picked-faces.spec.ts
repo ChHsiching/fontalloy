@@ -425,15 +425,20 @@ test.describe("preview and output use the same picked faces", () => {
     await page.keyboard.press("Escape");
     await pointerClick(page, page.locator(".kit-modebar .kit-mseg button[data-value='scene']"));
     const source = page.locator('.kit-term [data-cp~="U+0052"][data-winner="base"]').first();
-    const samples = await source.evaluate(async (glyph, encoded) => {
-      const bytes = Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0));
-      const face = await new FontFace("StaticOptical", bytes).load();
+    const samples = await source.evaluate(async (glyph, { savedBytes, sourceBytes }) => {
+      const decode = (encoded: string) => Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0));
+      const face = await new FontFace("StaticOptical", decode(savedBytes)).load();
+      // Paired previews can be static instances. Only the original variable
+      // font can prove that the display-size axis really changes this glyph.
+      const original = await new FontFace("VariableOptical", decode(sourceBytes)).load();
       document.fonts.add(face);
+      document.fonts.add(original);
       const probe = document.createElement("div");
       probe.style.cssText = "position:fixed;visibility:hidden;white-space:nowrap";
       const preview = glyph.cloneNode(true) as HTMLElement;
       preview.textContent = "R";
       const control = preview.cloneNode(true) as HTMLElement;
+      control.style.fontFamily = "VariableOptical";
       control.style.fontVariationSettings = '"opsz" 48';
       const output = preview.cloneNode(true) as HTMLElement;
       output.style.fontFamily = "StaticOptical";
@@ -453,8 +458,12 @@ test.describe("preview and output use the same picked faces", () => {
       } finally {
         probe.remove();
         document.fonts.delete(face);
+        document.fonts.delete(original);
       }
-    }, (await readFile(saved[0]!)).toString("base64"));
+    }, {
+      savedBytes: (await readFile(saved[0]!)).toString("base64"),
+      sourceBytes: (await readFile(variable)).toString("base64"),
+    });
     for (const { size, preview, output, control } of samples) {
       expect(control, "display instance").toBeCloseTo(size * 0.8, 1);
       expect(output, "static instance").toBeCloseTo(size * 0.6, 1);
