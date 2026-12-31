@@ -1,5 +1,8 @@
 import { test, expect, type Page } from "@playwright/test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { cp, mkdtemp, readFile, rm } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { createServer, type Server } from "node:http";
@@ -9,10 +12,12 @@ import {
   fixtureFontPaths,
   pointerClick,
   waitForFontsReady,
+  watchCatalogTitle,
 } from "./helpers";
 import { generateNamedFace, generateWeightedFace, scanMeta, spawnServeOverFonts } from "./serve";
 import {
   buildServeCatalogSite,
+  buildFetchedLayoutSite,
   type ServeCatalogSite,
   type SiteFamilySpec,
 } from "./catalog-serve-site";
@@ -127,7 +132,10 @@ const faceInventory = (page: Page, cssFamily: string): Promise<string[]> =>
         ? name.slice(1, -1)
         : name;
     return [...document.fonts]
-      .filter((face) => normalize(face.family) === family)
+      .filter((face) => {
+        const key = normalize(face.family);
+        return key === family || key.startsWith(family + " FA");
+      })
       .map((face) => `${face.weight}/${face.style}`)
       .sort();
   }, cssFamily);
@@ -304,12 +312,15 @@ async function serveOverSite(
   site: ServeCatalogSite,
   origin: GatingOrigin,
   env?: Record<string, string>,
+  scope: "choose" | "full" = "full",
 ): Promise<{ url: string; dispose: () => Promise<void> }> {
   const spawned = await spawnServeOverFonts(
     site.catalogDir,
     [
       "--catalog-release-origin",
       origin.baseUrl,
+      "--catalog-scope",
+      scope,
       "--catalog-dir",
       site.catalogDir,
       ...(site.manifestPath !== null
@@ -558,7 +569,7 @@ test.describe("the serve-backed catalog", () => {
     // document fetch, which a millisecond loopback round trip wins).
     origin.holdDocument();
     origin.holdAllZips();
-    const serve = await serveOverSite(site, origin, SLOW_SYNC.env);
+    const serve = await serveOverSite(site, origin, SLOW_SYNC.env, "choose");
     try {
       await openOnServe(page, serve.url);
 
@@ -779,7 +790,7 @@ test.describe("the serve-backed catalog", () => {
       );
       expect(banned, `page-side byte fetches: ${banned.join(", ")}`).toEqual([]);
       const previews = requests.filter((requested) =>
-        /\/catalog\/families\/[^/]+\/preview$/.test(requested),
+        /\/catalog\/families\/[^/]+\/preview\?v=[a-f0-9]{64}$/.test(requested),
       );
       expect(previews.length).toBeGreaterThan(0);
     } finally {
@@ -831,7 +842,87 @@ test.describe("the serve-backed catalog", () => {
     }
   });
 
-  test("a failed family lands the serve's verbatim error in the footer; others stay pickable", async ({
+  test("the completed count excludes indexing and unusable families", async ({ page }) => {
+    const { url, dispose } = await startCatalogServe(FAMILY_SPECS.slice(0, 2));
+    let indexing = true;
+    try {
+      // Keep one archive fully synced but hold its document at the
+      // indexing stage, then supply a worker failure for that family.
+      await page.route(url + "/catalog/families", async route => {
+        const response = await route.fetch();
+        const body = await response.json();
+        for (const doc of body.families) {
+          if (doc.family !== "AlloySerif" || doc.readiness !== "done") continue;
+          doc.readiness = indexing ? "indexing" : "failed";
+          doc.error = indexing ? null : "No usable faces in this family";
+          if (indexing) body.scanning = true;
+        }
+        await route.fulfill({ response, json: body });
+      });
+      await openOnServe(page, url);
+      await expect(familyStatus(page, "AlloySans")).toHaveText("已完成", { timeout: 30_000 });
+      await expect(familyStatus(page, "AlloySerif")).toHaveText("索引中", { timeout: 30_000 });
+      await expect(catalogTotal(page)).toHaveText("2");
+      await expect.soft(catalogDone(page)).toHaveText("1");
+      indexing = false;
+      await sweepDone(page);
+      await expect(screen(page)).toBeHidden();
+      await expect(familyStatus(page, "AlloySerif")).toHaveText("索引失败");
+      await expect(screen(page)).toContainText("部分字体索引失败");
+      await expect(catalogDone(page)).toHaveText("1");
+      await expect(screen(page).locator(".catalog-ready")).not.toHaveClass(/\bon\b/);
+      await pointerClick(page, page.locator('[data-role="picker-en"] .kit-hd'));
+      await expect(pickerNote(page)).toContainText("AlloySerif 索引失败");
+      await expect(pickerNote(page)).not.toContainText("网络");
+    } finally {
+      await dispose();
+    }
+  });
+
+  test("replacing a catalog family releases prior and superseded faces", async ({ page }) => {
+    const { url, dispose } = await startCatalogServe(FAMILY_SPECS.slice(0, 2));
+    const gate = new Gate();
+    try {
+      const nameA = await parsedDisplayName(url, FONT_A);
+      const nameB = await parsedDisplayName(url, FONT_B);
+      await openOnServe(page, url);
+      await sweepDone(page);
+      const header = page.locator('[data-role="picker-en"] .kit-hd');
+      const pick = async (name: string) => {
+        await pointerClick(page, header);
+        await pointerClick(page, catalogRow(page, name));
+        await expect(enPopup(page)).toBeHidden();
+      };
+
+      // The first pick is still decoding when a different row wins.
+      const urlB = "**/catalog/faces/AlloySerif/**";
+      await page.route(urlB, async route => {
+        await gate.held;
+        await route.continue();
+      });
+      const requested = page.waitForRequest(urlB, { timeout: 15_000 });
+      await pick(nameB);
+      await requested;
+      await pick(nameA);
+      await expect(header.locator("b")).toHaveText(nameA);
+      gate.release();
+      await waitForFontsReady(page);
+      await expect(header.locator("b")).toHaveText(nameA);
+      expect.soft(await faceInventory(page, "AlloySerif")).toEqual([]);
+      expect(await faceInventory(page, "AlloySans")).toEqual(["400/normal"]);
+
+      // A normal replacement must also release all of the old family.
+      await pick(nameB);
+      await expect(header.locator("b")).toHaveText(nameB);
+      expect(await faceInventory(page, "AlloySans")).toEqual([]);
+      expect(await faceInventory(page, "AlloySerif")).toEqual(["400/normal"]);
+    } finally {
+      gate.release();
+      await dispose();
+    }
+  });
+
+  test("a failed family gets a plain retry message and others stay pickable", async ({
     page,
   }) => {
     const { url, dispose } = await startCatalogServe(
@@ -845,10 +936,11 @@ test.describe("the serve-backed catalog", () => {
       await sweepDone(page);
       await expect(screen(page)).toBeHidden();
 
-      // The serve's own error string, VERBATIM, in the picker footer.
+      // A failed release remains diagnosable through the API.
       await pointerClick(page, page.locator('[data-role="picker-en"] .kit-hd'));
       await expect(pickerNote(page)).toContainText("AlloyMono");
-      await expect(pickerNote(page)).toContainText("1 of 3");
+      await expect(pickerNote(page)).toContainText("1/3");
+      await expect(pickerNote(page)).not.toContainText("sha256");
 
       // The failed family's row states itself and stays disabled; the
       // healthy families are pickable rows. The failed family was
@@ -858,7 +950,7 @@ test.describe("the serve-backed catalog", () => {
         .locator(".kit-fp[aria-disabled='true']")
         .filter({ hasText: "AlloyMono" });
       await expect(mono).toHaveCount(1);
-      await expect(mono.locator(".kit-fp-note")).toContainText("同步失败");
+      await expect(mono.locator(".kit-fp-note")).toContainText("下载失败");
       const sans = enPopup(page)
         .locator(".kit-fp:not([aria-disabled='true'])")
         .filter({ hasText: await parsedDisplayName(url, FONT_A) });
@@ -869,7 +961,7 @@ test.describe("the serve-backed catalog", () => {
     }
   });
 
-  test("an unreachable release origin: verbatim error, no blocking, local fonts unaffected", async ({
+  test("an unreachable release origin leaves a plain message and local fonts working", async ({
     page,
   }) => {
     const { url, dispose } = await startCatalogServe(FAMILY_SPECS, {
@@ -881,7 +973,8 @@ test.describe("the serve-backed catalog", () => {
       await expect(screen(page)).toBeHidden();
 
       await pointerClick(page, page.locator('[data-role="picker-en"] .kit-hd'));
-      await expect(pickerNote(page)).toContainText("catalog release document");
+      await expect(pickerNote(page)).toContainText("仍可加载本地字体");
+      await expect(pickerNote(page)).not.toContainText("file://");
       await expect(catalogRow(page, "AlloySans")).toHaveCount(0);
 
       // Local files work exactly as before the catalog existed.
@@ -892,6 +985,67 @@ test.describe("the serve-backed catalog", () => {
       await expect(enPopup(page).locator(".kit-fp")).toHaveCount(1);
     } finally {
       await dispose();
+    }
+  });
+
+  test("offline browsing uses the bundled previews and a retry enables the same row", async ({ page }) => {
+    const subsets = new Set<string>();
+    page.on("request", request => {
+      const url = new URL(request.url());
+      if (url.pathname === "/catalog/families/Offline/preview") subsets.add(url.href);
+    });
+    const site = await buildFetchedLayoutSite([{
+      family: "Offline",
+      faces: [{ file: "Offline-Regular.ttf", fontPath: FONT_A }],
+      entries: [{ variant: "", file: "Offline.zip", faces: ["Offline-Regular.ttf"] }],
+    }]);
+    const origin = resolve(site.root, "delayed-origin");
+    let dispose: (() => Promise<void>) | undefined;
+    try {
+      await promisify(execFile)(process.env.FONTALLOY_PYTHON ?? "python", [
+        fileURLToPath(new URL("../../scripts/build-preview-pack.py", import.meta.url)),
+        "--manifest", site.manifestPath, "--fonts-dir", site.fontsDir,
+        "--out", resolve(site.root, "catalog-previews.zip"),
+      ]);
+      const service = await spawnServeOverFonts(site.fontsDir, [
+        "--catalog-release-origin", pathToFileURL(origin).href,
+        "--catalog-dir", site.catalogDir, "--catalog-scope", "on-demand",
+        "--manifest", site.manifestPath,
+      ]);
+      dispose = service.dispose;
+      const url = await service.url;
+      const name = await parsedDisplayName(url, FONT_A);
+      await openOnServe(page, url);
+      await sweepDone(page);
+      await pointerClick(page, page.locator('[data-role="picker-en"] .kit-hd'));
+      const row = catalogRow(page, name);
+      await expect(row).toBeVisible();
+      await expect(row).toHaveAttribute("aria-disabled", "true");
+      await expect(row).toContainText("暂不可下载");
+      await expect.poll(() => page.evaluate(() =>
+        [...document.fonts].find((face) => face.family.includes("fa-cat-Offline"))?.status
+      )).toBe("loaded");
+      expect(subsets.size).toBe(1);
+      await expect(pickerNote(page)).toContainText("仍可加载本地字体");
+      await cp(fileURLToPath(site.originUri), origin, { recursive: true });
+      await pointerClick(page, enPopup(page).getByRole("button", { name: "重试连接字体目录" }));
+      await expect(row).not.toHaveAttribute("aria-disabled", "true");
+      await expect(row).toContainText("未下载");
+      await pointerClick(page, row);
+      await expect(page.locator("[data-role='font-pair'] [data-pair='base']"))
+        .toHaveText(name, { timeout: 30_000 });
+      // The downloaded subset now owns the row. Keep only one lazy face
+      // under its CSS name, even when the bundled version loaded first.
+      await pointerClick(page, page.locator('[data-role="picker-en"] .kit-hd'));
+      await expect(row).toBeVisible();
+      await expect.poll(() => subsets.size).toBe(2);
+      await expect.poll(() => page.evaluate(() =>
+        [...document.fonts].filter(face => face.family.includes("fa-cat-Offline"))
+          .map(face => face.status)
+      )).toEqual(["loaded"]);
+    } finally {
+      await dispose?.();
+      await rm(site.root, { recursive: true, force: true });
     }
   });
 
@@ -962,6 +1116,42 @@ test.describe("the serve-backed catalog", () => {
       ).toHaveText("UDEV Plain");
     } finally {
       await disposeServe?.();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a missing edition stays disabled and cannot select a sibling by bubbling", async ({ page }) => {
+    const root = await mkdtemp(resolve(tmpdir(), "fontalloy-partial-"));
+    let service: Awaited<ReturnType<typeof startCatalogServe>> | undefined;
+    try {
+      const nf = await generateNamedFace(root, "UDEV NF Cut", "UDEVGothicNF");
+      service = await startCatalogServe([{
+        family: "UDEVGothic",
+        faces: [{ file: "UDEVGothicNF-Regular.ttf", fontPath: nf }],
+        manifestEntries: [
+          { variant: "Standard", file: "UDEVGothic.zip" },
+          { variant: "NF", file: "UDEVGothic_NF.zip", axes: { icons: "nf" } },
+        ],
+      }], { manifest: true });
+      await openOnServe(page, service.url);
+      await sweepDone(page);
+      const header = page.locator('[data-role="picker-cjk"] .kit-hd');
+      await pointerClick(page, header);
+      const row = cjkPopup(page).locator(".kit-fp").filter({
+        has: page.locator("[data-chip='UDEVGothic::NF']"),
+      });
+      const missing = row.locator("[data-chip='UDEVGothic::Standard']");
+      await expect(missing).toHaveAttribute("aria-disabled", "true");
+      await expect(missing).toContainText("不可用");
+      await pointerClick(page, missing);
+      await expect(header).toHaveAttribute("aria-expanded", "true");
+      const donor = page.locator("[data-role='font-pair'] [data-pair='donor']");
+      await expect(donor).not.toHaveText("UDEV NF Cut");
+      await pointerClick(page, row.locator(".kit-nm"));
+      await waitForFontsReady(page);
+      await expect(donor).toHaveText("UDEV NF Cut");
+    } finally {
+      await service?.dispose();
       await rm(root, { recursive: true, force: true });
     }
   });
@@ -1041,6 +1231,26 @@ test.describe("the serve-backed catalog", () => {
       await waitForFontsReady(page);
       expect(await faceInventory(page, "CutSwitch")).toEqual(["400/normal"]);
 
+      // A failed replacement must leave the first pick usable and the
+      // chip ready to retry. The failing URL is the real selected cut.
+      const failedFace = (url: URL) => url.pathname === "/catalog/faces/CutSwitch/CutSwitchNF-Bold.ttf" &&
+        /^[a-f0-9]{64}$/.test(url.searchParams.get("v") ?? "");
+      const attempts = new Set<string>();
+      let originalAvailable = false;
+      await page.route(failedFace, (route) => {
+        const format = new URL(route.request().url()).searchParams.get("webfont") ?? "original";
+        attempts.add(format);
+        return originalAvailable && format === "original" ? route.continue() : route.abort("failed");
+      });
+      await pointerClick(page, row.locator(".kit-vchip[data-chip='CutSwitch::NF']"));
+      await expect(page.locator("[data-role='message']").last()).toContainText("无法载入");
+      await expect(page.locator("[data-role='font-pair'] [data-pair='base']")).toHaveText("Cut Switch Plain");
+      expect(await faceInventory(page, "CutSwitch")).toEqual(["400/normal"]);
+      expect([...attempts]).toEqual(["woff", "original"]);
+      attempts.clear();
+      originalAvailable = true;
+
+      // A failed WOFF alone must not hide a usable original.
       // Cut B (NF): exactly B's inventory — the 700/normal Bold, with
       // A's 400/normal face evicted, not piled on top of.
       await pointerClick(
@@ -1049,10 +1259,36 @@ test.describe("the serve-backed catalog", () => {
       );
       await waitForFontsReady(page);
       expect(await faceInventory(page, "CutSwitch")).toEqual(["700/normal"]);
+      expect(attempts.has("original")).toBe(true);
+      await page.unroute(failedFace);
     } finally {
       await disposeServe?.();
       await rm(root, { recursive: true, force: true });
     }
+  });
+
+  test("a desktop service that exits after announcing its URL releases the startup screen", async ({
+    page,
+  }) => {
+    const url = "http://127.0.0.1:17777";
+    await page.route(url + "/health", (route) => route.abort("connectionrefused"));
+    await page.addInitScript((address) => {
+      Object.assign(window, {
+        __TAURI_INTERNALS__: {
+          invoke: async (cmd: string) => {
+            if (cmd === "serve_url") return address;
+            throw new Error(`unexpected native call: ${cmd}`);
+          },
+        },
+      });
+    }, url);
+    const attempted = page.waitForEvent("requestfailed", (req) => req.url() === url + "/health");
+    await page.goto("/");
+    await attempted;
+    await expect(screen(page)).toBeHidden({ timeout: 5_000 });
+    await pointerClick(page, page.locator('[data-role="picker-en"] .kit-hd'));
+    await expect(pickerNote(page)).toContainText("字体服务未能启动");
+    await expect(pickerNote(page)).not.toContainText("仍可加载本地字体");
   });
 
   test("a sidecar that never comes up: the honest timeout state, screen closed, footer carries the reason", async ({
@@ -1092,17 +1328,19 @@ test.describe("the serve-backed catalog", () => {
     await expect(screen(page)).toBeVisible({ timeout: 10_000 });
     await expect(screen(page)).toHaveAttribute("aria-label", "正在启动字体服务");
     await expect(screen(page).locator(".catalog-bar")).toBeVisible();
+    const titles = await watchCatalogTitle(screen(page));
 
     // The null lands: never stuck on 正在启动字体服务 — the screen
     // closes and the workspace stays alive underneath.
     await expect(screen(page)).toBeHidden({ timeout: 15_000 });
+    expect(await titles()).toEqual(["正在启动字体服务"]);
     await expect(page.locator(".workspace-rail")).toBeVisible();
 
     // The failure surface is the existing picker footer branch: the
     // shared copy, verbatim (no new dialog variant).
     await pointerClick(page, page.locator('[data-role="picker-en"] .kit-hd'));
     await expect(pickerNote(page)).toContainText("字体服务未能启动");
-    await expect(pickerNote(page)).toContainText("本地字体不受影响");
+    await expect(pickerNote(page)).toContainText("暂时无法加载或合成字体");
     await expect(screen(page)).toBeHidden();
   });
 

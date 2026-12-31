@@ -32,7 +32,7 @@ from fontTools.pens.boundsPen import BoundsPen
 from fontTools.ttLib import TTFont, newTable
 from fontTools.ttLib.tables.ttProgram import Program
 
-from conftest import BASE_CODEPOINTS, synth_font
+from conftest import BASE_CODEPOINTS, synth_font, synth_placeholder_font
 from fontalloy_core import build
 from fontalloy_core.recipe import load_recipe
 
@@ -291,6 +291,18 @@ class TestNonHanDonor:
     glyphs carry the upem scale s0 alone (still transform-only). Under
     the auto default this is exactly the grid school's no-Han behavior
     (no optical term exists to compare, so no error either)."""
+
+    def test_rejected_han_placeholders_cannot_rescale_symbols(self, tmp_path: Path):
+        base = synth_font(tmp_path / "base.ttf", family="Latin", codepoints=BASE_CODEPOINTS)
+        donor = synth_placeholder_font(
+            tmp_path / "donor.ttf", family="Symbols", codepoints=(0x2603,),
+            placeholder_codepoints=(0x4E00, 0x4E01),
+        )
+        result = build(_write_recipe(tmp_path, base, donor), tmp_path / "out.ttf")
+        with TTFont(result.font_path) as out:
+            cmap = out.getBestCmap()
+            assert 0x4E00 not in cmap
+            assert _bounds(out, cmap[0x2603]) == (40, 0, 560, 300)
 
     def test_a_symbols_donor_lands_at_the_upem_scale_only(
         self, tmp_path: Path, synth_font_factory
@@ -974,8 +986,9 @@ class TestLineHeightInheritance:
         result = build(recipe, tmp_path / "out.ttf")
 
         out, base_font = TTFont(result.font_path), TTFont(base)
+        assert base_font["OS/2"].usWinAscent == 900
         assert out["OS/2"].usWinAscent == 1006
-        assert out["OS/2"].usWinDescent == 300  # ink never dips below 0
+        assert out["OS/2"].usWinDescent == base_font["OS/2"].usWinDescent == 300
 
     def test_uswin_descent_grows_for_below_baseline_ink(
         self, tmp_path: Path, synth_font_factory

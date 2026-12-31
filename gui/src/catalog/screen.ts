@@ -37,11 +37,16 @@ import { sep } from "../kit/icons";
  * serve actually syncs).
  */
 
-const STATUS_TEXT: Record<CatalogFamilyProgress["state"], string> = {
+type ProgressStage = CatalogFamilyProgress["state"] | "indexing" | "unusable";
+
+const STATUS_TEXT: Record<ProgressStage, string> = {
   pending: "等待下载",
+  queued: "排队中",
   downloading: "下载中",
   extracting: "解压中",
   verifying: "校验中",
+  indexing: "索引中",
+  unusable: "索引失败",
   done: "已完成",
   failed: "下载失败",
 };
@@ -51,7 +56,7 @@ const STATUS_TEXT: Record<CatalogFamilyProgress["state"], string> = {
  *  `下载中 12.3 MiB` (it didn't). Never a motionless verb over running
  *  bytes. */
 function statusText(entry: {
-  state: CatalogFamilyProgress["state"] | typeof SEED_STATUS;
+  state: ProgressStage | typeof SEED_STATUS;
   downloaded?: number;
   total?: number;
 }): string {
@@ -87,6 +92,12 @@ interface RowParts {
   error: HTMLElement | null;
 }
 
+function catalogSize(bytes: number): string {
+  return bytes >= 1e9
+    ? `${(bytes / 1e9).toFixed(1)} GB`
+    : `${Math.ceil(bytes / 1e6)} MB`;
+}
+
 export function mountCatalogScreen(): void {
   const screen = document.createElement("div");
   screen.className = "catalog-screen";
@@ -106,10 +117,10 @@ export function mountCatalogScreen(): void {
         <div class="catalog-choice-cards">
           <button class="catalog-choice-card" type="button" data-choice="full">
             <span class="catalog-choice-name">下载全部字体</span>
-            <span class="catalog-choice-note">下载后完全离线可用</span>
+            <span class="catalog-choice-note">下载后可离线使用</span>
           </button>
           <button class="catalog-choice-card" type="button" data-choice="on-demand">
-            <span class="catalog-choice-name">按需使用</span>
+            <span class="catalog-choice-name">按需下载</span>
             <span class="catalog-choice-note">暂不下载，使用时再下载所选字体</span>
           </button>
         </div>
@@ -119,7 +130,7 @@ export function mountCatalogScreen(): void {
       <div class="catalog-list"></div>
       <div class="catalog-actions">
         <button class="catalog-start" type="button" hidden>开始使用</button>
-        <button class="catalog-skip" type="button">跳过，稍后再说</button>
+        <button class="catalog-skip" type="button">跳过下载</button>
       </div>
     </div>
   `;
@@ -147,6 +158,9 @@ export function mountCatalogScreen(): void {
   const choice = screen.querySelector<HTMLElement>(
     "[data-role='catalog-choice']",
   )!;
+  const fullNote = choice.querySelector<HTMLElement>(
+    "[data-choice='full'] .catalog-choice-note",
+  )!;
   const choiceError = screen.querySelector<HTMLElement>(
     "[data-role='catalog-choice-error']",
   )!;
@@ -160,8 +174,8 @@ export function mountCatalogScreen(): void {
   // ADR-0010: the two-entry choice. An undecided scope owns the panel
   // until the user picks — "full" hands it to the progress story on the
   // next poll; "on-demand" settles ready on its own, so the screen
-  // closes immediately (the listing is already live). The skip stays
-  // available either way (decide later — the next launch asks again).
+  // closes immediately. Skipping also persists on-demand so a person
+  // who only uses local files never has to answer this again.
   for (const button of choiceButtons) {
     button.addEventListener("click", () => {
       const mode = button.dataset.choice as "full" | "on-demand";
@@ -172,7 +186,7 @@ export function mountCatalogScreen(): void {
           if (mode === "on-demand") skipCatalogScreen();
         })
         .catch(() => {
-          choiceError.textContent = "未能记录选择，请检查网络连接后重试。";
+          choiceError.textContent = "未能保存选择，请重试。";
           choiceError.hidden = false;
           for (const other of choiceButtons) other.disabled = false;
         });
@@ -182,6 +196,10 @@ export function mountCatalogScreen(): void {
   /** Whether a USER click closed the screen (the serve's settle did not). */
   let userDismissed = false;
   skip.addEventListener("click", () => {
+    if (!choice.hidden) {
+      choiceButtons.find((button) => button.dataset.choice === "on-demand")?.click();
+      return;
+    }
     userDismissed = true;
     skipCatalogScreen();
   });
@@ -215,6 +233,7 @@ export function mountCatalogScreen(): void {
     return { row, status, error: null };
   };
 
+  let showingIntro = false;
   const render = (): void => {
     const { catalog } = store.get();
     // True only on the render that STARTS the exit fade without a user
@@ -231,9 +250,15 @@ export function mountCatalogScreen(): void {
       outTimer = setTimeout(() => {
         screen.classList.remove("out");
         screen.hidden = true;
+        if (showingIntro) render();
       }, 180);
       autoClosed = !userDismissed;
     }
+
+    // Fade the startup or scope screen as it was. Neither an on-demand
+    // choice nor a failed connection starts a download. Keep updating a
+    // real sync through its final frame and refresh hidden rows on exit.
+    if (!catalog.screen && !screen.hidden && showingIntro) return;
 
     // The connecting variant: the sidecar window owns the panel before
     // any status sample exists. Its label is its own — the download
@@ -247,12 +272,17 @@ export function mountCatalogScreen(): void {
       catalog.screen &&
       catalog.status === "bootstrapping" &&
       catalog.scope === null;
+    showingIntro = connecting || choosing;
     if (connecting) {
       screen.setAttribute("aria-label", "正在启动字体服务");
       titleA.textContent = "正在启动字体服务";
       titleSep.hidden = true;
       titleB.hidden = true;
     } else if (choosing) {
+      const { archiveBytes, installedBytes } = catalog;
+      fullNote.textContent = archiveBytes && installedBytes
+        ? `下载约 ${catalogSize(archiveBytes)}，占用约 ${catalogSize(installedBytes)}`
+        : "下载后可离线使用";
       screen.setAttribute("aria-label", "首次使用：选择字体目录的下载方式");
       titleA.textContent = "首次使用";
       titleSep.hidden = false;
@@ -271,7 +301,7 @@ export function mountCatalogScreen(): void {
     for (const el of [bar, counter, list]) {
       el.style.display = choosing ? "none" : "";
     }
-    if (choosing) readyTag.hidden = true;
+    readyTag.hidden = choosing;
 
     // Is the status families list authoritative? The `document` key
     // decides; against a serve predating it (undefined) the fallback
@@ -292,40 +322,24 @@ export function mountCatalogScreen(): void {
       list.replaceChildren();
     }
 
+    // The sync tracks archives. The rows, counter and ready message
+    // must agree on which families are actually usable (ADR-0007).
+    const docs = new Map(catalog.documents.map(doc => [doc.family, doc]));
+    const stage = (entry: CatalogFamilyProgress): ProgressStage => {
+      if (entry.state !== "done") return entry.state;
+      const ready = docs.get(entry.family)?.readiness;
+      if (ready === "failed") return "unusable";
+      return ready === "done" ? "done" : "indexing";
+    };
     const entries: Array<{
       family: string;
-      state: CatalogFamilyProgress["state"] | typeof SEED_STATUS;
-      error: string | null;
+      state: ProgressStage | typeof SEED_STATUS;
+      error?: string | null;
       downloaded?: number;
       total?: number;
     }> = loaded
-      ? catalog.progress.map((family) => ({
-          family: family.family,
-          state: family.state,
-          error: family.error ?? null,
-          // The byte fields MUST ride along — the row text's 下载中 n%
-          // reads them (round 5: stripping them here left the dialog's
-          // rows bare while the picker showed live percents).
-          ...(family.downloaded !== undefined
-            ? { downloaded: family.downloaded }
-            : {}),
-          ...(family.total !== undefined ? { total: family.total } : {}),
-        }))
-      : SEED_FAMILIES.map((family) => ({
-          family,
-          state: SEED_STATUS,
-          error: null,
-        }));
-
-    // The doc side of the story (ADR-0010's honest readiness): a
-    // done-sync family whose document is still being indexed renders
-    // 索引中 — the row owns the state word the user is actually
-    // waiting on, never a premature 已完成.
-    const docReadiness = new Map(
-      catalog.documents.map((doc) => [doc.family, doc.readiness] as const),
-    );
-    const docIndexing = (family: string): boolean =>
-      docReadiness.get(family) === "indexing";
+      ? catalog.progress.map(entry => ({ ...entry, state: stage(entry) }))
+      : SEED_FAMILIES.map(family => ({ family, state: SEED_STATUS }));
 
     const present = new Set<string>();
     for (const entry of entries) {
@@ -336,26 +350,17 @@ export function mountCatalogScreen(): void {
         rows.set(entry.family, parts);
         list.appendChild(parts.row);
       }
-      const display =
-        entry.state === "done" && docIndexing(entry.family)
-          ? "indexing"
-          : entry.state;
-      parts.row.dataset.status = display;
-      parts.status.textContent =
-        display === "indexing"
-          ? "索引中"
-          : entry.state === SEED_STATUS
-            ? SEED_TEXT
-            : statusText(entry);
-      // Failures state the serve's own reason inline — nothing lives in
-      // hover-only tooltips (ADR-0004).
-      if (entry.state === "failed" && entry.error) {
+      const unusable = entry.state === "unusable";
+      parts.row.dataset.status = unusable ? "failed" : entry.state;
+      parts.status.textContent = statusText(entry);
+
+      if (unusable || (entry.state === "failed" && entry.error)) {
         if (parts.error === null) {
           parts.error = document.createElement("span");
           parts.error.className = "catalog-family-error";
           parts.row.appendChild(parts.error);
         }
-        parts.error.textContent = entry.error;
+        parts.error.textContent = unusable ? "请重新打开应用后重试。" : "请检查网络连接后重试。";
       } else if (parts.error !== null) {
         parts.error.remove();
         parts.error = null;
@@ -379,27 +384,12 @@ export function mountCatalogScreen(): void {
     const matActive =
       mat !== undefined && mat.phase !== "done" && mat.phase !== "failed";
 
-    // The indexing tail (r31v4): the bar keeps advancing through it
-    // (each family's 索引 step is its fifth advance), the rows carry
-    // 索引中 with their spinners. `complete` (the CTA, the ready tag,
-    // the close) waits for it.
-    const docsKnown = catalog.documents.length > 0;
-    const indexingCount = entries.filter(
-      (entry) => entry.state === "done" && docIndexing(entry.family),
-    ).length;
-
-    // The counters and the bar read the display rows (seed count until
-    // the document lands, then the authoritative N).
-    const doneCount = loaded
-      ? catalog.progress.filter((family) => family.state === "done").length
-      : 0;
+    const indexing = entries.some(entry => entry.state === "indexing");
+    const doneCount = entries.filter(entry => entry.state === "done").length;
     done.textContent = String(doneCount);
     total.textContent = String(entries.length);
-    // Completion is USABLE, not synced: every family done, the
-    // materializer settled, AND the documents' indexing tail drained
-    // (docs known — an unfetched document set never counts as done).
-    const complete =
-      allDone && !matActive && docsKnown && indexingCount === 0;
+    const complete = allDone && !matActive && doneCount === entries.length &&
+      catalog.status !== "unavailable";
     // The auto-close handoff (issue #17 review trail, the residual
     // "closed itself, then nothing" path): when the serve's settle —
     // never a user click — closes a COMPLETED screen, the workspace
@@ -423,13 +413,13 @@ export function mountCatalogScreen(): void {
     // The terminal title: the head names the STAGE the panel is in —
     // never a "downloading" claim over an indexing or materializer
     // tail. While the choice owns the panel its own title stands.
-    titleB.textContent = choosing
-      ? "选择字体目录的下载方式"
-      : complete
-        ? "字体目录已就绪"
-        : allDone && indexingCount > 0
-          ? "正在构建字体索引"
-          : "正在下载字体目录";
+    if (choosing) titleB.textContent = "选择字体目录的下载方式";
+    else if (complete) titleB.textContent = "字体目录已就绪";
+    else if (!allDone) titleB.textContent = "正在下载字体目录";
+    else if (indexing) titleB.textContent = "正在构建字体索引";
+    else if (entries.some(entry => entry.state === "unusable")) {
+      titleB.textContent = "部分字体索引失败";
+    } else titleB.textContent = "正在整理字体目录";
     // The terminal actions: completion swaps in the start CTA (same
     // close path) and hides the dismiss copy. The dismiss copy itself
     // names what it does ON EACH STAGE (r31v4: "跳过，稍后再说" read
@@ -438,7 +428,7 @@ export function mountCatalogScreen(): void {
     // the panel while the sync keeps running in the serve.
     start.hidden = !complete;
     skip.hidden = complete;
-    skip.textContent = choosing ? "稍后再选" : "后台继续下载";
+    skip.textContent = choosing ? "跳过下载，按需使用" : connecting ? "先使用本地字体" : "后台继续下载";
     bar.classList.toggle("complete", complete);
     // Indeterminate while nothing is countable yet — the sidecar window
     // or the ultra-early document fetch of a true first start.
@@ -474,12 +464,12 @@ export function mountCatalogScreen(): void {
           return STAGE_EXTRACT;
         case "verifying":
           return STAGE_VERIFY;
+        case "indexing":
+          return STAGE_INDEXING;
         case "failed":
-          return 1;
+        case "unusable":
         case "done":
-          return docIndexing(entry.family) || !docsKnown
-            ? STAGE_INDEXING
-            : 1;
+          return 1;
         default:
           return 0;
       }

@@ -31,8 +31,9 @@ from pathlib import Path
 import pytest
 from fontTools.ttLib import TTCollection, TTFont
 
-from conftest import BASE_CODEPOINTS, synth_font, synth_ttc
-from fontalloy_core import BuildError, build
+from conftest import BASE_CODEPOINTS, synth_ttc
+from fontalloy_core import BuildError, RecipeError, build
+from fontalloy_core.recipe import parse_recipe
 
 #: The pre-union bytes of the subset-case build (see the pin test): the
 #: fixture fonts are deterministic (pinned head timestamps), so the
@@ -113,6 +114,52 @@ def _faces_by_slot(path: Path) -> dict[tuple[int, bool], TTFont]:
         (face["OS/2"].usWeightClass, bool(face["OS/2"].fsSelection & 0x01)): face
         for face in TTCollection(path).fonts
     }
+
+
+def test_progress_tracks_each_slot_before_finishing_the_collection(
+    tmp_path, union_base, extending_donor
+):
+    recipe = _recipe(
+        tmp_path,
+        f"base: {union_base.name}\ndonors: [{extending_donor.name}]\noutput: {{format: ttc}}\n",
+    )
+    events = []
+    build(recipe, tmp_path / "out.ttc", progress=lambda stage, facts: events.append((stage, facts)))
+    stages = [stage for stage, facts in events if stage in ("grafting", "rewriting")]
+    assert stages == ["grafting"] * 4 + ["rewriting"]
+    slots = [facts for stage, facts in events if stage == "grafting"]
+    assert [facts["slot"] for facts in slots] == [1, 2, 3, 4]
+    assert all(facts["slots"] == 4 and facts["codepoints"] > 0 for facts in slots)
+
+
+@pytest.mark.parametrize("mode,expected", [("base", {400, 700}), ("donor", {300, 400, 600})])
+def test_weight_mode_selects_one_side(
+    tmp_path, union_base, extending_donor, mode, expected
+):
+    recipe = _recipe(
+        tmp_path,
+        f"base: {union_base.name}\ndonors: [{extending_donor.name}]\n"
+        f"weight_mode: {mode}\noutput: {{format: ttc}}\n",
+    )
+    result = build(recipe, tmp_path / "out.ttc")
+    faces = _faces_by_slot(result.font_path)
+    assert set(faces) == {(weight, False) for weight in expected}
+    for face in faces.values():
+        assert set(BASE_CODEPOINTS) | {0x4E2D} <= set(face.getBestCmap())
+
+
+@pytest.mark.parametrize("fields", [
+    {"weight_mode": "invalid"},
+    {"weight_mode": "donor", "weights": [{"weight": 400}]},
+    {"base": {"faces": []}},
+    {"base": {"faces": [{"path": "a.ttf"}]}},
+    {"base": {"faces": [{"path": "a.ttf", "face": -1}]}},
+    {"base": {"faces": [{"path": "a.ttf", "face": 0}] * 2}},
+    {"base": {"path": "a.ttf", "faces": [{"path": "a.ttf", "face": 0}]}},
+])
+def test_reject_ambiguous_selection(tmp_path, fields):
+    with pytest.raises(RecipeError):
+        parse_recipe({"base": "a.ttf", "donors": ["b.ttf"], **fields}, tmp_path)
 
 
 class TestUnionSlots:
@@ -477,6 +524,26 @@ class TestUnionBoundaries:
         skipped = report["output"]["skipped_faces"]
         assert [entry["subfamily"] for entry in skipped] == ["Book"]
         assert {slot["weight"] for slot in report["weights"]} == {400, 600}
+
+
+def test_intermediate_weights_have_distinct_installable_names(tmp_path):
+    # JetBrains Mono uses 200 / 300, Maple Mono NF CN uses 250 / 275.
+    # Naming each borrow after the nearest hundred hides installed faces.
+    base = synth_ttc(tmp_path / "latin.ttc", faces=[
+        dict(family="Latin", weight=w, subfamily=style, codepoints=BASE_CODEPOINTS)
+        for w, style in [(200, "ExtraLight"), (300, "Light"), (400, "Regular")]
+    ])
+    donor = synth_ttc(tmp_path / "chinese.ttc", faces=[
+        dict(family="Han", weight=w, subfamily=style, codepoints=(0x4E2D,))
+        for w, style in [(250, "Thin"), (275, "ExtraLight")]
+    ])
+    recipe = _recipe(tmp_path, f"base: {base.name}\ndonors: [{donor.name}]\noutput: {{format: ttc}}")
+    result = build(recipe, tmp_path / "weights.ttc")
+    with TTCollection(result.font_path) as collection:
+        assert [f["OS/2"].usWeightClass for f in collection.fonts] == [200, 250, 275, 300, 400]
+        for name_id in (3, 4, 6):
+            names = [f["name"].getDebugName(name_id) for f in collection.fonts]
+            assert len(set(names)) == len(names), names
 
 
 class TestSubsetByteIdentity:

@@ -26,7 +26,6 @@ const NOTES_SHOTS = resolve(
   dirname(fileURLToPath(import.meta.url)),
   "..",
   "..",
-  "..",
   "fontalloy-notes",
   "round9-shots",
 );
@@ -189,18 +188,11 @@ test.describe("round-9 rule × visibility shots", () => {
       await page.locator(`.charmap-grid .kit-cell[data-cp='${cp}']`).click();
       const popup = page.locator("[data-char-popup]");
       await expect(popup, `the popup opens at ${cp}`).toBeVisible();
-      const donor = popup.locator("[data-role='char-donor']");
-      const base = popup.locator("[data-role='char-base']");
-      const side = (await donor.isVisible())
-        ? donor
-        : await base.isVisible()
-          ? base
-          : null;
-      expect(
-        side,
-        `a working side switch shows for ${cp} (popup: ${await popup.textContent()})`,
-      ).not.toBeNull();
-      await side!.click();
+      await expect(popup).not.toContainText("不含该字形");
+      const side = popup.locator("[data-role='char-donor']:visible, [data-role='char-base']:visible");
+      await expect(side, `exactly one side switch resolves for ${cp}`).toHaveCount(1);
+      await expect(side).toBeEnabled();
+      await side.click();
       await page.keyboard.press("Escape");
       await expect(popup).toBeHidden();
     }

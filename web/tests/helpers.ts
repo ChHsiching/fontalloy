@@ -43,7 +43,7 @@ export function collectJsErrors(page: Page, sink: string[]): ErrorGate {
     if (allowed.some((entry) => entry.pattern.test(text) || entry.pattern.test(composite))) {
       return; // declared benign (kept out of the sink, still justified above)
     }
-    sink.push(text);
+    sink.push(source ? composite : text);
   });
   return {
     allow(pattern, reason) {

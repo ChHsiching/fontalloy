@@ -11,6 +11,7 @@ import {
   findBlockOf,
   findGroupCategory,
   groupCategoryId,
+  isVisibleCodepoint,
   nthCodepoint,
   pageCountFor,
   type UnicodeBlock,
@@ -18,6 +19,10 @@ import {
 import { newRule, parseCodepointInput, type EditorRule } from "../precedence/model";
 import {
   deeperWinner,
+  glyphStyle,
+  previewPicks,
+  precedenceError,
+  precedenceVersion,
   documentFor,
   liveDocument,
   lookupEntry,
@@ -29,6 +34,7 @@ import {
   canUndoSelection,
   clearSelectionUndo,
   extendSelection,
+  hasRuleState,
   mutateRules,
   undoSelection,
   undoRules,
@@ -37,11 +43,11 @@ import {
 import { cssFamily } from "../kit/pickerPopup";
 import { fontDisplayName } from "../fonts/registry";
 import { isIconCodepoint } from "../unicode/universe";
-import { inIntervals, intersectIntervals, type CpIntervals } from "../unicode/intervalMath";
+import { inIntervals, intersectIntervals, intervalIndex, intervalPage, subtractIntervals, type CpIntervals } from "../unicode/intervalMath";
 import { mountCharPopup, type CharPopupFacts } from "../kit/charPopup";
 import { mountRangePopup } from "../kit/rangePopup";
 import { mountCategoryChips, type CategoryChips } from "../kit/categoryChips";
-import { mountActionBar, type ActionBar, type FontSide } from "../kit/actionBar";
+import { mountActionBar, type ActionBar, type ActionBarProps, type FontSide } from "../kit/actionBar";
 import { mountMessageStack, type MessageStack } from "../kit/messages";
 import { mountCharGrid, type CharGrid, type GridCellData } from "../kit/grid";
 import type { IconName } from "../kit/icons";
@@ -108,7 +114,7 @@ function codepointRule(cp: number): EditorRule | undefined {
 
 /** Upsert a codepoint rule (the popup's side buttons). */
 function applyCodepointSide(cp: number, side: FontSide): void {
-  const picks = pickRefs();
+  const picks = previewPicks();
   const wanted = side === "base" ? "base" : "donor-0";
   if (!picks.refs.includes(wanted)) return;
   // Prototype semantics (setOv): pressing the side the character
@@ -224,7 +230,10 @@ function applyBatchRule(fonts: string[]): void {
 let messageStack: MessageStack | null = null;
 
 function messages(): MessageStack {
-  messageStack ??= mountMessageStack();
+  if (!messageStack) {
+    messageStack = mountMessageStack();
+    store.subscribe(messageStack.refresh);
+  }
   return messageStack;
 }
 
@@ -240,6 +249,16 @@ export function appMessages(): MessageStack {
 
 /** Comma-grouped plain number (报告-style, en-US grouping). */
 const plainNum = (n: number): string => n.toLocaleString("en-US");
+
+// Only hold the picks and the rule snapshot for the life of the card,
+// never the two coverage documents used to compute its counts.
+function assignmentActive(rules: readonly EditorRule[]): () => boolean {
+  const { base, donor } = pickRefs();
+  return () => {
+    const pair = pickRefs();
+    return pair.base === base && pair.donor === donor && hasRuleState(rules);
+  };
+}
 
 /**
  * Announce one block/group assignment (round 9, owner item 3; the
@@ -262,8 +281,9 @@ function announceAssignment(
 ): void {
   const before = liveDocument();
   if (before === null) return; // no resolve: the segments are no-ops anyway
+  const isActive = assignmentActive(nextRules);
   void documentFor(nextRules).then((after) => {
-    if (after === null) return;
+    if (after === null || !isActive()) return;
     // Sweep the assigned intervals (a group assignment sweeps every
     // block interval of the group); both sides answer from compressed
     // runs, so this is a one-off walk, never a render path.
@@ -273,6 +293,9 @@ function announceAssignment(
     for (const block of blocks) {
       for (const [start, end] of blockRanges(block)) {
         for (let cp = start; cp <= end; cp++) {
+          // The rule still covers the full range (including SPACE).
+          // Report the same browsable characters as the grid and status bar.
+          if (!isVisibleCodepoint(cp)) continue;
           const was = lookupEntry(before, cp);
           const now = lookupEntry(after, cp);
           if (was === null || now === null) continue; // neither pick covers
@@ -298,6 +321,7 @@ function announceAssignment(
     const sideWord = side === "base" ? "英文" : "中文";
     if (reverted) {
       messages().push({
+        isActive,
         icon: "undo",
         title: `${scope}恢复默认`,
         stats: [{ value: plainNum(switched), label: "恢复" }],
@@ -306,6 +330,7 @@ function announceAssignment(
       return;
     }
     messages().push({
+      isActive,
       icon: ineffective > 0 ? "warn" : "check",
       title: `${scope}用${sideWord}字体`,
       stats: [
@@ -414,27 +439,14 @@ function blockAssignment(block: UnicodeBlock): FontSide | "" {
  */
 function sweepDefaultSide(
   block: UnicodeBlock,
-  base: CpIntervals | null,
-  donor: CpIntervals | null,
+  base: CpIntervals,
+  fills: CpIntervals,
 ): FontSide | "" | null {
-  if (base === null && donor === null) return null;
-  // Interval arithmetic over the picks' run-length coverage (ticket
-  // #36), intersected with the block's CURATED ranges (round 7): a
-  // disjoint block's hull overlaps neighboring icon sub-blocks, and
-  // their codepoints must not vote here.
-  let side: FontSide | "" | null = null;
-  for (const [blockStart, blockEnd] of blockRanges(block)) {
-    const range: readonly [number, number] = [blockStart, blockEnd];
-    const hasBase =
-      base !== null && intersectIntervals([range], base).length > 0;
-    const hasDonor =
-      donor !== null && intersectIntervals([range], donor).length > 0;
-    if (!hasBase && !hasDonor) continue;
-    const current: FontSide = hasBase ? "base" : "donor";
-    if (side === null) side = current;
-    else if (side !== current) return "";
-  }
-  return side;
+  const ranges = blockRanges(block);
+  const baseWins = intersectIntervals(ranges, base).length > 0;
+  const donorWins = intersectIntervals(ranges, fills).length > 0;
+  if (baseWins && donorWins) return "";
+  return baseWins ? "base" : donorWins ? "donor" : null;
 }
 
 let defaultSidesMemo: {
@@ -444,15 +456,15 @@ let defaultSidesMemo: {
 
 /** The default side per block id, memoized on the pick pair. */
 function defaultSideMap(picks: PickRefs): Map<string, FontSide | "" | null> {
-  const key = `${picks.base?.cssFamily ?? ""}|${picks.donor?.cssFamily ?? ""}`;
+  const key = `${picks.base?.cssFamily ?? ""}|${picks.donor?.cssFamily ?? ""}|${precedenceVersion()}`;
   if (defaultSidesMemo && defaultSidesMemo.key === key) {
     return defaultSidesMemo.sides;
   }
-  const base = picks.base?.intervals ?? null;
-  const donor = picks.donor?.intervals ?? null;
+  const base = picks.base?.intervals ?? [];
+  const fills = subtractIntervals(picks.donor?.intervals ?? [], base);
   const sides = new Map<string, FontSide | "" | null>();
   for (const block of ALL_BLOCKS) {
-    sides.set(block.id, sweepDefaultSide(block, base, donor));
+    sides.set(block.id, sweepDefaultSide(block, base, fills));
   }
   defaultSidesMemo = { key, sides };
   return sides;
@@ -472,16 +484,8 @@ function effectiveBlockSide(
   return defaultSideMap(picks).get(block.id) ?? "";
 }
 
-/**
- * The side every block of a group with a clear default carries ("" when
- * they disagree). Prototype parity for the boot frames: its per-block
- * static defaults made every group render a pressed 全部用… chip
- * whenever its blocks agreed — so a MIXED block (both fonts hold parts
- * of it; no single default side) abstains rather than vetoing the
- * whole group, exactly like a neutral block (nothing covered). Explicit
- * assignments still vote, and two blocks explicitly assigned to
- * opposite sides keep the group unpressed.
- */
+/** A mixed block rules out a common default. Empty blocks have no vote.
+ * An explicit preference still displays even where a fallback is required. */
 function effectiveGroupSide(
   blocks: readonly UnicodeBlock[],
   picks: PickRefs,
@@ -495,7 +499,8 @@ function effectiveGroupSide(
       continue;
     }
     const def = defaultSideMap(picks).get(block.id);
-    if (def === null || def === undefined || def === "") continue;
+    if (def === null || def === undefined) continue;
+    if (def === "") return "";
     if (side === "") side = def;
     else if (side !== def) return "";
   }
@@ -518,7 +523,7 @@ function assignBlocks(
 ): void {
   const ref = sideRef(side);
   if (ref === null) return;
-  const picks = pickRefs();
+  const picks = previewPicks();
   const fonts = sideRuleFonts(side);
   const exact = new Set(
     blocks.flatMap((block) =>
@@ -563,6 +568,33 @@ function classificationOf(cp: number): string | undefined {
   return `${group.name} \u00B7 ${block.name}`;
 }
 
+// A cold scan can take long enough to open a detail. Show the same
+// provisional source as the grid until the service resolves ownership.
+function pendingFamily(picks: PickRefs): (cp: number) => string | undefined {
+  const sources = [picks.base, picks.donor].flatMap((font) =>
+    font ? [{
+      intervals: font.intervals,
+      family: `${cssFamily(font.cssFamily)}, "Segoe UI", "Microsoft YaHei", monospace`,
+    }] : [],
+  );
+  return (cp) => sources.find((font) => inIntervals(font.intervals, cp))?.family;
+}
+
+// Treat a suspected placeholder as missing, but show the pick's own
+// shape in both the grid and its detail. Join order breaks ties.
+function placeholderFamilyOf(cp: number, picks: PickRefs): string | null {
+  for (const font of [picks.base, picks.donor]) {
+    if (font && inIntervals(font.placeholderIntervals ?? [], cp)) {
+      return cssFamily(font.cssFamily);
+    }
+  }
+  return null;
+}
+
+function faceLabel(face: { weight: number; italic: boolean }): string {
+  return `${face.weight} ${face.italic ? "斜体" : "常规"}`;
+}
+
 /**
  * The character popup facts (the kit's CharPopup renders them
  * verbatim): the 44px glyph in the winning font, the `U+XXXX` code,
@@ -575,22 +607,39 @@ function classificationOf(cp: number): string | undefined {
  */
 function charFacts(cp: number): CharPopupFacts {
   const ch = String.fromCodePoint(cp);
-  const picks = pickRefs();
+  const picks = previewPicks();
   const effective = picks.refs.length > 0;
   const doc = effective ? liveDocument() : null;
   const entry = doc !== null ? lookupEntry(doc, cp) : null;
   const classification = classificationOf(cp);
 
-  if (entry === null) {
-    const missingCopy =
-      cp >= 0xe000 && cp <= 0xf8ff
-        ? "这是一个 Nerd Font 图标字符，位于专用区编码。合成时保留包含它的字体的图标。"
-        : "两个字体均不含该字形";
+  if (doc === null) {
+    const glyphFamily = pendingFamily(picks)(cp);
     return {
-      glyph: ch,
+      glyph: !glyphFamily && isIconCodepoint(cp) ? "" : ch,
+      glyphFamily,
+      code: formatCp(cp),
+      classification,
+      from: !effective ? "请先选择字体" : precedenceError()
+        ? "无法读取字形，请重新选择字体。"
+        : "正在读取字形…",
+      showBase: false,
+      showDonor: false,
+      showReset: false,
+    };
+  }
+  if (entry === null) {
+    const icon = isIconCodepoint(cp);
+    const placeholder = placeholderFamilyOf(cp, picks);
+    const missingCopy = icon
+      ? "这是一个 Nerd Font 图标字符，位于专用区编码。合成时保留包含它的字体的图标。"
+      : picks.refs.length > 1 ? "两个字体均不含该字形" : "此字体不含该字形";
+    return {
+      glyph: icon && placeholder === null ? "" : ch,
+      ...(placeholder !== null ? { glyphFamily: placeholder } : {}),
       missing: true,
       code: formatCp(cp),
-      from: effective ? missingCopy : "",
+      from: missingCopy,
       ...(classification !== undefined ? { classification } : {}),
       showBase: false,
       showDonor: false,
@@ -598,6 +647,18 @@ function charFacts(cp: number): CharPopupFacts {
     };
   }
   const winnerFont = refFont(entry.winner, picks);
+  // The output slot can borrow another weight or style (ADR-0006).
+  // Read both from the resolved preview, including for a lone TTC.
+  const preview = doc.preview;
+  const source = preview?.faces[entry.winner];
+  let face: string | undefined;
+  if (preview && source) {
+    const target = faceLabel(preview);
+    const actual = faceLabel(source);
+    face = target === actual
+      ? `预览字重 ${target}`
+      : `预览字重 ${target}，借用 ${actual}字形`;
+  }
   // The ineffective-assignment reason (round 7, owner item 1): a rule
   // DECLARED a side whose font lacks this codepoint — absence never
   // overrides, so the winner is the font that actually covers it. The
@@ -652,6 +713,7 @@ function charFacts(cp: number): CharPopupFacts {
 
   return {
     glyph: ch,
+    glyphStyle: glyphStyle(doc, entry, cp, "grid"),
     glyphFamily: winnerFont
       ? `${cssFamily(winnerFont.cssFamily)},${winnerTail}`
       : undefined,
@@ -659,6 +721,7 @@ function charFacts(cp: number): CharPopupFacts {
     // Round 9 (owner item 2): the 来自 line reads the font's OWN name
     // table, verbatim — never the metadata family id.
     from: `来自 ${winnerFont ? fontDisplayName(winnerFont) : ""}`,
+    face,
     ...(classification !== undefined ? { classification } : {}),
     note,
     showBase,
@@ -765,6 +828,18 @@ let activeGrid: CharGrid | null = null;
  */
 let livePageSize = CELLS_PER_PAGE;
 
+// Missing cells can be selected for review only. Never carry such a
+// selection or its undo stack across the boundary to an editable view.
+function navigate(categoryId: string, page = 1, selectedCodepoint: number | null = null): void {
+  const switchScope = (store.get().categoryId === MISSING_CATEGORY_ID) !==
+    (categoryId === MISSING_CATEGORY_ID);
+  if (switchScope) clearSelectionUndo();
+  store.set({
+    categoryId, page, selectedCodepoint,
+    ...(switchScope ? { selection: [], selectionAnchor: null } : {}),
+  });
+}
+
 /**
  * Locate a typed codepoint (hex form or a single character): jump to its
  * category page, set the details cursor on it, and scroll it into view.
@@ -774,28 +849,51 @@ let livePageSize = CELLS_PER_PAGE;
  */
 export function locateQuery(raw: string): void {
   const text = raw.trim();
-  const cp =
-    parseCodepointInput(text) ??
-    ([...text].length === 1 ? text.codePointAt(0) ?? null : null);
+  // A single letter or digit is the literal glyph, including A–F and 0–9.
+  const cp = [...text].length === 1 ? text.codePointAt(0)! : parseCodepointInput(text);
   if (cp === null) return;
-  const block = ALL_BLOCKS.find((b) => cp >= b.start && cp <= b.end);
-  let categoryId = ALL_CATEGORY_ID;
-  let page = 1;
-  if (block) categoryId = block.id;
+  const categoryId = findBlockOf(cp)?.id ?? ALL_CATEGORY_ID;
   const index = codepointIndex(categoryId, cp);
   if (index === null) return; // not browsable here — silent no-op
-  page = Math.floor(index / livePageSize) + 1;
-  store.set({ categoryId, page, selectedCodepoint: cp });
-  // Bring the cell into view (prototype parity: locate scrolls to it).
-  window.setTimeout(() => {
-    const cell = activeGrid?.cellAt(String.fromCodePoint(cp));
-    if (cell && cell.isConnected) cell.scrollIntoView({ block: "center" });
-  }, 60);
+  navigate(categoryId, Math.floor(index / livePageSize) + 1, cp);
+  window.requestAnimationFrame(() => revealCursor(cp));
+}
+
+function revealCursor(cp: number): void {
+  if (store.get().selectedCodepoint !== cp) return;
+  const cell = activeGrid?.cellAt(String.fromCodePoint(cp));
+  if (!cell?.isConnected || !activeGrid) return;
+  const wrap = activeGrid.el;
+  wrap.style.paddingBottom = "";
+  cell.scrollIntoView({ block: "center" });
+
+  // A tall stack of import messages can cover every visible row.
+  // Keep it on the other side of the located cell when space permits.
+  const box = cell.getBoundingClientRect();
+  const frame = wrap.getBoundingClientRect();
+  wrap.dataset.cursorSide = box.left + box.right < frame.left + frame.right ? "left" : "right";
+
+  // The task panel has a fixed corner. Scroll above it or the cards
+  // beside it, leaving room for the last row to clear them as well.
+  const layers = document.querySelectorAll(".kit-msgs:not(:empty), [data-kit-dock]:not([hidden])");
+  let bottom = box.bottom;
+  for (const layer of layers) {
+    const rect = layer.getBoundingClientRect();
+    if (box.right > rect.left && box.left < rect.right && box.top < rect.bottom) {
+      bottom = Math.min(bottom, rect.top - 8);
+    }
+  }
+  const shift = Math.min(box.bottom - bottom, box.top - frame.top - 4);
+  if (shift <= 0) return;
+  if (wrap.scrollTop + shift > wrap.scrollHeight - wrap.clientHeight) {
+    wrap.style.paddingBottom = `${Math.ceil(frame.bottom - bottom)}px`;
+  }
+  wrap.scrollTop += shift;
 }
 
 /* ------------------------------ mount ------------------------------- */
 
-export function mountCharmap(root: HTMLElement): void {
+export function mountCharmap(root: HTMLElement): HTMLElement {
   // The message stack (round 8, owner item 2) mounts with the first
   // charmap and stays for the page's life (a fixed, body-level layer —
   // later stage remounts reuse the same one).
@@ -848,7 +946,36 @@ export function mountCharmap(root: HTMLElement): void {
   });
   const charPopup = mountCharPopup();
   const grid: CharGrid = mountCharGrid(gridHost);
+  // A resize can move the selected character to a new row or page.
+  // Its automatic centering dispatches a scroll event on the next frame.
+  // Dismiss only when the grid has moved away from that position.
+  let detailScrollTop = 0;
+  let layoutFrame = 0;
+  function followLayout(cp: number): void {
+    if (store.get().selectedCodepoint !== cp) return;
+    revealCursor(cp);
+    refreshDetail(cp);
+    detailScrollTop = grid.el.scrollTop;
+  }
+  window.addEventListener("resize", () => {
+    // A height-only change can hide the cell without changing columns.
+    const cp = store.get().selectedCodepoint;
+    if (cp === null || !charPopup.isOpen()) return;
+    cancelAnimationFrame(layoutFrame);
+    layoutFrame = requestAnimationFrame(() => {
+      layoutFrame = 0;
+      followLayout(cp);
+    });
+  });
+  grid.el.addEventListener("scroll", () => {
+    if (!layoutFrame && charPopup.isOpen() && grid.el.scrollTop !== detailScrollTop) charPopup.close();
+  });
   activeGrid = grid;
+
+  function refreshDetail(cp: number): void {
+    if (!charPopup.isOpen()) return;
+    charPopup.refresh(charFacts(cp), grid.cellAt(String.fromCodePoint(cp)));
+  }
 
   /**
    * The page-fill discipline (round 5): pages hold as many full ROWS as
@@ -856,12 +983,26 @@ export function mountCharmap(root: HTMLElement): void {
    * the live column count. When the columns change (first layout, a
    * window resize), the current page re-renders at the new boundaries.
    */
-  const onGridColumns = (columns: number): void => {
+  const onGridColumns = (columns: number, cursor?: string): void => {
     if (columns <= 0) return;
     const next = Math.max(columns, Math.floor(CELLS_PER_PAGE / columns) * columns);
-    if (next === livePageSize) return;
+    const changed = next !== livePageSize;
     livePageSize = next;
-    render();
+    const { categoryId, page, selectedCodepoint } = store.get();
+    if (selectedCodepoint !== null && cursor?.codePointAt(0) === selectedCodepoint) {
+      const index = indexInView(categoryId, selectedCodepoint);
+      if (index !== null) {
+        // The grid replaces its rows just after this callback. Center them
+        // before the next resize can measure the cursor on an old row.
+        queueMicrotask(() => followLayout(selectedCodepoint));
+        const target = Math.floor(index / next) + 1;
+        if (target !== page) {
+          store.set({ page: target });
+          return;
+        }
+      }
+    }
+    if (changed) render();
   };
 
   /** Leave 多选 mode: the selection, its anchor, and its undo stack go. */
@@ -877,11 +1018,8 @@ export function mountCharmap(root: HTMLElement): void {
    * pointer-down toggles the cell into the selection (the drag paints
    * in the toggled direction — additive when the cell was unselected,
    * subtractive otherwise); shift extends from the anchor instead.
-   * Missing cells never join a selection. Outside the mode a plain
-   * pointer-down sets the cursor and opens the char popup AT the cell —
-   * a synchronous store patch re-renders the grid (replacing the cell
-   * node) before the compatibility click lands, so the popup opens at
-   * pointer-down time, not click time. */
+   * Outside this mode a plain pointer-down sets the cursor and opens
+   * the character popup at the original pointer target. */
   let painting = false;
 
   const cellCodepoint = (target: EventTarget | null): number | null => {
@@ -914,9 +1052,8 @@ export function mountCharmap(root: HTMLElement): void {
     // makes the browser drop the held-button state; in 多选 mode the
     // prototype does preventDefault and we follow it there.
     if (!multiMode) {
-      // Position the popup against the LIVE cell first — the store
-      // patch below re-renders the grid synchronously and would detach
-      // the node (its rect then reads as zero).
+      // Anchor the popup before changing the selection.
+      detailScrollTop = grid.el.scrollTop;
       charPopup.openAt(cellEl, charFacts(cp));
       store.set({ selectedCodepoint: cp });
       return;
@@ -959,6 +1096,12 @@ export function mountCharmap(root: HTMLElement): void {
   window.addEventListener("pointerup", stopPaint);
   window.addEventListener("pointercancel", stopPaint);
 
+  function indexInView(categoryId: string, cp: number): number | null {
+    return categoryId === MISSING_CATEGORY_ID
+      ? intervalIndex(missingCodepoints().intervals, cp)
+      : codepointIndex(categoryId, cp);
+  }
+
   /** Shift-extend the selection from the anchor to `cp`, in the current
    *  category's enumeration (the aggregate view skips the surrogate gap).
    *  Without an anchor in this category the click starts a fresh one. */
@@ -966,17 +1109,18 @@ export function mountCharmap(root: HTMLElement): void {
     const { selectionAnchor, categoryId } = store.get();
     const anchorIndex =
       selectionAnchor !== null
-        ? codepointIndex(categoryId, selectionAnchor)
+        ? indexInView(categoryId, selectionAnchor)
         : null;
-    const cpIndex = codepointIndex(categoryId, cp);
+    const cpIndex = indexInView(categoryId, cp);
     if (selectionAnchor === null || anchorIndex === null || cpIndex === null) {
       beginSelectionGesture([cp], cp);
       return;
     }
     const lo = Math.min(anchorIndex, cpIndex);
     const hi = Math.max(anchorIndex, cpIndex);
-    const range: number[] = [];
-    for (let n = lo; n <= hi; n++) range.push(nthCodepoint(categoryId, n));
+    const range = categoryId === MISSING_CATEGORY_ID
+      ? intervalPage(missingCodepoints().intervals, lo, hi - lo + 1)
+      : Array.from({ length: hi - lo + 1 }, (_, i) => nthCodepoint(categoryId, lo + i));
     beginSelectionGesture(range, selectionAnchor);
   }
 
@@ -984,41 +1128,58 @@ export function mountCharmap(root: HTMLElement): void {
    *  jump to its category page and set the cursor. */
   const locate = locateQuery;
 
+  let lastGridInputs: unknown[] = [];
   const render = (): void => {
+    if (!root.isConnected) {
+      lastGridInputs = [];
+      painting = false;
+      if (charPopup.isOpen()) charPopup.close();
+      rangePopup.close();
+      return;
+    }
     const {
       categoryId,
       page,
       selectedCodepoint,
       selection,
-      fonts,
     } = store.get();
+    const { base, donor } = pickRefs();
     const missing = missingCodepoints();
+    if (categoryId === MISSING_CATEGORY_ID && missing.count === 0) {
+      // The chip disappears when the last pick has been unloaded.
+      navigate(ALL_CATEGORY_ID);
+      return;
+    }
     const last =
       categoryId === MISSING_CATEGORY_ID
-        ? Math.max(1, Math.ceil(missing.length / livePageSize))
+        ? Math.max(1, Math.ceil(missing.count / livePageSize))
         : pageCountFor(categoryId, livePageSize);
     const safePage = Math.min(Math.max(page, 1), last);
 
+    if (selectedCodepoint === null) {
+      delete grid.el.dataset.cursorSide;
+      grid.el.style.paddingBottom = "";
+    }
     renderChips(categoryId);
     renderToolbar(categoryId, safePage, last, selection);
-    renderGrid(
-      categoryId,
-      safePage,
-      selectedCodepoint,
-      selection,
-      fonts,
-      missing,
-    );
+    // Catalog progress and output edits must not repaint a thousand cells.
+    const inputs = [
+      categoryId, safePage, livePageSize, showCodepoints, selection, selectedCodepoint,
+      base, donor, missing, liveDocument(), precedenceVersion(),
+    ];
+    if (inputs.some((input, i) => input !== lastGridInputs[i])) {
+      lastGridInputs = inputs;
+      renderGrid(categoryId, safePage, selectedCodepoint, selection, missing);
+    }
     // An OPEN popup refreshes with the re-render: its verdicts read
     // the precedence document, which lands async — the popup must not
     // keep the no-document facts a click-before-landing froze.
-    if (charPopup.isOpen() && selectedCodepoint !== null) {
-      charPopup.refresh(charFacts(selectedCodepoint));
-    }
+    if (selectedCodepoint !== null) refreshDetail(selectedCodepoint);
   };
   store.subscribe(render);
   precedenceStore.subscribe(render);
   render();
+  return grid.el;
 
   /* ---------------- chip bar ---------------- */
 
@@ -1044,12 +1205,12 @@ export function mountCharmap(root: HTMLElement): void {
         // codepoints no pick covers — computed from the coverages
         // alone, no preset involved (round 5, owner item 4; single pick
         // added round 19).
-        ...(missing.length > 0
+        ...(missing.count > 0
           ? [
               {
                 id: MISSING_CATEGORY_ID,
                 label: "缺失",
-                count: missing.length,
+                count: missing.count,
                 icon: "warn" as IconName,
                 danger: true,
               },
@@ -1080,20 +1241,11 @@ export function mountCharmap(root: HTMLElement): void {
           ? MISSING_CATEGORY_ID
           : (group?.id ?? null),
       activeBlockId: categoryId,
-      onGroup: (id) => {
-        store.set({
-          categoryId:
-            id === MISSING_CATEGORY_ID
-              ? MISSING_CATEGORY_ID
-              : id === null || id === "all"
-                ? ALL_CATEGORY_ID
-                : groupCategoryId(id),
-          page: 1,
-        });
-      },
-      onBlock: (id) => {
-        store.set({ categoryId: id, page: 1 });
-      },
+      onGroup: (id) => navigate(
+        id === MISSING_CATEGORY_ID ? MISSING_CATEGORY_ID
+          : id === null || id === "all" ? ALL_CATEGORY_ID : groupCategoryId(id),
+      ),
+      onBlock: (id) => navigate(id),
     });
   }
 
@@ -1105,34 +1257,33 @@ export function mountCharmap(root: HTMLElement): void {
     last: number,
     selection: readonly number[],
   ): void {
-    // The missing view replaces both segments with its notice.
+    const common = {
+      multi: multiMode,
+      showCodepoints,
+      canUndo: canUndoRules(),
+      onUndo: () => undoRules(),
+      onToggleMulti: toggleMultiMode,
+      onToggleCodepoints: () => {
+        showCodepoints = !showCodepoints;
+        render();
+      },
+    };
+    // Resize and coverage changes can shrink the number of pages.
+    // Both pagers must step from the page currently shown.
+    const go = (number: number) => store.set({ page: Math.min(Math.max(number, 1), last) });
+    const browse: ActionBarProps = {
+      ...common,
+      page: {
+        page: safePage - 1,
+        count: last,
+        onPage: delta => go(safePage + delta),
+        onJump: target => go(target + 1),
+      },
+      adjustedLegend: true,
+      onLocate: locate,
+    };
     if (categoryId === MISSING_CATEGORY_ID) {
-      actionBar.render({
-        missingView: true,
-        multi: multiMode,
-        showCodepoints,
-        canUndo: canUndoRules(),
-        onUndo: () => undoRules(),
-        onToggleMulti: toggleMultiMode,
-        onToggleCodepoints: () => {
-          showCodepoints = !showCodepoints;
-          render();
-        },
-        page: {
-          page: safePage - 1,
-          count: last,
-          onPage: (delta) => {
-            const { page: current } = store.get();
-            store.set({ page: Math.min(Math.max(current + delta, 1), last) });
-          },
-          onJump: (target) => {
-            store.set({ page: Math.min(Math.max(target + 1, 1), last) });
-          },
-        },
-        adjustedLegend: true,
-        onLocate: locate,
-        onRangeSpecify: () => rangePopup.open(),
-      });
+      actionBar.render({ ...browse, missingView: true, onRangeSpecify: () => rangePopup.open() });
       return;
     }
 
@@ -1141,19 +1292,11 @@ export function mountCharmap(root: HTMLElement): void {
       findGroupCategory(categoryId) === undefined
         ? ALL_BLOCKS.find((b) => b.id === categoryId)
         : undefined;
-    const picks = pickRefs();
+    const picks = previewPicks();
 
     if (multiMode && selection.length > 0 && !painting) {
       actionBar.render({
-        multi: multiMode,
-        showCodepoints,
-        canUndo: canUndoRules(),
-        onUndo: () => undoRules(),
-        onToggleMulti: toggleMultiMode,
-        onToggleCodepoints: () => {
-          showCodepoints = !showCodepoints;
-          render();
-        },
+        ...common,
         batch: {
           count: selection.length,
           canUndoPick: canUndoSelection(),
@@ -1203,23 +1346,7 @@ export function mountCharmap(root: HTMLElement): void {
                 aggregate: true,
                 count: categorySize(categoryId),
               },
-      multi: multiMode,
-      showCodepoints,
-      canUndo: canUndoRules(),
-      onUndo: () => undoRules(),
-      onToggleMulti: toggleMultiMode,
-      onToggleCodepoints: () => {
-        showCodepoints = !showCodepoints;
-        render();
-      },
-      page: { page: safePage - 1, count: last, onPage: (delta) => {
-        const { page: current } = store.get();
-        store.set({ page: Math.min(Math.max(current + delta, 1), last) });
-      }, onJump: (target) => {
-        store.set({ page: Math.min(Math.max(target + 1, 1), last) });
-      } },
-      adjustedLegend: true,
-      onLocate: locate,
+      ...browse,
       onRangeSpecify: () => rangePopup.toggle(),
     });
   }
@@ -1231,109 +1358,33 @@ export function mountCharmap(root: HTMLElement): void {
     page: number,
     selectedCodepoint: number | null,
     selection: readonly number[],
-    fonts: ReturnType<typeof store.get>["fonts"],
-    missing: readonly number[] = missingCodepoints(),
+    missing: ReturnType<typeof missingCodepoints>,
   ): void {
     const size =
       categoryId === MISSING_CATEGORY_ID
-        ? missing.length
+        ? missing.count
         : categorySize(categoryId);
     const first = (page - 1) * livePageSize;
     const count = Math.min(livePageSize, size - first);
-    const picks = pickRefs();
-    // Round 20 (owner item 1): ONE pick already judges — the grid may
-    // not wait for the pair to mark the gaps (the round-19 plain
-    // preview rendered an icon-less pick's unmapped NF cells as fallback
-    // tofu, exactly the misleading frame the owner rejected). `plain`
-    // stays for the no-pick state — and for the no-document state: a
-    // lone CJK pick (the request's `picks.base` is mandatory) or an
-    // absent serve has no coloring to show yet (ticket #35).
+    const picks = previewPicks();
+    // A single pick already judges coverage. Until the resolver answers,
+    // keep cells neutral, with no verdict about missing ink or winners.
     const judged = picks.base !== null || picks.donor !== null;
     const doc = judged ? liveDocument() : null;
     const selectionSet = new Set(selection);
-    // The picks' suspected-placeholder sets (round 20): a cell whose
-    // codepoint a pick maps to a placeholder glyph keeps rendering that
-    // font's own glyph under the missing style. Join order decides.
-    const placeholderFamilyOf = (cp: number): string | null => {
-      for (const font of [picks.base, picks.donor]) {
-        if (font === null) continue;
-        if (inIntervals(font.placeholderIntervals ?? [], cp)) {
-          return cssFamily(font.cssFamily);
-        }
-      }
-      return null;
-    };
-    // The plain preview stack for cells outside the effective preview
-    // (the picked pair first, then the system tail) — the same stack the
-    // pre-repair grid set as --font-preview.
-    const enFamily = fonts.find(
-      (f) => f.cssFamily === store.get().selected.en,
-    )?.cssFamily ?? null;
-    const cjkFamily = fonts.find(
-      (f) => f.cssFamily === store.get().selected.cjk,
-    )?.cssFamily ?? null;
-    const plainStack = [
-      enFamily ? cssFamily(enFamily) : "",
-      cjkFamily ? cssFamily(cjkFamily) : "",
-      '"Segoe UI"',
-      '"Microsoft YaHei"',
-      "monospace",
-    ]
-      .filter(Boolean)
-      .join(",");
+    const pending = doc ? null : pendingFamily(picks);
 
     const cells: GridCellData[] = [];
-    // The page's codepoints, assembled BEFORE any cell is built and
-    // pinned ascending (repair round 3, f16): the audit's f16 pair
-    // read the placeholder run (the donor's E000..E00A segment, its
-    // labels then riding the cell's own face — the f9 defect) as a
-    // hoisted "F000..F00A" block grabbing the row head ahead of the
-    // E300..E3E3 run. The upstream enumerations already walk ascending
-    // (a block's curated intervals, the missing view's gap runs); this
-    // sort ENFORCES that contract at the one place cells are ordered,
-    // so no segment — placeholder, icon, or a future interval
-    // declaration — can ever land out of codepoint order. Sorting
-    // already-ascending data is the identity: no behavior change on
-    // the correct path, a hard floor under every other one.
-    const pageCps = Array.from({ length: count }, (_, i) =>
-      categoryId === MISSING_CATEGORY_ID
-        ? missing[first + i]!
-        : nthCodepoint(categoryId, first + i),
-    ).sort((a, b) => a - b);
-    for (let i = 0; i < count; i++) {
-      // The missing view pages its own list: every cell is a dashed
-      // danger cell (no picked font covers it, by construction), the
-      // placeholder glyph and no-fallback rules included.
-      if (categoryId === MISSING_CATEGORY_ID) {
-        const cp = pageCps[i]!;
-        const placeholderFamily = placeholderFamilyOf(cp);
-        cells.push({
-          ch: String.fromCodePoint(cp),
-          state: "none",
-          ...(placeholderFamily !== null ? { placeholderFamily } : {}),
-          ...(placeholderFamily === null && isIconCodepoint(cp)
-            ? { noFallbackGlyph: true }
-            : {}),
-          selected: selectionSet.has(cp),
-          cursor: cp === selectedCodepoint,
-          cp: formatCp(cp),
-        });
-        continue;
-      }
-      const cp = pageCps[i]!;
+    const pageCps = categoryId === MISSING_CATEGORY_ID
+      ? intervalPage(missing.intervals, first, count)
+      : Array.from({ length: count }, (_, i) => nthCodepoint(categoryId, first + i))
+          .sort((a, b) => a - b);
+    const missingView = categoryId === MISSING_CATEGORY_ID;
+    for (const cp of pageCps) {
       const ch = String.fromCodePoint(cp);
-      // The effective merged result: the landed document's run for the
-      // cell, exposed and rendered in the winner's own face (the grid
-      // never lies — issue #18; what it shows is what the build
-      // resolves — ticket #35).
-      const entry = doc !== null ? lookupEntry(doc, cp) : null;
-      const winnerFont = entry ? refFont(entry.winner, picks) : null;
-      if (entry === null && judged && doc !== null) {
-        // Missing, two ways (round 20): a pick maps the codepoint to a
-        // suspected placeholder glyph → the font's own glyph rides the
-        // missing frame; nothing maps it inside the 图标 ranges → no
-        // glyph at all, the codepoint row is the only content.
-        const placeholderFamily = placeholderFamilyOf(cp);
+      const entry = doc && !missingView ? lookupEntry(doc, cp) : null;
+      if (missingView || (entry === null && doc !== null)) {
+        const placeholderFamily = placeholderFamilyOf(cp, picks);
         cells.push({
           ch,
           state: "none",
@@ -1347,6 +1398,10 @@ export function mountCharmap(root: HTMLElement): void {
         });
         continue;
       }
+      const winnerFont = entry ? refFont(entry.winner, picks) : null;
+      const fontFamily = winnerFont
+        ? `${cssFamily(winnerFont.cssFamily)}, sans-serif`
+        : pending?.(cp);
       cells.push({
         ch,
         state: entry
@@ -1360,9 +1415,9 @@ export function mountCharmap(root: HTMLElement): void {
         adjusted: entry?.adjusted ?? false,
         selected: selectionSet.has(cp),
         cursor: cp === selectedCodepoint,
-        fontFamily: winnerFont
-          ? `${cssFamily(winnerFont.cssFamily)}, sans-serif`
-          : plainStack,
+        glyphStyle: glyphStyle(doc, entry, cp, "grid"),
+        fontFamily,
+        noFallbackGlyph: !fontFamily && isIconCodepoint(cp),
         cp: formatCp(cp),
         attrs: entry
           ? { winner: entry.winner, via: entry.via, kind: entry.kind }
@@ -1376,7 +1431,6 @@ export function mountCharmap(root: HTMLElement): void {
       onColumns: onGridColumns,
     });
   }
-
 }
 
 export function formatCp(cp: number): string {

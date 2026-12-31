@@ -15,11 +15,11 @@ export default defineConfig({
   server: {
     port: 5173,
     strictPort: true,
-    // `tauri dev` runs vite and cargo CONCURRENTLY; the watcher walking
-    // into src-tauri/target hits DLLs mid-write (EBUSY kills vite and
-    // the whole dev pass). Standard tauri-template exclusion.
+    // Cargo and the catalog middleware write generated files while Vite
+    // runs. Watching a locked DLL or font on Windows can stop the server
+    // with EBUSY. Neither directory contains frontend source.
     watch: {
-      ignored: ["**/src-tauri/**"],
+      ignored: ["**/src-tauri/**", "**/.dev-catalog-cache/**"],
     },
   },
   build: {

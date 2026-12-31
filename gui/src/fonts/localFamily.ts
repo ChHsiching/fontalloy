@@ -20,11 +20,12 @@
  */
 
 import { store, type LoadedFont, type CpIntervals } from "../state";
-import { synthStore } from "../service/state";
+import { SIDECAR_TIMEOUT_ERROR, synthStore } from "../service/state";
+import { connectService } from "../service/synthesize";
 import {
   registerCatalogUrlFaces,
+  availableCssFamily,
   loadDefaultSlotWithBudget,
-  FontLoadBudgetError,
   describeFontFileFailure,
 } from "./registry";
 import { readConfig } from "../platform/config";
@@ -67,45 +68,28 @@ export interface LocalLoadOptions {
   ) => void;
 }
 
-/** One loadable face between the scan document and the registry. */
-interface FacePlan {
-  url: string;
-  fileName: string;
-  path: string;
-  family: string;
-  subfamily: string;
-  weight: number;
-  italic: boolean;
-  glyphs: number;
-  intervals: CpIntervals;
-  placeholderIntervals: CpIntervals;
+/** Keep an early pick and give a known address one fresh probe on user
+ * action. Never upload until the endpoint identifies itself as FontAlloy. */
+async function localClient() {
+  if (synthStore.get().service.status === "connecting") await connectService();
+  const service = synthStore.get().service;
+  if (service.url && (service.status === "unavailable" || service.status === "sidecar-timeout")) {
+    await connectService();
+  }
+  const { client, status } = synthStore.get().service;
+  if (client === null) {
+    if (status === "sidecar-timeout") throw new Error(SIDECAR_TIMEOUT_ERROR);
+    throw new Error("本地字体加载需要本地服务，当前未连接。");
+  }
+  return client;
 }
 
-/**
- * The local loading path (ticket #34): scan the paths server-side,
- * then register each family document the way a catalog pick
- * registers — one URL FontFace per scanned face under the family's
- * own name-table name (lazy per used descriptor), a representative
- * record (the 400-upright member when one exists, else the document's
- * first face) every surface reads, and data-only records for the
- * other faces (the sibling discipline: names only, no rows of their
- * own).
- *
- * Idempotent per family: a re-load of the same paths reuses what is
- * already registered. Never throws for font-level trouble — every
- * failure (a rejected path is a ServeError from the scan itself; an
- * unreadable file rides the document's `skipped` list; a family whose
- * default slot cannot render) lands in `failures` — but a missing
- * service surfaces as the single thrown error the picker's line owns.
- */
+/** Let the service group the exact files submitted in the native dialog. */
 export async function registerLocalFontPaths(
   paths: readonly string[],
   options: LocalLoadOptions = {},
 ): Promise<LocalLoadOutcome> {
-  const client = synthStore.get().service.client;
-  if (client === null) {
-    throw new Error("本地字体加载需要本地服务，当前未连接。");
-  }
+  const client = await localClient();
   if (paths.length > 0) options.onProgress?.(0, paths.length, "reading");
   const document = await client.localFonts(paths);
   return registerScannedFamilies(document, options);
@@ -124,10 +108,7 @@ export async function registerLocalFontFiles(
   files: readonly File[],
   options: LocalLoadOptions = {},
 ): Promise<LocalLoadOutcome> {
-  const client = synthStore.get().service.client;
-  if (client === null) {
-    throw new Error("本地字体加载需要本地服务，当前未连接。");
-  }
+  const client = await localClient();
   const failures: string[] = [];
   if (files.length > 0) options.onProgress?.(0, files.length, "reading");
   let read = 0;
@@ -147,6 +128,17 @@ export async function registerLocalFontFiles(
     }
     read++;
     options.onProgress?.(read, files.length, "reading");
+  }
+  // Each upload was scanned separately. Resolve duplicate weight/style
+  // slots across the selection in the same cached scan as a native pick.
+  if (files.length > 1) {
+    const paths = new Set(merged.families.flatMap((family) =>
+      family.cuts.flatMap((cut) => cut.faces.map((face) => face.path))
+    ));
+    if (paths.size > 1) {
+      const pooled = await client.localFonts([...paths]);
+      merged = { families: pooled.families, skipped: [...merged.skipped, ...pooled.skipped] };
+    }
   }
   const outcome = await registerScannedFamilies(merged, options);
   return { ...outcome, failures: [...failures, ...outcome.failures] };
@@ -169,127 +161,64 @@ async function registerScannedFamilies(
     failures.push(describeFontFileFailure(skip.path, reason(skip.error)).summary);
   }
 
-  // The registering phase: one tick per face, document order
-  // (families in first-appearance order, representative first inside
-  // each — the scan's own ordering).
-  const plans = new Map<string, FacePlan[]>();
-  for (const family of scanDocument.families) {
-    const cut = family.cuts[0];
-    if (cut === undefined) continue;
-    const group: FacePlan[] = [];
-    const perPath = new Map<string, number>();
-    for (const face of cut.faces) {
-      perPath.set(face.path, (perPath.get(face.path) ?? 0) + 1);
-    }
-    for (const face of cut.faces) {
-      const shared = perPath.get(face.path) ?? 1;
-      group.push({
-        url: face.href,
-        fileName: shared > 1 ? `${face.file}#${face.face_index + 1}` : face.file,
-        path: face.path,
-        family: face.family,
-        subfamily: face.subfamily,
-        weight: face.weight,
-        italic: face.italic,
-        glyphs: face.glyphs,
-        intervals: face.coverage.intervals as unknown as CpIntervals,
-        placeholderIntervals: face.coverage.placeholder_intervals as unknown as CpIntervals,
-      });
-    }
-    plans.set(family.family, group);
-  }
+  const groups = scanDocument.families.filter((doc) => doc.cuts[0]?.faces.length);
+  const total = groups.reduce((sum, doc) => sum + doc.cuts[0]!.faces.length, 0);
+  if (total > 0) options.onProgress?.(0, total, "registering");
 
   let representative: LoadedFont | null = null;
   let faces = 0;
   let glyphs = 0;
-  const total = [...plans.values()].reduce(
-    (sum, group) => sum + group.length,
-    0,
-  );
-  if (total > 0) options.onProgress?.(0, total, "registering");
-  let loaded = 0;
-  for (const [family, group] of plans) {
-    const displayName =
-      scanDocument.families.find((doc) => doc.family === family)?.display_name ??
-      family;
-    let repRecord = store.get().fonts.find((f) => f.cssFamily === family);
-    const newly: FacePlan[] = [];
-    const siblings: LoadedFont[] = [];
-    for (const plan of group) {
-      glyphs += plan.glyphs;
-      const already = store
-        .get()
-        .fonts.some(
-          (f) => f.cssFamily === family && f.fileName === plan.fileName,
-        );
-      if (!already) {
-        newly.push(plan);
-        if (repRecord === undefined) {
-          repRecord = {
-            cssFamily: family,
-            family,
-            names: {
-              family: displayName,
-              display: displayName,
-            },
-            fileName: plan.fileName,
-            origin: "local",
-            path: plan.path,
-            intervals: plan.intervals,
-            placeholderIntervals: plan.placeholderIntervals,
-            weight: plan.weight,
-            italic: plan.italic,
-          };
-          store.set({ fonts: [...store.get().fonts, repRecord] });
-        } else {
-          siblings.push({
-            cssFamily: family,
-            family,
-            fileName: plan.fileName,
-            origin: "local",
-            path: plan.path,
-            intervals: [],
-            weight: plan.weight,
-            italic: plan.italic,
-          } satisfies LoadedFont);
-        }
-      }
-      loaded++;
-      options.onProgress?.(loaded, total, "registering");
+  for (const doc of groups) {
+    const family = doc.family;
+    const cut = doc.cuts[0]!;
+    const group = cut.faces;
+    const rep = group.find((face) =>
+      face.path === cut.representative_path && face.face_index === cut.representative_index
+    )
+      ?? group.find((face) => face.weight === 400 && !face.italic)
+      ?? group.find((face) => face.file === cut.representative)
+      ?? group[0]!;
+    const display = doc.display_name ?? family;
+    const record: LoadedFont = {
+      cssFamily: availableCssFamily(family),
+      family,
+      names: { family: display, display },
+      fileName: rep.file,
+      origin: "local",
+      path: rep.path,
+      intervals: rep.coverage.intervals as unknown as CpIntervals,
+      placeholderIntervals: rep.coverage.placeholder_intervals as unknown as CpIntervals,
+      members: group.map((face) => ({
+        path: face.path, face: face.face_index, weight: face.weight, italic: face.italic,
+      })),
+    };
+    for (const face of group) {
+      registerCatalogUrlFaces(record.cssFamily, [{
+        url: face.href,
+        weight: face.weight,
+        style: face.italic ? "italic" : "normal",
+      }]);
+      glyphs += face.glyphs;
+      options.onProgress?.(++faces, total, "registering");
       await yieldBetweenFaces();
     }
-    if (newly.length > 0) {
-      registerCatalogUrlFaces(
-        family,
-        newly.map((plan) => ({
-          url: plan.url,
-          weight: plan.weight,
-          style: plan.italic ? ("italic" as const) : ("normal" as const),
-        })),
-      );
-      faces += newly.length;
-    }
-    if (siblings.length > 0) {
-      store.set({ fonts: [...store.get().fonts, ...siblings] });
-    }
-    representative ??= repRecord ?? null;
+    store.set({ fonts: [...store.get().fonts, record] });
+    representative ??= record;
   }
 
   // The rendered default slot of the FIRST new family is awaited —
   // the pick renders in it immediately, and a face the serve can no
   // longer serve surfaces here instead of as a silent blank. The
   // shared abort budget rides it (a parked byte fetch must fail
-  // loudly, never hang the load — the r30 lesson's FontFace half); a
-  // BUDGET expiry also evicted the family, so its representative must
-  // not become the pick (the record no longer exists).
+  // loudly, never hang the load). An evicted face must not be selected.
   const first = representative;
   if (first !== null) {
     try {
       await loadDefaultSlotWithBudget(first.cssFamily);
     } catch (err) {
-      if (err instanceof FontLoadBudgetError) representative = null;
-      failures.push(`无法加载 ${first.cssFamily}：${reason(err)}`);
+      representative = null;
+      failures.push(`无法加载 ${first.family}：${reason(err)}`);
     }
   }
-  return { representative, failures, faces, families: plans.size, glyphs };
+  return { representative, failures, faces, families: groups.length, glyphs };
 }

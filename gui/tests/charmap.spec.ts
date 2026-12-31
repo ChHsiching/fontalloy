@@ -96,6 +96,424 @@ test.describe("character map", () => {
     await expect(pagerText).toHaveText(`第 ${pages}/${pages} 页`);
   });
 
+  test("resizing preserves square rows and locate brings offscreen glyphs into view", async ({ page }) => {
+    const cells = page.locator(".charmap-grid .kit-cell");
+    const locate = page.locator(".kit-modebar [data-role='goto']");
+    for (const [width, height] of [[1440, 900], [960, 600], [1280, 800]]) {
+      await page.setViewportSize({ width, height });
+      await expect.poll(async () => {
+        const { columns, pageSize } = await gridGeometry(page);
+        return pageSize === Math.floor(1024 / columns) * columns &&
+          await cells.first().evaluate((cell, columns) => {
+            const items = document.querySelectorAll(".charmap-grid .kit-cell");
+            const first = cell.getBoundingClientRect();
+            const right = items[columns - 1]!.getBoundingClientRect();
+            const next = items[columns]!.getBoundingClientRect();
+            return first.width >= 40 && first.width < 45 &&
+              Math.abs(first.height - first.width) < 1 &&
+              first.top === right.top && right.left > first.left &&
+              first.left === next.left && next.top > first.bottom;
+          }, columns);
+      }).toBe(true);
+      await locate.fill("永");
+      await locate.press("Enter");
+      const cell = page.locator('.charmap-grid [data-cp="U+6C38"]');
+      await expect(cell).toHaveClass(/cur/);
+      await expect(cell).toBeInViewport({ ratio: 0.98 });
+      await pointerClick(page, cell);
+      await expect(page.locator("[data-char-popup]")).toContainText("U+6C38");
+      await page.keyboard.press("Escape");
+      await pointerClick(page, page.locator(".kit-cat-g[data-group='all']"));
+    }
+  });
+
+  async function pageSizeAt(page: import("@playwright/test").Page, width: number) {
+    await page.setViewportSize({ width, height: 800 });
+    await expect.poll(async () => {
+      const { columns, pageSize } = await gridGeometry(page);
+      return pageSize === Math.floor(1024 / columns) * columns;
+    }).toBe(true);
+    return (await gridGeometry(page)).pageSize;
+  }
+
+  test("hover timing does not shift the open glyph detail", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const locate = page.locator(".kit-modebar [data-role='goto']");
+    await locate.fill("A");
+    await locate.press("Enter");
+    const cell = page.locator('.charmap-grid .kit-cell.cur[data-cp="U+0041"]');
+    const glyph = page.locator("[data-char-popup] [data-role='char-glyph']");
+    await expect(cell).toBeInViewport();
+    const rest = (await cell.boundingBox())!;
+    const x = rest.x + rest.width / 2;
+    const y = rest.y + rest.height / 2;
+    const open = async () => {
+      await page.mouse.click(x, y);
+      await expect(glyph).toHaveText("A");
+      await expect(glyph).toBeVisible();
+      await glyph.evaluate(async el => {
+        await Promise.allSettled(document.getAnimations()
+          .filter(a => (a.effect as KeyframeEffect)?.target?.contains(el))
+          .map(a => a.finished));
+      });
+      const box = await glyph.boundingBox();
+      expect(box?.height).toBeGreaterThan(0);
+      return box;
+    };
+
+    // Compare a quick click with a click after the cell has enlarged.
+    // The popup remains open after hover ends, so its final position must
+    // use the layout box even when the click falls mid-transition.
+    const quick = await open();
+    await page.keyboard.press("Escape");
+    await expect(glyph).toBeHidden();
+    await cell.hover();
+    await expect.poll(async () => (await cell.boundingBox())!.width).toBeGreaterThan(rest.width + 1);
+    expect(await open()).toEqual(quick);
+  });
+
+  test("resizing a page preserves the open detail for a cell that stays visible", async ({ page }) => {
+    const first = page.locator(".charmap-grid .kit-cell").first();
+    const popup = page.getByRole("dialog", { name: "字符详情" });
+    await pageSizeAt(page, 1440);
+    await pointerClick(page, first);
+    await expect(popup).toContainText("U+0021");
+    for (const width of [960, 1440]) {
+      await pageSizeAt(page, width);
+      await expect(first).toHaveClass(/cur/);
+      await expect(first).toBeInViewport();
+      await expect(popup).toBeVisible();
+      await expect(popup).toContainText("U+0021");
+      await expect(popup).toBeInViewport({ ratio: 0.99 });
+    }
+  });
+
+  test("details follow a located glyph through automatic scrolling and page changes", async ({ page }) => {
+    const wide = await pageSizeAt(page, 1440);
+    const narrow = await pageSizeAt(page, 960);
+    const boundary = label(nthCodepoint("cjk-unified", Math.min(wide, narrow)));
+    const locate = page.locator(".kit-modebar [data-role='goto']");
+    const cursor = page.locator(".charmap-grid .kit-cell.cur");
+    const popup = page.getByRole("dialog", { name: "字符详情" });
+    for (const cp of ["U+0067", "U+6C38", boundary]) {
+      await locate.fill(cp);
+      await locate.press("Enter");
+      await expect(cursor).toHaveAttribute("data-cp", cp);
+      await expect(cursor).toBeInViewport({ ratio: 0.98 });
+      await pointerClick(page, cursor);
+      await expect(popup).toContainText(cp);
+      for (const [width, height] of [[1440, 720], [960, 1080], [960, 600], [1280, 720]] as const) {
+        await page.setViewportSize({ width, height });
+        // Allow both the grid's resize observer and the ensuing scroll to run.
+        await page.evaluate(() => new Promise<void>(resolve =>
+          requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
+        ));
+        await expect(cursor).toHaveAttribute("data-cp", cp);
+        await expect(cursor).toBeInViewport({ ratio: 0.98 });
+        await expect(popup).toHaveClass(/\bopen\b/);
+        await expect(popup).toBeInViewport({ ratio: 0.98 });
+        await expect(popup).toContainText(cp);
+        await expect.poll(async () => {
+          const cell = await cursor.boundingBox();
+          const card = await popup.boundingBox();
+          if (!cell || !card) return Infinity;
+          const gap = Math.min(Math.abs(card.y - cell.y - cell.height), Math.abs(cell.y - card.y - card.height));
+          const center = cell.x + cell.width / 2;
+          return Math.max(gap, card.x - center, center - card.x - card.width);
+        }, { message: `${cp} anchored after resizing to ${width}×${height}` }).toBeLessThanOrEqual(10);
+      }
+      await page.keyboard.press("Escape");
+    }
+  });
+
+  test("the previous button moves from the displayed last page after a resize", async ({ page }) => {
+    const size = categorySize(ALL_CATEGORY_ID);
+    const wide = await pageSizeAt(page, 1440);
+    const narrow = await pageSizeAt(page, 960);
+    const last = Math.ceil(size / Math.min(wide, narrow));
+    const nextLast = Math.ceil(size / Math.max(wide, narrow));
+    expect(nextLast).toBeLessThan(last);
+    await pageSizeAt(page, wide < narrow ? 1440 : 960);
+    const pager = page.locator(".kit-toolrow [data-pager-label]");
+    await pointerClick(page, pager);
+    const input = page.locator(".kit-toolrow [data-pager-input]");
+    await input.fill(String(last));
+    await input.press("Enter");
+    await expect(pager).toHaveText(`第 ${last}/${last} 页`);
+    await page.setViewportSize({ width: wide < narrow ? 960 : 1440, height: 800 });
+    await expect(pager).toHaveText(`第 ${nextLast}/${nextLast} 页`);
+    await pointerClick(page, page.locator(".kit-toolrow [data-pager-arrow='prev']"));
+    await expect(pager).toHaveText(`第 ${nextLast - 1}/${nextLast} 页`);
+  });
+
+  test("returning to a mode keeps its own reading position", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 720 });
+    const locate = page.locator(".kit-modebar [data-role='goto']");
+    const cursor = page.locator('.charmap-grid .kit-cell.cur[data-cp="U+6C38"]');
+    const grid = page.locator(".charmap-grid .kit-gw");
+    const scenes = page.locator(".kit-scene-wrap");
+    const mode = (value: string) =>
+      pointerClick(page, page.locator(`.kit-modebar [data-value='${value}']`));
+    const offset = (el: typeof grid) => el.evaluate(node => node.scrollTop);
+    await locate.fill("U+6C38");
+    await locate.press("Enter");
+    await expect(cursor).toBeInViewport({ ratio: 0.98 });
+    await pointerClick(page, cursor);
+    await expect(page.locator("[data-char-popup].open")).toBeVisible();
+    const original = await offset(grid);
+    expect(original).toBeGreaterThan(300);
+    await mode("scene");
+    await scenes.hover();
+    await page.mouse.wheel(0, 320);
+    await expect.poll(() => offset(scenes)).toBeGreaterThan(150);
+    const reading = await offset(scenes);
+    await mode("charmap");
+    await expect.poll(() => offset(grid)).toBe(original);
+    await expect(cursor.locator(".ch")).toBeInViewport({ ratio: 0.98 });
+    await expect(page.locator("[data-char-popup]")).toBeHidden();
+
+    // Deliberately move away. Returning must not re-run the old query.
+    await grid.hover();
+    await page.mouse.wheel(0, -500);
+    await expect.poll(() => offset(grid)).toBeLessThan(original - 300);
+    const browsing = await offset(grid);
+    await mode("scene");
+    await expect.poll(() => offset(scenes)).toBe(reading);
+    await mode("charmap");
+    await expect.poll(() => offset(grid)).toBe(browsing);
+    await expect(cursor).not.toBeInViewport();
+  });
+
+  test("a shorter window keeps a visible search result, including a resize in scenes", async ({ page }) => {
+    const locate = page.locator(".kit-modebar [data-role='goto']");
+    const glyph = page.locator('.charmap-grid .kit-cell.cur[data-cp="U+6C38"] .ch');
+    for (const detached of [true, false]) {
+      await page.setViewportSize({ width: 1280, height: 1080 });
+      await locate.fill("永");
+      await locate.press("Enter");
+      await expect(glyph).toBeInViewport();
+      await expect.poll(async () => (await glyph.boundingBox())?.y ?? 0).toBeGreaterThan(590);
+      if (detached) await pointerClick(page, page.locator(".kit-modebar [data-value='scene']"));
+      await page.setViewportSize({ width: 1280, height: 600 });
+      if (detached) await pointerClick(page, page.locator(".kit-modebar [data-value='charmap']"));
+      await expect(glyph).toBeInViewport({ ratio: 0.98 });
+    }
+  });
+
+  test("a rapid resize keeps the located glyph visible after the grid reflows", async ({ page }) => {
+    const wide = { width: 1280, height: 720 };
+    await page.setViewportSize(wide);
+    const locate = page.locator(".kit-modebar [data-role='goto']");
+    const glyph = page.locator('.charmap-grid .kit-cell.cur[data-cp="U+6C38"] .ch');
+    await locate.fill("U+6C38");
+    await locate.press("Enter");
+    await expect(glyph).toBeInViewport({ ratio: 0.98 });
+
+    const painted = () => page.evaluate(() => new Promise<void>(resolve =>
+      requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
+    ));
+
+    // Drag through a narrow window before the next paint can finish
+    // centering the previous layout. The glyph must survive every turn.
+    for (const width of [960, 1030, 960]) {
+      await page.setViewportSize({ width, height: 600 });
+      await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => resolve())));
+      await page.setViewportSize(wide);
+      await painted();
+      await expect(glyph).toBeInViewport({ ratio: 0.98 });
+    }
+
+    // A deliberate scroll away still takes precedence over the old search.
+    const grid = page.locator(".charmap-grid .kit-gw");
+    await grid.hover();
+    await page.mouse.wheel(0, -2000);
+    await expect.poll(() => grid.evaluate(el => el.scrollTop)).toBe(0);
+    await expect(glyph).toBeHidden();
+    await page.setViewportSize({ width: 960, height: 600 });
+    await painted();
+    await expect(glyph).not.toBeInViewport();
+    expect(await grid.evaluate(el => el.scrollTop)).toBe(0);
+  });
+
+  test("a located character stays in view when resizing changes its page", async ({ page }) => {
+    const wide = await pageSizeAt(page, 1440);
+    const narrow = await pageSizeAt(page, 960);
+    expect(wide).not.toBe(narrow);
+    // The first character of the shorter layout's second page still
+    // belongs to page 1 in the longer layout.
+    const cp = label(nthCodepoint("cjk-unified", Math.min(wide, narrow)));
+    const locate = page.locator(".kit-modebar [data-role='goto']");
+    await locate.fill(cp);
+    await locate.press("Enter");
+    const cursor = page.locator(".charmap-grid .kit-cell.cur");
+    await expect(cursor).toHaveAttribute("data-cp", cp);
+    await expect(cursor).toBeInViewport({ ratio: 0.98 });
+    for (const width of [1440, 960]) {
+      const size = await pageSizeAt(page, width);
+      const pageNo = size === Math.min(wide, narrow) ? 2 : 1;
+      await expect(page.locator(".kit-toolrow [data-pager-label]")).toContainText(`第 ${pageNo}/`);
+      await expect(cursor).toHaveAttribute("data-cp", cp);
+      await expect(cursor).toBeInViewport({ ratio: 0.98 });
+    }
+
+    // The detached grid does not receive resize notifications in scene
+    // mode. A locate there must use the new geometry on its first render.
+    await pointerClick(page, page.locator(".kit-cat-g[data-group='all']"));
+    await pointerClick(page, page.locator(".kit-modebar [data-value='scene']"));
+    await expect(page.locator(".scenes")).toBeVisible();
+    await page.setViewportSize({ width: 1440, height: 800 });
+    await locate.fill(cp);
+    await locate.press("Enter");
+    await expect.poll(async () => (await gridGeometry(page)).pageSize).toBe(wide);
+    await expect(cursor).toHaveAttribute("data-cp", cp);
+    await expect(cursor).toBeInViewport({ ratio: 0.98 });
+
+    await pointerClick(page, page.locator(".kit-modebar [data-value='scene']"));
+    await page.setViewportSize({ width: 960, height: 720 });
+    await pointerClick(page, page.locator(".kit-modebar [data-value='charmap']"));
+    await expect.poll(async () => (await gridGeometry(page)).pageSize).toBe(narrow);
+    await expect(cursor).toHaveAttribute("data-cp", cp);
+    await expect(cursor.locator(".ch")).toBeInViewport({ ratio: 0.98 });
+  });
+
+  test("locate distinguishes icon allocations from the gaps between them", async ({ page }) => {
+    const input = page.locator(".kit-modebar [data-role='goto']");
+    const cursor = page.locator(".charmap-grid .kit-cell.cur");
+    for (const [cp, category] of [
+      ["U+E300", "nf-misc"], ["U+E500", "all"], ["U+ED00", "nf-fontawesome"],
+    ]) {
+      await input.fill(cp);
+      await input.press("Enter");
+      await expect(cursor).toHaveAttribute("data-cp", cp);
+      await expect(cursor).toBeInViewport({ ratio: 0.98 });
+      if (category === "all") {
+        await expect(page.locator(".kit-cat-s")).toHaveCount(0);
+      } else {
+        await expect(page.locator(`.kit-cat-s[data-block='${category}']`)).toHaveClass(/\bon\b/);
+      }
+    }
+  });
+
+  test("both locate fields treat a single hex digit as a character", async ({ page }) => {
+    const cursor = page.locator(".charmap-grid .kit-cell.cur");
+    const top = page.locator(".kit-modebar [data-role='goto']");
+    const row = page.locator(".kit-toolrow [data-role='locate']");
+    for (const input of [top, row]) {
+      for (const [query, wanted] of [
+        ["A", "A"], ["f", "f"], ["0", "0"], ["9", "9"], ["永", "永"],
+        ["0x0041", "A"], ["4E2D", "中"], ["U+0030", "0"],
+      ] as const) {
+        await input.fill(query);
+        await input.press("Enter");
+        await expect(cursor).toHaveAttribute("data-cp", label(wanted.codePointAt(0)!));
+        await expect(cursor).toBeInViewport({ ratio: 0.98 });
+      }
+    }
+  });
+
+  test("keyboard locate and scrolling dismiss details for the previous cell", async ({ page }) => {
+    const input = page.locator(".kit-modebar [data-role='goto']");
+    const popup = page.getByRole("dialog", { name: "字符详情" });
+    const cursor = page.locator(".charmap-grid .kit-cell.cur");
+    for (const ch of ["永", "g", "永"]) {
+      // Keyboard focus can move without a pointerdown outside the dialog.
+      await input.fill(ch);
+      await input.press("Enter");
+      const cp = label(ch.codePointAt(0)!);
+      await expect(cursor).toHaveAttribute("data-cp", cp);
+      await expect(cursor).toBeInViewport({ ratio: 0.98 });
+      await expect(popup).toBeHidden();
+      await pointerClick(page, cursor);
+      await expect(popup).toContainText(cp);
+      await expect(popup).toBeVisible();
+    }
+    await page.locator(".charmap-grid .kit-cell").first().scrollIntoViewIfNeeded();
+    await expect(cursor).not.toBeInViewport();
+    await expect(popup).toBeHidden();
+  });
+
+  test("opening one character leaves the other cells untouched", async ({ page }) => {
+    const grid = page.locator(".charmap-grid .kit-grid");
+    const first = grid.locator(".kit-cell").first();
+    const changes = await grid.evaluateHandle((host) => {
+      const touched = new Set<Element>();
+      const observer = new MutationObserver((records) => {
+        for (const record of records) {
+          const cell = (record.target as Element).closest(".kit-cell");
+          if (cell) touched.add(cell);
+        }
+      });
+      observer.observe(host, { attributes: true, childList: true, subtree: true });
+      return { touched, observer };
+    });
+    await pointerClick(page, first);
+    await expect(first).toHaveClass(/cur/);
+    expect(await changes.evaluate(({ observer, touched }) => {
+      observer.disconnect();
+      return touched.size;
+    })).toBe(1);
+    await changes.dispose();
+  });
+
+  test("scrolling paints deferred glyphs without losing cell geometry", async ({ page }) => {
+    const cells = page.locator(".charmap-grid .kit-cell");
+    const first = cells.first();
+    const last = cells.last();
+    // Measuring the inner rectangle forces layout even in a skipped subtree.
+    const painted = (cell: typeof cells) =>
+      cell.locator(".ch").evaluate((glyph) => glyph.checkVisibility());
+    for (const [near, far] of [[first, last], [last, first], [first, last]] as const) {
+      await near.scrollIntoViewIfNeeded();
+      await expect(near).toBeInViewport();
+      await expect.poll(() => painted(near)).toBe(true);
+      await expect.poll(() => painted(far)).toBe(false);
+      // The outer cell remains a real scroll target for locate and selection.
+      await expect(near).toHaveCSS("border-top-width", "1px");
+      await expect(far).toHaveCSS("border-top-width", "0px");
+      for (const cell of [near, far]) {
+        const { width, height } = await cell.evaluate(el => el.getBoundingClientRect().toJSON());
+        expect(width).toBeGreaterThanOrEqual(40);
+        expect(Math.abs(width - height)).toBeLessThan(1);
+      }
+    }
+    await pointerClick(page, first);
+    await expect(page.locator("[data-role='char-glyph']")).toHaveText(
+      (await first.getAttribute("data-ch"))!,
+    );
+  });
+
+  test("codepoint labels follow scrolling and changes made while a row is offscreen", async ({ page }) => {
+    const cells = page.locator(".charmap-grid .kit-cell");
+    const toggle = page.locator('[data-role="toggle-codepoints"]');
+    const first = cells.first();
+    const last = cells.last();
+    await expect(last).toHaveCSS("border-top-width", "0px");
+    await pointerClick(page, toggle);
+    await expect(first.locator(".cp")).toBeVisible();
+    await expect(last).toHaveClass(/hascp/);
+    // Changing coverage or toggling labels must not populate the entire page.
+    await expect(last.locator(".cp")).toHaveCount(0);
+
+    // Fresh cells should follow the same rule as an in-place update.
+    await pointerClick(page, page.locator(".kit-cat-g[data-group='cjk']"));
+    await pointerClick(page, page.locator(".kit-cat-s[data-block='cjk-unified']"));
+    await expect(first).toHaveAttribute("data-cp", "U+4E00");
+    await expect(first.locator(".cp")).toHaveText("4E00");
+    await expect(last).toHaveCSS("border-top-width", "0px");
+    await expect(last).toHaveClass(/hascp/);
+    await expect(last.locator(".cp")).toHaveCount(0);
+    const cp = (await last.getAttribute("data-cp"))!.slice(2);
+    await last.scrollIntoViewIfNeeded();
+    await expect(last.locator(".cp")).toHaveText(cp);
+    await expect(last.locator(".cp")).toBeVisible();
+    await first.scrollIntoViewIfNeeded();
+    await expect(last).toHaveCSS("border-top-width", "0px");
+    await pointerClick(page, toggle);
+    await last.scrollIntoViewIfNeeded();
+    await expect(last.locator(".ch")).toBeVisible();
+    await expect(last.locator(".cp")).toHaveCount(0);
+  });
+
   test("invisible codepoints never render as blank cells", async ({ page }) => {
     // Round 5, owner item 1: the prototype's hand-curated blocks contain
     // no control/format/separator/unassigned codepoints — the browsable

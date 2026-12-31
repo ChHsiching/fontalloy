@@ -236,6 +236,10 @@ export function mountSettings(root: HTMLElement): void {
   // complaint). The chrome itself stays in the kit's mountSettingRow.
   root.className = "settings-rows";
   const selects: Partial<Record<keyof SynthesisSettings, AppSelect>> = {};
+  const widthNote = document.createElement("span");
+  widthNote.className = "kit-setnote";
+  widthNote.id = "cjk-width-note";
+  widthNote.textContent = "直接组合时保留原宽";
 
   for (const topic of SETTINGS_TOPICS) {
     const key = STORE_KEY[topic.key]!;
@@ -260,6 +264,9 @@ export function mountSettings(root: HTMLElement): void {
     // data-help-popup keeps the kit topic id).
     row.helpAnchor.dataset.role = `help-${key}`;
     row.select.el.dataset.role = `select-${key}`;
+    if (key === "cjkWidth") {
+      row.helpAnchor.parentElement!.appendChild(widthNote);
+    }
     root.appendChild(row.el);
     selects[key] = row.select;
   }
@@ -318,8 +325,12 @@ export function mountSettings(root: HTMLElement): void {
   scopeRow.select.el.dataset.role = "select-catalogScope";
   root.appendChild(scopeRow.el);
 
+  const widthButton = selects.cjkWidth?.el.querySelector(".kit-csel");
   const render = (): void => {
     const { settings } = store.get();
+    widthNote.hidden = settings.baseline !== "plain";
+    if (widthNote.hidden) widthButton?.removeAttribute("aria-describedby");
+    else widthButton?.setAttribute("aria-describedby", widthNote.id);
     for (const [key, select] of Object.entries(selects)) {
       if (!select) continue;
       const value = settings[key as keyof SynthesisSettings];

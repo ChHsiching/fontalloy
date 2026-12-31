@@ -28,7 +28,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from fontTools.ttLib import TTCollection
+import pytest
+from fontTools.ttLib import TTCollection, TTFont
 
 from conftest import BASE_CODEPOINTS, DONOR_CODEPOINTS, synth_font
 from fontalloy_core import build
@@ -97,6 +98,70 @@ output:
 
 def _base_faces(recipe: Path):
     return load_faces(load_recipe(recipe).base, role="base font")
+
+
+@pytest.mark.parametrize(("side", "width", "normal"), [
+    ("Condensed", 5, "Regular"),  # 3270 marks every width as normal.
+    ("Extended", 7, "Regular"),
+    ("Normal", 5, "Regular"),
+    ("Book", 3, "Text"),  # Only the OS/2 width distinguishes the copies.
+])
+def test_default_width_is_shared_by_merge_local_and_system_picks(
+    tmp_path: Path, side: str, width: int, normal: str
+):
+    from fontalloy_core.local_fonts import LocalFonts
+    from fontalloy_core.systemfonts import group_system_families, load_cache, scan_system_fonts
+
+    pool = tmp_path / "family"
+    pool.mkdir()
+    other = synth_font(
+        pool / "A.ttf", family="Cuts", subfamily=side, codepoints=(0x41, 0x42), advance=450,
+    )
+    with TTFont(other) as font:
+        font["OS/2"].usWidthClass = width
+        font.save(other)
+    regular = synth_font(
+        pool / "B.ttf", family="Cuts", subfamily=normal, codepoints=(0x41, 0x43), advance=600,
+    )
+    donor = synth_font(tmp_path / "donor.ttf", family="CJK", codepoints=(0x4E2D,))
+    recipe = tmp_path / "width.yaml"
+    recipe.write_text(
+        f'base:\n  path: {other}\n  pattern: "*.ttf"\ndonors:\n  - path: {donor}\n',
+        encoding="utf-8",
+    )
+    result = build(recipe, tmp_path / "output.ttf")
+    with TTFont(result.font_path) as merged:
+        assert set(merged.getBestCmap()) == {0x41, 0x43, 0x4E2D}
+    assert [item.file for item in result.report.skipped_faces] == [other.name]
+    files = [str(other), str(regular)]
+    local = LocalFonts().scan_document({"paths": files})["families"][0]
+    assert [f["file"] for f in local["cuts"][0]["faces"]] == [regular.name]
+    cache = tmp_path / "installed.json"
+    for _ in range(2):
+        installed = scan_system_fonts((pool,), previous=load_cache(cache), cache_file=cache)
+        family = group_system_families(installed.faces)[0]
+        assert family.representative.path == regular
+        assert len(family.faces) == 2
+
+
+def test_donor_width_follows_the_same_slot_choice(tmp_path: Path):
+    base = synth_font(tmp_path / "latin.ttf", family="Latin", codepoints=(0x41,))
+    side = synth_font(
+        tmp_path / "CJK-A.ttf", family="CJK", subfamily="Condensed Bold",
+        codepoints=(0x4E00,), weight=700,
+    )
+    synth_font(
+        tmp_path / "CJK-B.ttf", family="CJK", subfamily="Regular Bold",
+        codepoints=(0x4E2D,), weight=700,
+    )
+    recipe = tmp_path / "donor.yaml"
+    recipe.write_text(
+        f'base: {base}\ndonors:\n  - path: {side}\n    pattern: "CJK-*.ttf"\n'
+        'weights: [{weight: 400}]\n', encoding="utf-8",
+    )
+    result = build(recipe, tmp_path / "output.ttf")
+    with TTFont(result.font_path) as merged:
+        assert set(merged.getBestCmap()) == {0x41, 0x4E2D}
 
 
 def test_side_cut_files_classify_by_all_three_signals(tmp_path: Path):

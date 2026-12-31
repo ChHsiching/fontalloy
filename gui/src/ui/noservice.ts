@@ -22,7 +22,7 @@
 
 import { store, type LoadedFont } from "../state";
 import { synthStore, SIDECAR_TIMEOUT_ERROR } from "../service/state";
-import { buildWorkspaceDraft, connectService } from "../service/synthesize";
+import { buildWorkspaceDraft, connectService, pathSlot } from "../service/synthesize";
 import { recipeFileName, recipeJson } from "../recipe/json";
 import type { FontSlot } from "../recipe/model";
 import { brandMark } from "../kit/topBar";
@@ -61,11 +61,7 @@ function workspaceCliDraft(): ReturnType<typeof buildWorkspaceDraft> | null {
   const en = fonts.find((f) => f.cssFamily === selected.en);
   const cjk = fonts.find((f) => f.cssFamily === selected.cjk);
   if (!en || !cjk) return null;
-  const slot = (font: LoadedFont): FontSlot => ({
-    catalog: null,
-    path: recipePathHint(font) ?? "",
-    face: null,
-  });
+  const slot = (font: LoadedFont): FontSlot => pathSlot(font, recipePathHint(font) ?? "");
   return buildWorkspaceDraft({ en: slot(en), cjk: slot(cjk) });
 }
 
@@ -83,6 +79,7 @@ export function mountCliPanel(): void {
   if (panel !== null) return;
   const root = document.createElement("section");
   root.className = "cli-panel";
+  root.dataset.kitDock = "";
   root.dataset.testid = "cli-panel";
   root.setAttribute("aria-label", "离线合成 CLI 方案");
   root.hidden = true;
@@ -157,9 +154,8 @@ export function mountCliPanel(): void {
     }
     if (service.status === "sidecar-timeout") {
       // The desktop shell's own service never came up — its own copy,
-      // verbatim from the shared constant (not the probe-failure text:
-      // nothing was probed here).
-      notice.textContent = `${SIDECAR_TIMEOUT_ERROR}。可使用下方的“复制 CLI 命令”方案，在本地完成同一次合并。`;
+      // verbatim from the shared constant.
+      notice.textContent = `${SIDECAR_TIMEOUT_ERROR}可使用下方的“复制 CLI 命令”方案，在本地完成同一次合并。`;
       return;
     }
     notice.textContent =

@@ -43,12 +43,10 @@ from statistics import median
 from fontTools.ttLib import TTFont
 
 from fontalloy_core.assets import fetch_catalog
-from fontalloy_core.errors import AssetsError
 from fontalloy_core.normalize import (
     HAN_COMMON_FIRST,
     HAN_COMMON_LAST,
     INK_PERCENTILE,
-    _han_ink_height,
     _percentile,
 )
 

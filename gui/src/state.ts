@@ -6,8 +6,7 @@
  * rebuild only), so each UI region subscribes and patches itself.
  */
 
-import type { EditorRule } from "./precedence/model";
-import { newRule } from "./precedence/model";
+import { newPresetRule, type EditorRule } from "./precedence/model";
 import type { CpInterval, CpIntervals } from "./unicode/intervalMath";
 
 export type { CpInterval, CpIntervals };
@@ -52,10 +51,9 @@ export function composeDisplay(
 /* ---------- synthesis settings (issue #19) ---------- */
 
 /**
- * Weight merge mode — the ratified design's three options. Maps onto the
- * recipe `weights` selection: the output's weight slots can only come
- * from the base (English) font's faces (ADR-0006); donors contribute
- * glyphs per slot by nearest match, never new slots.
+ * The default "nearest" requests the weight union (ADR-0006, issue #27).
+ * "base" and "donor" restrict the output weights to the chosen side.
+ * The core chooses actual faces, with the base defining available styles.
  */
 export type WeightMergeMode = "nearest" | "base" | "donor";
 
@@ -138,30 +136,28 @@ export interface LoadedFont {
    * recipes reference it verbatim against the serve).
    */
   path?: string;
+  /** Exact scan result. One UI record per family, one URL face per member. */
+  members?: ReadonlyArray<{
+    path?: string;
+    face: number;
+    weight: number;
+    italic: boolean;
+  }>;
   /** The catalog identity (manifest family + variant), for catalog picks. */
   catalog?: FontCatalogIdentity;
   /**
    * The face's honest (placeholder-filtered) coverage as sorted,
    * disjoint run-length intervals from the serve's scan (ticket #36)
    * — the counters and the missing view compute over these; the
-   * representative record carries them, data-only siblings do not.
+   * representative face provides the default preview.
    */
   intervals: CpIntervals;
   /**
    * The suspected-placeholder codepoints, same run shape: the grid
    * keeps rendering the font's own glyph under the missing style for
-   * these (round 20). Absent for the data-only sibling records.
+   * these (round 20).
    */
   placeholderIntervals?: CpIntervals;
-  /**
-   * The face's own slot as the scan reported it (ticket #36): the
-   * recipe's weight-matrix tier reads the pick's faces from these
-   * records when the serve's /fonts index cannot see the pick's files
-   * (an uploaded pick's bytes live in the serve's scratch, which no
-   * --font-dir enumerates).
-   */
-  weight?: number;
-  italic?: boolean;
 }
 
 /* ---------- catalog (ticket #30: the serve-owned catalog) ---------- */
@@ -173,6 +169,7 @@ export interface LoadedFont {
  */
 export type CatalogFamilySyncState =
   | "pending"
+  | "queued"
   | "downloading"
   | "extracting"
   | "verifying"
@@ -213,6 +210,9 @@ export interface CatalogFaceCoverage {
 /** One face of a cut, as the family document reports it (issue #38). */
 export interface CatalogFaceDoc {
   file: string;
+  /** Resolved by the service from the verified release entry. */
+  path?: string;
+  selected?: boolean;
   face_index: number;
   sha256: string;
   href: string;
@@ -228,6 +228,7 @@ export interface CatalogFaceDoc {
 /** One cut of a family document: variant, label, faces, readiness. */
 export interface CatalogCutDoc {
   variant: string;
+  has_cjk?: boolean;
   def: boolean;
   /** The release artifact's own stem (shown until the scan lands). */
   label: string;
@@ -239,6 +240,7 @@ export interface CatalogCutDoc {
   /** The cut's own name-table name, once scanned. */
   display_name: string | null;
   representative: string | null;
+  representative_index?: number;
   faces: CatalogFaceDoc[];
 }
 
@@ -303,6 +305,7 @@ export interface CatalogMaterializerProgress {
 }
 
 export interface CatalogState {
+  polling?: boolean;
   status: CatalogStatus;
   /**
    * The catalog's failure reason. When the serve reports unavailable
@@ -337,6 +340,9 @@ export interface CatalogState {
    * predating the key (treated as full, no choice screen).
    */
   scope?: string | null;
+  /** Estimated transfer and cache sizes from the packaged release. */
+  archiveBytes?: number;
+  installedBytes?: number;
   /** The serve's family documents (the picker's row source). */
   documents: CatalogFamilyDoc[];
   /** True while the serve is still scanning family documents. */
@@ -408,20 +414,10 @@ const BOOT_PRESET = "zh_cn";
  * Seeded ONLY into the first-ever initial state: afterwards the rule is
  * ordinary user state — removing or editing it is a plain rule
  * mutation, and nothing ever re-seeds over the user's rules.
- */function bootRules(): EditorRule[] {
-  const preset = (
-    presetsData.presets as Array<{
-      name: string;
-      sub_blocks: Array<{ name: string }>;
-    }>
-  ).find((entry) => entry.name === BOOT_PRESET);
-  if (!preset) return [];
-  return [
-    newRule(
-      { kind: "preset", name: preset.name, blocks: preset.sub_blocks.map((b) => b.name) },
-      ["base", "donor-0"],
-    ),
-  ];
+ */
+function bootRules(): EditorRule[] {
+  const preset = presetsData.presets.find((entry) => entry.name === BOOT_PRESET);
+  return preset ? [newPresetRule(preset)] : [];
 }
 
 /** Generic store factory: the GUI workspace and the web recipe builder

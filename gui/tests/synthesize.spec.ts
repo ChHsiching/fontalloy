@@ -1,5 +1,5 @@
 import { test, expect, type Locator, type Page } from "@playwright/test";
-import { writeFile, copyFile, mkdtemp, mkdir, rm } from "node:fs/promises";
+import { writeFile, copyFile, mkdtemp, mkdir, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve, basename } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -44,6 +44,22 @@ const coverageCount = (intervals: number[][]): number =>
 
 const covers = (intervals: number[][], cp: number): boolean =>
   intervals.some(([start, end]) => cp >= start && cp <= end);
+
+function expectSavedFaces(
+  meta: Awaited<ReturnType<typeof scanMeta>>,
+  slots: Array<[number, boolean]>,
+  codepoints: number[],
+): void {
+  expect(meta.faces.map((face) => [face.face_index, face.weight, face.italic]))
+    .toEqual(slots.map(([weight, italic], index) => [index, weight, italic]));
+  for (const face of meta.faces) {
+    expect(face.family).toBe(meta.family);
+    for (const cp of codepoints) {
+      const label = `face ${face.face_index} must cover U+${cp.toString(16).toUpperCase()}`;
+      expect(covers(face.coverage.intervals, cp), label).toBe(true);
+    }
+  }
+}
 
 /** The typed-path seam (localload.spec's shape): the config stand-in
  * for the shell's `read_font_path`, resolving files and directories
@@ -177,6 +193,109 @@ test.describe("sidecar synthesize", () => {
     await waitForFontsReady(page);
     return saveDir;
   }
+
+  async function checkNativeSave(page: Page, failFirst: boolean): Promise<void> {
+    test.setTimeout(120_000);
+    const service = await startServeFixture();
+    const downloads: string[] = [];
+    const writes: unknown[] = [];
+    try {
+      await installPathSeam(page);
+      await page.exposeFunction("recordNativeSave", (args: unknown) => writes.push(args));
+      await page.addInitScript(({ serveUrl, failFirst }) => {
+        const w = window as unknown as Record<string, unknown>;
+        w.__FONTALLOY_CONFIG__ = {
+          ...(w.__FONTALLOY_CONFIG__ as object), serveUrl, catalogBootstrapUrl: null,
+        };
+        const dir = "/example/output";
+        let dialog = 0;
+        w.__TAURI_INTERNALS__ = {
+          async invoke(command: string, args: Record<string, unknown>) {
+            switch (command) {
+              case "default_output_dir": return dir;
+              case "artifact_exists": return [false, dir + "/" + args.name];
+              case "park_save_path": return { path: dir + "/" + args.name, token: "first" };
+              case "prepare_save": return { path: dir + "/copy.ttf", token: "copy" + ++dialog };
+              case "discard_save": return;
+              case "save_artifact": {
+                const record = w.recordNativeSave as (args: unknown) => Promise<void>;
+                await record(ArrayBuffer.isView(args) ? "buffer" : args);
+                if (failFirst && args.token !== "copy2") throw new Error("disk full " + args.token);
+                return true;
+              }
+              default: throw new Error("Unexpected native command " + command);
+            }
+          },
+        };
+      }, { serveUrl: service.url, failFirst });
+      page.on("request", (req) => {
+        if (/\/builds\/[^/]+\/font$/.test(req.url())) downloads.push(req.url());
+      });
+      collectJsErrors(page, jsErrors);
+      await page.goto("/");
+      await waitForFontsReady(page);
+      await commitPath(page, "en", service.baseFont);
+      await commitPath(page, "cjk", service.donorFont);
+      const report = page.waitForResponse((res) => /\/builds\/[^/]+\/report$/.test(res.url()));
+      await pointerClick(page, page.locator(".topbar [data-role='synthesize']"));
+      const saved = page.locator("[data-build-saved-path]").first();
+      const saveAs = page.locator("[data-build-saveas]").first();
+      const notice = page.locator("[data-build-notice]").first();
+      const error = page.locator("[data-build-error]").first();
+      const stage = page.locator("[data-build-stage]").first();
+      const saving = page.locator('.build-step[title="保存输出"]').first();
+      await expect(saveAs).toBeVisible({ timeout: 60_000 });
+      const response = await report;
+      const buildId = new URL(response.url()).pathname.split("/")[2];
+      const sha256 = (await response.json()).output.sha256;
+      expect(sha256).toMatch(/^[a-f0-9]{64}$/);
+      if (failFirst) {
+        await expect(page.locator("[data-build-saved-label]").first()).toHaveText("未保存");
+        await expect(page.locator("[data-build-report]").first()).toBeVisible();
+        await expect(stage).toHaveText("保存失败");
+        await expect(stage).not.toHaveClass(/is-done/);
+        await expect(saving).toHaveClass(/is-failed/);
+        await expect(saving).not.toHaveClass(/is-passed/);
+        await expect(page.locator(".build-step.is-passed")).toHaveCount(6);
+        await expect(saved).toHaveCSS("display", "none");
+        await expect(error).toBeVisible();
+        await expect(error).toHaveText("无法保存：disk full first");
+        await pointerClick(page, saveAs);
+        await expect(error).toHaveText("无法另存：disk full copy1");
+        await expect(error).toBeVisible();
+        await expect(stage).toHaveText("保存失败");
+        await expect(saved).toBeHidden();
+      } else {
+        await expect(saved).toHaveAttribute("title", "/example/output/ChHsich.ttf");
+      }
+      await pointerClick(page, saveAs);
+      await expect(saved).toHaveAttribute("title", "/example/output/copy.ttf");
+      await expect(stage).toHaveText("完成");
+      await expect(saving).toHaveClass(/is-passed/);
+      await expect(saving).not.toHaveClass(/is-failed/);
+      await expect(error).toBeHidden();
+      await expect(notice).toBeHidden();
+      if (failFirst) {
+        await pointerClick(page, saveAs);
+        await expect(notice).toHaveText("无法另存：disk full copy3");
+        await expect(notice).toBeVisible();
+        await expect(saved).toHaveAttribute("title", "/example/output/copy.ttf");
+      }
+      expect(downloads).toEqual([]);
+      const tokens = failFirst ? ["first", "copy1", "copy2", "copy3"] : ["first", "copy1"];
+      expect(writes).toEqual(tokens.map(token => ({ token, buildId, sha256 })));
+    } finally {
+      await service.dispose();
+    }
+  }
+
+  test("native saves pass only the build identity to the shell, including Save As", async ({ page }) => {
+    await checkNativeSave(page, false);
+  });
+
+  test("native saves keep the report and allow retry after a failed write", async ({ page }) => {
+    await checkNativeSave(page, true);
+  });
 
   test("synthesizes a font over the real service, saves it, and renders the report", async ({
     page,
@@ -511,6 +630,7 @@ test.describe("sidecar synthesize", () => {
       const slotPop = await openHelp("字重档位是什么");
       await expect(slotPop).toContainText("常规 / 斜体");
       await expect(slotPop).toContainText("这一档的中文字形取自来源行写的字体");
+      await expect(slotPop).toContainText("中文 400 常规");
       await expect(slotPop).toContainText("自动取最近");
       await expect(slotPop).toContainText("锁定");
       await page.keyboard.press("Escape");
@@ -634,7 +754,7 @@ test.describe("sidecar synthesize", () => {
       expect(Math.abs(geo.label.top - geo.lineRects[0]!.top)).toBeLessThanOrEqual(4);
       // Evidence shot for the vision gate.
       await sourceFact.screenshot({
-        path: "C:/Users/Administrator/Git/fontalloy-notes/shots/r22-align-source.png",
+        path: test.info().outputPath("r22-align-source.png"),
       });
       // Round 22 (owner item 2), the second named row: 行高保持不变's
       // label sits level with its value's first line too.
@@ -933,19 +1053,8 @@ test.describe("sidecar synthesize", () => {
     }
   });
 
-  // Round 13, owner item 7 — the local-family parity: a LOCAL-FILE
-  // pick is the family, not one face. A file loaded from a multi-face
-  // directory (the round-12 family fixture: Regular/Bold/Italic of one
-  // name-table family) discovers its same-directory siblings through
-  // the service's /fonts index (the browser stand-in for the Tauri
-  // directory scan), registers them as data-only records behind the
-  // representative, and submits a PATH+PATTERN base reference — the
-  // schema form the catalog flow's cut pattern already uses — so the
-  // service resolves every sibling face, the auto format tier picks
-  // ttc, the report's 字重档位 lists every slot, and the artifact is
-  // the family collection. The single-file donor keeps the plain path
-  // string (single-slot semantics), and the identity surfaces keep
-  // reading the representative's own name.
+  // A desktop path admits the scanned siblings of its family. The build
+  // must receive exactly the files and face indices registered for preview.
   test("round 13: a local file from a multi-face directory builds the family's whole matrix as ttc", async ({
     page,
   }) => {
@@ -1043,9 +1152,6 @@ test.describe("sidecar synthesize", () => {
       await page.keyboard.press("Escape");
       await expect(popup).toBeHidden();
 
-      // The submission: the base reference KEEPS its path and gains
-      // the same-dir cut pattern (extension-less: every sibling
-      // container); the single-file donor stays the plain path string.
       const bodyPromise = page
         .waitForRequest(
           (request) =>
@@ -1057,10 +1163,11 @@ test.describe("sidecar synthesize", () => {
       await expect(synthesize).toHaveAttribute("aria-disabled", "false");
       await pointerClick(page, synthesize);
       const body = await bodyPromise;
-      expect(body.base).toEqual({
-        path: expect.stringMatching(/AlloyFamily-Regular\.ttf$/),
-        pattern: "AlloyFamily-*",
-      });
+      const selected = (body.base as { faces: { path: string; face: number }[] }).faces;
+      const expected = await Promise.all(familyFaces.map((path) => realpath(path)));
+      const actual = await Promise.all(selected.map((f) => realpath(f.path)));
+      expect(actual.sort()).toEqual(expected.sort());
+      expect(selected.every((f) => f.face === 0)).toBe(true);
       expect(body.donors).toEqual([
         expect.stringMatching(/donor\.ttf$/),
       ]);
@@ -1096,18 +1203,58 @@ test.describe("sidecar synthesize", () => {
       ).toEqual(["400", "700"]);
       expect(
         await weightGrid.locator("tbody td").allTextContents(),
-      ).toEqual(["✓", "✓", "✓", "无"]);
+      ).toEqual(["✓", "中文 400 常规", "中文 400", "无"]);
 
-      // The artifact is the family collection (ttcf magic); its first
-      // face parses as the merged font (the donor's 中 grafted).
+      // Reopen every face and require both sides of the pair.
       const savedPath = saved[0]!;
       expect(savedPath.endsWith("ChHsich.ttc")).toBe(true);
       const bytes = readFileSync(savedPath);
       expect(bytes.subarray(0, 4).toString("latin1")).toBe("ttcf");
       const meta = await scanMeta(await service.url, savedPath);
       expect(meta.family).toBe("ChHsich");
-      expect(covers(meta.intervals, 0x4e2d)); // 中
-      expect(covers(meta.intervals, 0x41)); // A (the base family)
+      expectSavedFaces(meta, [[400, false], [400, true], [700, false]], [0x4e2d, 0x41]);
+
+      // A single-face export uses the original completed job, even if
+      // the workspace has since changed. Exercise the real download.
+      const chooser = panel.getByRole("button", { name: "选择成品字重" });
+      await expect(chooser).toHaveText("400 常规");
+      // The report owns this menu. Keep it next to its trigger even
+      // though floating menus elsewhere must avoid covering the panel.
+      const choices = panel.getByRole("listbox", { name: "选择成品字重" });
+      await pointerClick(page, chooser);
+      await expect(choices).toBeVisible();
+      const anchor = (await chooser.boundingBox())!;
+      const menu = (await choices.boundingBox())!;
+      expect(Math.abs(menu.x - anchor.x)).toBeLessThanOrEqual(8);
+      await panel.locator(".build-rows").evaluate((el) => { el.scrollTop += 40; });
+      await expect(choices).toBeHidden();
+      await expect(chooser).toHaveAttribute("aria-expanded", "false");
+      const builds: string[] = [];
+      page.on("request", (request) => {
+        if (request.method() === "POST" && new URL(request.url()).pathname === "/builds") {
+          builds.push(request.url());
+        }
+      });
+      for (const [weight, italic] of [[400, true], [700, false], [400, false]] as const) {
+        const label = weight + (italic ? " 斜体" : " 常规");
+        await pointerClick(page, chooser);
+        await pointerClick(page, page.getByRole("option", { name: label, exact: true }));
+        await expect(chooser).toHaveText(label);
+        const pending = page.waitForEvent("download");
+        await pointerClick(page, panel.getByRole("button", { name: "另存单个字重" }));
+        const download = await pending;
+        expect(download.suggestedFilename()).toBe(
+          `ChHsich-${weight}${italic ? "-Italic" : ""}.ttf`,
+        );
+        const copy = resolve(saveDir, download.suggestedFilename());
+        await download.saveAs(copy);
+        expect(readFileSync(copy).subarray(0, 4)).toEqual(Buffer.from([0, 1, 0, 0]));
+        expectSavedFaces(await scanMeta(serveUrl, copy), [[weight, italic]], [0x4e2d, 0x41]);
+        await expect(panel.locator("[data-build-face-notice]")).toContainText(download.suggestedFilename());
+        await expect(panel).toContainText("ChHsich.ttc");
+        expect(readFileSync(savedPath)).toEqual(bytes);
+      }
+      expect(builds).toEqual([]);
     } finally {
       await service.dispose();
     }
@@ -1463,8 +1610,7 @@ test.describe("sidecar synthesize", () => {
       expect(meta.family).toBe("ChHsich");
       // JetBrains Mono NF (~4.4k+) and the Maple donor hanzi both present.
       expect(coverageCount(meta.intervals)).toBeGreaterThan(6_000);
-      expect(covers(meta.intervals, 0x4e2d)); // 中
-      expect(covers(meta.intervals, 0xe0b0)); // a Nerd Font powerline glyph
+      expectSavedFaces(meta, [[400, false]], [0x4e2d, 0xe0b0]);
     } finally {
       await service.dispose();
       await rm(site.root, { recursive: true, force: true });
@@ -1479,13 +1625,9 @@ test.describe("sidecar synthesize", () => {
   // basename matching died with 无法定位字体文件路径. This test builds
   // exactly that layout and proves the flow green end to end.
   //
-  // Round 12 (owner item 8): the base zip carries the cut's SECOND
-  // weight (Bold, a synthesized 700 face), so the family pick submits
-  // the FAMILY CUT pattern (`JetBrainsMonoNerdFont-*.ttf`), the build
-  // emits the family's whole weight matrix as a ttc collection, and
-  // the report's 字重档位 lists every slot. The donor stays
-  // pattern-free — the whole variant pools into nearest matching.
-  test("catalog picks submit catalog-family references against a manifest serve", async ({
+  // Both styles must come from the served release even when the
+  // directory index is empty and the manifest files are elsewhere.
+  test("catalog picks submit every verified face with an empty /fonts index", async ({
     page,
   }) => {
     test.setTimeout(180_000);
@@ -1608,7 +1750,7 @@ test.describe("sidecar synthesize", () => {
       // The catalog release names the manifest variants (round 6), so
       // the GUI can emit {family, variant} references. The base family
       // carries BOTH faces of its cut (round 12) — the GUI registers
-      // the set, the recipe narrows by the cut pattern.
+      // the set, the recipe preserves the exact members.
       const serveUrl = await service.url;
       await page.addInitScript((serve: string) => {
         const config = window as unknown as {
@@ -1686,10 +1828,7 @@ test.describe("sidecar synthesize", () => {
       );
       await waitForFontsReady(page);
 
-      // The submission body names the catalog families (round 6). The
-      // base carries the FAMILY CUT pattern (round 12: every face of
-      // the picked variant's cut — the output's weight matrix); the
-      // donor references the whole variant, pattern-free as before.
+      // The exact base and donor picks are independent of the directory index.
       const bodyPromise = page
         .waitForRequest(
           (request) =>
@@ -1702,16 +1841,23 @@ test.describe("sidecar synthesize", () => {
       await pointerClick(page, synthesize);
       const body = await bodyPromise;
       expect(body.base).toEqual({
-        family: "JetBrainsMono",
-        variant: "Nerd Font",
-        pattern: "JetBrainsMonoNerdFont-*.ttf",
+        faces: [
+          { path: resolve(catalogCache, "JetBrainsMono", baseFace), face: 0 },
+          { path: resolve(catalogCache, "JetBrainsMono", boldFace), face: 0 },
+        ],
       });
-      expect(body.donors).toEqual([
-        { family: "MapleMono", variant: "NF-CN" },
-      ]);
-      // A family pick builds the whole matrix — a multi-face output is
-      // a ttc collection.
+      expect(body.donors).toEqual([{
+        faces: [{ path: resolve(catalogCache, "MapleMono-NF-CN", donorFace), face: 0 }],
+      }]);
       expect(body.output).toEqual({ format: "ttc", family: "ChHsich" });
+
+      // Unload the base before the real service returns. The finished
+      // report still belongs to the pair selected at submission.
+      await pointerClick(page, page.locator('[data-role="picker-en"] .kit-hd'));
+      const selectedBase = page.locator('[data-picker-popup="en"] .kit-fp', { hasText: baseName2 }).first();
+      await expect(selectedBase.locator(".kit-chk")).toHaveCount(1);
+      await pointerClick(page, selectedBase);
+      await expect(page.locator('[data-pair="base"]')).toBeHidden();
 
       const panel = page.locator('[data-testid="build-panel"]');
       await expect(panel).toBeVisible();
@@ -1735,6 +1881,9 @@ test.describe("sidecar synthesize", () => {
       // CN」) names the sentence — the same donor swap countertruth's
       // conversion accepted.
       await expect(weightSection).toContainText("2 档全部取自 Maple Mono NF CN");
+      const names = panel.locator(".report-section").filter({ hasText: "来源字体" });
+      await expect(names.locator(".report-fact-label")).toHaveText([baseName2!, donorName2!]);
+      await expect(panel).toContainText("首个字面 400 常规");
       await expect(
         weightSection
           .locator('[data-role="report-tag"]')
@@ -1746,36 +1895,24 @@ test.describe("sidecar synthesize", () => {
       ).toEqual(["400", "700"]);
       expect(
         await weightGrid.locator("tbody td").allTextContents(),
-      ).toEqual(["✓", "无", "✓", "无"]);
+      ).toEqual(["✓", "无", "中文 400", "无"]);
 
-      // The saved artifact is the family collection (ttcf magic); its
-      // first face parses as the merged font (中 + a Nerd Font
-      // powerline glyph — the manifest-resolved sources both grafted).
+      // Both weights must include Han and the Nerd Font powerline glyph.
       const savedPath = saved[0]!;
       expect(savedPath.endsWith("ChHsich.ttc")).toBe(true);
       const bytes = readFileSync(savedPath);
       expect(bytes.subarray(0, 4).toString("latin1")).toBe("ttcf");
       const meta = await scanMeta(serveUrl, savedPath);
       expect(meta.family).toBe("ChHsich");
-      expect(covers(meta.intervals, 0x4e2d)); // 中
-      expect(covers(meta.intervals, 0xe0b0)); // a Nerd Font powerline glyph
+      expectSavedFaces(meta, [[400, false], [700, false]], [0x4e2d, 0xe0b0]);
     } finally {
       await service.dispose();
     }
   });
 
-  // Round 14 — the owner's P0: a catalog pick the /fonts listing CAN
-  // see resolved through the PATH form, and that form dropped the
-  // family-cut pattern — the reference narrowed to the representative
-  // face alone and the owner's report showed ONE weight slot where the
-  // family ships sixteen (the Tauri sidecar's font-dir IS the catalog
-  // storage, so EVERY pick there takes the path form). The /fonts scan
-  // now descends one level into the extracted-family directories
-  // (round 14), and every catalog pick carries its cut pattern in
-  // either form. This test pins the path form: the same fetched-layout
-  // serve as the catalog-form test above, watched over the fonts dir
-  // itself, plus the weight-mode wiring the pattern keeps alive.
-  test("a catalog pick the /fonts listing sees submits the path form with the family-cut pattern", async ({
+  // The index and release cache contain identically named files. Only
+  // the latter are the faces the user actually previewed.
+  test("a matching /fonts basename does not divert the pick from the verified cache", async ({
     page,
   }) => {
     test.setTimeout(180_000);
@@ -1985,25 +2122,21 @@ test.describe("sidecar synthesize", () => {
       );
       await waitForFontsReady(page);
 
-      // The path form carries the family-cut pattern on BOTH refs
-      // (round 14): the base's pattern keeps the pick the family, and
-      // the donor's pools its cut's faces into nearest matching. A
-      // known two-face base resolves the auto format as ttc.
+      // Both members survive the pick, so the result is a collection.
       const bodyPromise = captureBody();
       const synthesize = page.locator(".topbar [data-role='synthesize']");
       await expect(synthesize).toHaveAttribute("aria-disabled", "false");
       await pointerClick(page, synthesize);
       const body = await bodyPromise;
       expect(body.base).toEqual({
-        path: resolve(fontsDir, "JetBrainsMono", baseFace),
-        pattern: "JetBrainsMonoNerdFont-*.ttf",
+        faces: [
+          { path: resolve(catalogCache, "JetBrainsMono", baseFace), face: 0 },
+          { path: resolve(catalogCache, "JetBrainsMono", boldFace), face: 0 },
+        ],
       });
-      expect(body.donors).toEqual([
-        {
-          path: resolve(fontsDir, "MapleMono-NF-CN", donorFace),
-          pattern: "MapleMono-NF-CN-*.ttf",
-        },
-      ]);
+      expect(body.donors).toEqual([{
+        faces: [{ path: resolve(catalogCache, "MapleMono-NF-CN", donorFace), face: 0 }],
+      }]);
       expect(body.output).toEqual({ format: "ttc", family: "ChHsich" });
 
       const panel = page.locator('[data-testid="build-panel"]');
@@ -2012,9 +2145,7 @@ test.describe("sidecar synthesize", () => {
         { timeout: 120_000 },
       );
 
-      // The weight-mode wiring the pattern keeps alive (round 14): the
-      // 字重合并方式 donor mode intersects the pattern's faces — the
-      // base's {400, 700} against the donor's {400} keeps one slot.
+      // Donor mode follows the donor's sole weight, 400.
       const weightRow = page.locator(
         ".settings-rows [data-setting='weightMode']",
       );
@@ -2031,7 +2162,8 @@ test.describe("sidecar synthesize", () => {
       await pointerClick(page, synthesize);
       const modeBody = await modeBodyPromise;
       expect(modeBody.base).toEqual(body.base);
-      expect(modeBody.weights).toEqual([{ weight: 400 }]);
+      expect(modeBody.weight_mode).toBe("donor");
+      expect(modeBody.output).toMatchObject({ format: "ttf" });
       await expect(
         panel.locator("[data-build-stage]").last(),
       ).toHaveText("完成", { timeout: 120_000 });

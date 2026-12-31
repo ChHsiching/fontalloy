@@ -2,9 +2,9 @@
 scans run (spec #25 aftermath, the 8 GB incident).
 
 Invoked as ``python -m fontalloy_core.font_worker <job.json>`` by
-:func:`fontalloy_core.quota.run_worker`; the parent applies the hard
-memory quota (a Windows Job Object's commit limit, or RLIMIT_AS on
-POSIX) around this process. The job travels as a JSON file — paths
+:func:`fontalloy_core.quota.run_worker`. A Windows Job Object or the
+POSIX address-space limit applies before the worker reads the job.
+The job travels as a JSON file — paths
 and family names carry spaces and non-ASCII — and results flow back
 the same way, through the result files the job names, so nothing
 large ever crosses a pipe.
@@ -16,13 +16,10 @@ Commands:
     intervals, placeholder flags, preview subset) and write it as the
     family's on-disk document-cache entry — the exact JSON the serve
     parent later serves from :meth:`fontalloy_core.family_docs
-    .FamilyDocuments.documents`. A family whose computation fails
-    still gets a result file carrying the error, so the parent can
-    surface a precise per-family message instead of guessing which
-    family a dead child was on. ``MemoryError`` — the OS refusing an
-    allocation past the quota — converts into the family's error
-    entry and the dedicated exit code; anything else is written per
-    family and the batch continues.
+    .FamilyDocuments.documents`. Recoverable errors belong to this
+    batch only. A quota failure leaves the interrupted family without
+    a result and exits with a dedicated code. The parent attributes
+    the failure to that first unfinished family.
 
 ``scan-font-dirs`` / ``scan-system-files`` / ``scan-local-files``
     The per-file parse batches behind the ``/fonts`` enumeration, the
@@ -44,16 +41,18 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from fontalloy_core.quota import EXIT_QUOTA
+from fontalloy_core.quota import EXIT_QUOTA, limit_darwin_worker, quota_mb
 
 
 def main(argv: list[str]) -> int:
     if len(argv) != 1:
         print("usage: python -m fontalloy_core.font_worker <job.json>", file=sys.stderr)
         return 2
-    job = json.loads(Path(argv[0]).read_text(encoding="utf-8"))
-    command = job.get("command")
     try:
+        if sys.platform == "darwin":
+            limit_darwin_worker(quota_mb())
+        job = json.loads(Path(argv[0]).read_text(encoding="utf-8"))
+        command = job.get("command")
         if command == "family-documents":
             _family_documents(job)
         elif command == "scan-font-dirs":
@@ -62,13 +61,22 @@ def main(argv: list[str]) -> int:
             _scan_system_files(job)
         elif command == "scan-local-files":
             _scan_local_files(job)
+        elif command == "measure-preview":
+            _measure_preview(job)
+        elif command == "web-face":
+            from fontalloy_core.preview_raster import write_web_face
+
+            write_web_face(job)
+        elif command == "preview-raster":
+            from fontalloy_core.preview_raster import write_preview
+
+            write_preview(job)
         else:
             print(f"font-worker: unknown command {command!r}", file=sys.stderr)
             return 2
     except MemoryError:
-        # The OS refused an allocation: the quota held. The failing
-        # unit's error entry was already written by its handler; the
-        # exit code tells the parent this was containment, not a bug.
+        # The exit code identifies the first unfinished unit as a
+        # quota failure, even when there is no memory left to write JSON.
         print("font-worker: memory quota exceeded", file=sys.stderr)
         return EXIT_QUOTA
     return 0
@@ -78,10 +86,11 @@ def _write_json(path: Path, body: dict[str, Any]) -> None:
     """Atomically write one result file (temp + replace, the catalog
     sync's marker discipline: a killed run never leaves a torn JSON
     a consumer could mistake for a result)."""
+    from fontalloy_core.atomic import atomic_target
+
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(path.name + ".part")
-    temp.write_text(json.dumps(body, ensure_ascii=False), encoding="utf-8")
-    temp.replace(path)
+    with atomic_target(path) as temp:
+        temp.write_text(json.dumps(body, ensure_ascii=False), encoding="utf-8")
 
 
 def _family_documents(job: dict[str, Any]) -> None:
@@ -101,20 +110,8 @@ def _family_documents(job: dict[str, Any]) -> None:
                 preview_dir=preview_dir,
             )
         except MemoryError:
-            _write_json(
-                target,
-                {
-                    "schema": body_schema(),
-                    "key": spec["key"],
-                    "error": (
-                        f"{spec['family']}: the document computation exceeded "
-                        "its memory quota and was contained in the worker "
-                        "process (the face never parsed in the serve); the "
-                        "family stays uncached until the serve restarts or "
-                        "the release changes"
-                    ),
-                },
-            )
+            # Writing a completed result here would blame the next
+            # untouched family when the parent sees EXIT_QUOTA.
             raise
         except Exception as exc:  # one broken family never kills the batch
             _write_json(
@@ -122,6 +119,7 @@ def _family_documents(job: dict[str, Any]) -> None:
                 {
                     "schema": body_schema(),
                     "key": spec["key"],
+                    "attempt": job.get("attempt"),
                     "error": f"{spec['family']}: document computation failed: {exc!r}",
                 },
             )
@@ -156,11 +154,15 @@ def _scan_font_dirs(job: dict[str, Any]) -> None:
                     face.italic,
                     face.variable,
                     face.style_consistent,
+                    face.width_class,
                 ]
                 for family in scan_families([Path(raw)])
                 for face in family.faces
             ]
             files[raw] = {"error": False, "faces": rows}
+        except MemoryError:
+            # A quota failure is not evidence that the font is unreadable.
+            raise
         except Exception:
             files[raw] = {"error": True, "faces": []}
         _yield_between_files()
@@ -180,6 +182,8 @@ def _scan_system_files(job: dict[str, Any]) -> None:
                 "subfamily": face.subfamily,
                 "weight": face.weight,
                 "italic": face.italic,
+                "style_consistent": face.style_consistent,
+                "width_class": face.width_class,
                 "latin": face.latin,
                 "cjk": face.cjk,
                 "intervals": [[start, end] for start, end in face.intervals],
@@ -208,6 +212,32 @@ def _scan_local_files(job: dict[str, Any]) -> None:
             }
         yield_between_files()
     _write_json(Path(job["out"]), {"files": files})
+
+
+def _measure_preview(job: dict[str, Any]) -> None:
+    """Measure a source face without grafting any outlines."""
+    from dataclasses import asdict
+
+    from fontalloy_core.errors import FontAlloyError
+    from fontalloy_core.load import load_face
+    from fontalloy_core.normalize import measure_base, measure_donor
+    from fontalloy_core.recipe import FontRef
+
+    out = Path(job["out"])
+    if job["role"] == "raster":
+        from fontTools.ttLib import TTFont
+        from fontalloy_core.preview_raster import raster_settings
+
+        with TTFont(job["path"], fontNumber=job["index"], lazy=True) as font:
+            _write_json(out, raster_settings(font))
+        return
+    try:
+        ref = FontRef(path=Path(job["path"]), face=job["index"])
+        with load_face(ref, role=job["role"]).font as font:
+            metrics = measure_base(font) if job["role"] == "base" else measure_donor(font)
+            _write_json(out, asdict(metrics))
+    except FontAlloyError as exc:
+        _write_json(out, {"error": str(exc)})
 
 
 if __name__ == "__main__":

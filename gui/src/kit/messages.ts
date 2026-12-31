@@ -90,6 +90,8 @@ export interface KitMessageAction {
 
 /** One dismissable outcome card. */
 export interface KitMessage {
+  /** A reversible action can expire before its countdown ends. */
+  isActive?: () => boolean;
   /**
    * Status icon (the at-a-glance verdict). Defaults to `check`; a
    * partially-ineffective outcome passes `warn` — the tone colors it.
@@ -140,6 +142,8 @@ export interface KitMessage {
 export interface MessageStack {
   /** Append a message (the oldest drops past the visible cap). */
   push(message: KitMessage): void;
+  /** Remove outcomes that no longer apply, leaving other cards alone. */
+  refresh(): void;
 }
 
 /** How many cards stay stacked (the oldest is dropped past it). */
@@ -226,7 +230,9 @@ export function mountMessageStack(
   stack.setAttribute("aria-label", "操作消息");
   host.appendChild(stack);
 
+  const checks = new WeakMap<Element, () => void>();
   const dismiss = (card: HTMLElement): void => {
+    checks.delete(card);
     card.classList.remove("enter");
     card.classList.add("leave");
     // The leave transition is transform+opacity; remove when it
@@ -395,8 +401,21 @@ export function mountMessageStack(
       countdown?.stop();
       dismiss(card);
     });
+    const active = message.isActive;
+    if (active) {
+      checks.set(card, () => {
+        if (active()) return;
+        countdown?.stop();
+        dismiss(card);
+      });
+    }
     stack.appendChild(card);
   };
 
-  return { push };
+  return {
+    push,
+    refresh() {
+      for (const card of stack.children) checks.get(card)?.();
+    },
+  };
 }

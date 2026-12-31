@@ -132,6 +132,30 @@
   display: flex;
   align-items: center;
   gap: 4px;
+  min-width: 0;
+}
+
+/* Long names share the remaining space. Wrapping the build button
+   would move the entire grid when the second family is selected. */
+.kit-font-pair .kit-tag {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.kit-topbar .kit-btn {
+  white-space: nowrap;
+}
+
+@media (max-width: 1060px) {
+  .kit-topbar {
+    gap: 8px;
+    padding-inline: 12px;
+  }
+
+  .kit-topbar .kit-fontname-input {
+    width: 140px;
+  }
 }
 
 .kit-pair-plus {
@@ -413,6 +437,15 @@
   animation: kit-pop-in 0.2s var(--spring-out);
 }
 
+/* A visibility-hidden glyph still participates in font matching. Once
+   the detail fades out, remove it from layout so reopening a TTC cannot
+   load every lighter face on the way to Regular. */
+.kit-pop[data-char-popup]:not(.open) {
+  display: none;
+  transition: opacity 150ms var(--spring-out), transform 150ms var(--spring-out),
+    visibility 150ms, display 150ms allow-discrete;
+}
+
 .kit-pop h5 {
   margin: 0 0 2px;
   font-size: 13px;
@@ -474,8 +507,11 @@
  * so no border ever rendered there — the validated look has no divider
  * (round 4 audit). */
 .kit-pop .kit-pop-glyph {
-  font-size: 44px;
-  text-align: center;
+  --glyph-size: 44px;
+  font-size: var(--glyph-size);
+  display: flex;
+  align-items: center;
+  justify-content: center;
   padding: 4px 0 8px;
   margin-bottom: 8px;
 }
@@ -665,6 +701,12 @@
 .kit-setname {
   color: var(--ink2);
   font-size: 12px;
+}
+
+.kit-setnote {
+  margin-left: auto;
+  color: var(--ink2);
+  font-size: 11px;
 }
 
 /* Worked-example table — chrome carried verbatim from the prototype. */
@@ -876,8 +918,12 @@
 .kit-fsel .kit-hd .kit-hdc {
   flex: 1;
   min-width: 0;
+  /* Reserve the name and metadata lines. A late English pick must not
+     move the open Chinese list out from under the pointer. */
+  min-height: 34px;
   display: flex;
   flex-direction: column;
+  justify-content: center;
   gap: 2px;
 }
 
@@ -1702,49 +1748,31 @@
 
 /* ============ action bar (toolrow) ============ */
 
-/*
- * One-row discipline: real block labels (CJK 统一表意文字, CJK 兼容表意
- * 文字) run far wider than the prototype's short draft labels, and the
- * prototype's flex-wrap:wrap then orphans 按编码指定 onto a second row at
- * 1440px. The row never wraps; the fixed clusters are pinned (their text
- * must not re-wrap internally), and the pressure is absorbed by the
- * compressible ones — the pager cluster and the 永 locate box shrink
- * (min-width floors + ellipsis on the page label) exactly like the
- * prototype's single-row chrome at its own widths.
- */
-.kit-toolrow {
+/* Keep paging and editing together. At narrow widths this entire group
+ * moves below the source controls so the page number stays clickable. */
+.kit-toolrow,
+.kit-grid-tools {
   display: flex;
   gap: 6px;
   align-items: center;
+  white-space: nowrap;
+}
+
+.kit-toolrow {
   padding: 6px 14px;
   border-bottom: 1px solid var(--ln);
   flex: none;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
+}
+
+.kit-grid-tools {
+  flex: 1 0 auto;
 }
 
 .kit-toolrow .kit-grow {
   flex: 1;
 }
 
-/* Fixed clusters: labels, segments, buttons, dividers, legend. */
-.kit-toolrow > .kit-lab,
-.kit-toolrow > .kit-mseg,
-.kit-toolrow > .kit-btn,
-.kit-toolrow > .kit-div,
-.kit-toolrow > .kit-legend,
-.kit-toolrow > .kit-cnt {
-  flex: none;
-}
-
-.kit-toolrow > .kit-lab {
-  white-space: nowrap;
-}
-
-.kit-toolrow > .kit-legend {
-  white-space: nowrap;
-}
-
-/* Compressible: the locate box shrinks below its resting width. */
 .kit-toolrow input {
   background: var(--sf);
   border: 1px solid var(--ln2);
@@ -1752,7 +1780,23 @@
   padding: 0 10px;
   min-height: 28px;
   font-size: 12px;
-  min-width: 84px;
+  width: 120px;
+}
+
+@media (max-width: 1399px) {
+  .kit-toolrow,
+  .kit-grid-tools {
+    gap: 4px;
+  }
+
+  .kit-toolrow .kit-assign button,
+  .kit-toolrow .kit-btn.sm {
+    padding-inline: 7px;
+  }
+
+  .kit-toolrow input[data-role="locate"] {
+    width: 92px;
+  }
 }
 
 .kit-toolrow input::placeholder {
@@ -1789,29 +1833,15 @@
   background: var(--ac);
 }
 
-/* Compressible: the pager cluster keeps one line but yields width.
- * Round 6: the arrows are inline-SVG chevrons in flex-centered
- * buttons (the ‹ › TEXT glyphs hugged the baseline and read low next
- * to the CJK label — the same optical class as the ? button). */
 .kit-pgc {
   display: inline-flex;
   align-items: center;
   gap: 2px;
   color: var(--ink3);
   font-size: 11px;
-  min-width: 0;
-  flex: 0 1 auto;
-  white-space: nowrap;
+  flex: none;
 }
 
-.kit-pgc .kit-num {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-/* Click-editable page label (jump-to-page): reads as the same text,
- * but shows it is clickable. */
 .kit-pgc .kit-num:not([hidden]) {
   border-radius: 4px;
   padding: 1px 4px;
@@ -1876,14 +1906,54 @@
 }
 
 .kit-grid {
+  --glyph-size: calc(var(--cell, 40px) * 0.44);
   display: grid;
   gap: 3px;
   align-content: start;
   grid-template-columns: repeat(auto-fill, minmax(var(--cell, 40px), 1fr));
 }
 
+/* Keep reference shapes stable when the resolver marks a cell missing
+   and when its detail opens. Assigned faces override this stack. */
+.charmap-grid .kit-grid,
+.kit-pop .kit-pop-glyph {
+  font-family: "Segoe UI", "Microsoft YaHei", monospace;
+}
+
+.kit-grid-row {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: inherit;
+  column-gap: inherit;
+  content-visibility: auto;
+  /* Offscreen and painted rows share the same height. Letting the
+     widest fractional track size painted rows can move the scroll
+     anchor by a pixel and dismiss the detail after a resize. */
+  block-size: var(--row-height, 40px);
+  overflow-clip-margin: 4px;
+}
+
+/* Keep offscreen squares as scroll targets. A font change can flip
+   hundreds of cells between covered and missing. Leave their frames
+   and text metrics alone until the row approaches the viewport. */
+.kit-grid-row.deferred .kit-cell:not(:focus-within) {
+  display: block;
+  content-visibility: hidden;
+  transition: none;
+  background: none;
+  border: 0;
+  border-radius: 0;
+  font: inherit;
+}
+
+.kit-grid-row.deferred .kit-cell:not(:focus-within) > * {
+  display: none;
+}
+
 .kit-cell {
   position: relative;
+  /* Replacing a preview only changes the contents of a fixed square. */
+  contain: layout style;
   aspect-ratio: 1;
   display: flex;
   align-items: center;
@@ -1891,18 +1961,21 @@
   background: var(--sf);
   border: 1px solid var(--ln);
   border-radius: 8px;
-  font-size: calc(var(--cell, 40px) * 0.44);
+  font-size: var(--glyph-size);
   user-select: none;
   min-width: 0;
   overflow: hidden;
-  transition: border-color 100ms ease-out, background-color 100ms ease-out,
-    transform 150ms var(--spring);
+  /* A font change can flip every cell between covered and missing at
+     once. Animate colors only on the cell the pointer is interacting with. */
+  transition: transform 150ms var(--spring);
 }
 
 /* Hover stays neutral; the accent belongs to the selected state only. */
 .kit-cell:hover {
   border-color: var(--ln2);
   background: var(--sf2);
+  transition: border-color 100ms ease-out, background-color 100ms ease-out,
+    transform 150ms var(--spring);
 }
 
 @media (hover: hover) {
@@ -1950,20 +2023,70 @@
   border-color: var(--dgr);
 }
 
+.kit-cell.miss.sel {
+  border-color: var(--ac);
+  box-shadow: 0 0 0 2px var(--ac);
+}
+
+.kit-cell.miss.sel.cur {
+  box-shadow: 0 0 0 2px var(--ac),
+    inset 0 0 0 2px var(--sf), inset 0 0 0 3px var(--ac);
+}
+
+/* With no verdict yet, center the code and leave the frame neutral. */
+.kit-cell[data-nofallback]:not(.miss) .ch {
+  display: none;
+}
+
+/* A crossed box distinguishes unmapped icons from the font's own placeholder. */
+.kit-cell.miss[data-nofallback]::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 34%;
+  transform: translate(-50%, -50%);
+  width: 12px;
+  height: 12px;
+  border: 1.5px dashed var(--dgr);
+  border-radius: 3px;
+  background: linear-gradient(to top right, transparent 44%, var(--dgr) 44% 56%, transparent 56%);
+  pointer-events: none;
+}
+
 .kit-cell.miss .ch {
-  opacity: 0.6;
+  /* Fade the reference ink without a separate opacity layer per cell. */
+  color: color-mix(in srgb, currentColor 60%, transparent);
 }
 
 .kit-cell.hascp {
+  --glyph-size: calc(var(--cell, 40px) * 0.3);
   flex-direction: column;
   gap: 1px;
 }
 
-.kit-cell.hascp .ch {
-  font-size: calc(var(--cell, 40px) * 0.3);
+/* Center the output advance, including any width reserved by the grid.
+   Anchor single glyphs to the same baseline even when their source fonts
+   have different line metrics. The 1.5 em frame centers the CJK em box
+   from -0.12 to 0.88 em (ADR-0003), using the unscaled output em. */
+.kit-cell .ch,
+.kit-pop-glyph .ch {
+  height: calc(1.5 * var(--glyph-size));
+  flex: none;
+  line-height: 0;
+  white-space: pre;
+  text-rendering: geometricPrecision;
+}
+
+.kit-cell .ch::before,
+.kit-pop-glyph .ch::before {
+  content: "";
+  display: inline-block;
+  height: calc((0.75 + 0.38) * var(--glyph-size));
 }
 
 .kit-cell .cp {
+  /* A picked icon or placeholder face may lack the hexadecimal digits. */
+  font-family: system-ui, "Segoe UI", "Microsoft YaHei", sans-serif;
   font-size: 8.5px;
   color: var(--ink3);
   font-variant-numeric: tabular-nums;
@@ -2095,6 +2218,47 @@
 .kit-sc-h .kit-cselw {
   width: auto;
   min-width: 130px;
+}
+
+[data-fallback-note],
+[data-font-loading] {
+  font-size: 11px;
+  color: var(--ink2);
+}
+
+.kit-doc [aria-busy="true"] > span {
+  visibility: hidden;
+}
+
+/* The merger freezes the default optical size. Letting the browser
+ * pick a display instance changes both outlines and advances. */
+.kit-fp .kit-nm,
+.kit-hdc b,
+.kit-cell .ch,
+.kit-pop-glyph,
+.kit-term [data-cp],
+.kit-code [data-cp],
+.kit-doc [data-cp] {
+  font-optical-sizing: none;
+  font-synthesis: none;
+}
+
+/* The scene controls line spacing. Giving each character its own full
+ * leading makes a mixed line inherit the tallest ascent and deepest
+ * descent from different fonts. Keep the shared baseline and ink size. */
+.kit-term [data-cp],
+.kit-code [data-cp],
+.kit-doc [data-cp] {
+  line-height: 1;
+  /* Match fractional grid advances. Hinting can otherwise round a 7.8px
+     Latin cell to 8px while its double-width neighbor stays at 15.6px. */
+  text-rendering: geometricPrecision;
+}
+
+.kit-sc [data-fallback],
+.kit-zf [data-fallback] {
+  text-decoration: underline dotted currentColor;
+  text-underline-offset: 0.18em;
 }
 
 .kit-zb {

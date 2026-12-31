@@ -34,13 +34,11 @@
 import { fitPopup } from "./position";
 
 export interface CharPopupFacts {
-  /** The character (rendered large in `glyphFamily`). */
+  /** Empty for unmapped icons, where a system fallback would invent ink. */
   glyph: string;
-  /**
-   * Font stack for the glyph; omitted for the missing treatment (the
-   * dim 'Microsoft YaHei' system reference face, like the prototype).
-   */
+  /** Use the actual source for covered glyphs and known placeholders. */
   glyphFamily?: string;
+  glyphStyle?: Partial<CSSStyleDeclaration>;
   /** True when no pick covers the glyph (the dim missing treatment). */
   missing?: boolean;
   /** Code label ("U+4E2D"), rendered in the accent mono. */
@@ -55,6 +53,8 @@ export interface CharPopupFacts {
   classification?: string;
   /** The 来自 X line / the missing-glyph copy. */
   from: string;
+  /** Preview weight and style, including any different source face. */
+  face?: string;
   /**
    * Ineffective-assignment reason (round 7): when a rule declares a
    * side whose font lacks this codepoint (absence never overrides), a
@@ -80,12 +80,13 @@ export interface CharPopupFacts {
 export interface CharPopup {
   openAt(cell: HTMLElement, facts: CharPopupFacts): void;
   /**
-   * Re-render the OPEN popup's facts in place (same anchor): the
+   * Re-render the OPEN popup for the same character. The grid can
+   * replace its cell when a resize changes page boundaries. The
    * verdicts ride the serve's resolve document, which lands ASYNC —
    * a popup opened before the document settled must not keep showing
    * the no-document placeholder facts forever.
    */
-  refresh(facts: CharPopupFacts): void;
+  refresh(facts: CharPopupFacts, cell: HTMLElement | undefined): void;
   isOpen(): boolean;
   close(): void;
 }
@@ -100,6 +101,9 @@ export function mountCharPopup(): CharPopup {
   const glyph = document.createElement("div");
   glyph.className = "kit-pop-glyph";
   glyph.dataset.role = "char-glyph";
+  const ink = document.createElement("span");
+  ink.className = "ch";
+  glyph.append(ink);
 
   // The code line is a flex row (round 20): the mono code text first,
   // the classification qualifier tag flush right, wrapping whole to
@@ -118,6 +122,10 @@ export function mountCharPopup(): CharPopup {
   const from = document.createElement("div");
   from.className = "kit-pop-from";
   from.dataset.role = "char-from";
+
+  const face = document.createElement("div");
+  face.className = "kit-pop-from";
+  face.dataset.role = "char-face";
 
   const note = document.createElement("div");
   note.className = "kit-pop-note";
@@ -151,7 +159,7 @@ export function mountCharPopup(): CharPopup {
   reset.dataset.role = "char-reset";
   reset.textContent = "恢复默认";
 
-  popup.append(glyph, code, from, note, btns, reset);
+  popup.append(glyph, code, from, face, note, btns, reset);
   document.body.appendChild(popup);
 
   let anchorCell: HTMLElement | null = null;
@@ -165,7 +173,7 @@ export function mountCharPopup(): CharPopup {
   };
 
   const render = (next: CharPopupFacts): void => {
-    glyph.textContent = next.glyph;
+    ink.textContent = next.glyph;
     codeText.textContent = next.code;
     // The classification tag paints only when there is one (the same
     // explicit-display discipline as the note line — an empty chip
@@ -173,25 +181,21 @@ export function mountCharPopup(): CharPopup {
     classification.textContent = next.classification ?? "";
     classification.style.display = next.classification ? "" : "none";
     from.textContent = next.from;
+    face.textContent = next.face ?? "";
+    face.style.display = next.face ? "" : "none";
     note.textContent = next.note ?? "";
     // Show = an EXPLICIT inline "block". Clearing the inline style
     // ("") would fall back to the sheet's `display:none` default
     // (both lines are hidden-by-default in kit.css) and the copy
     // would never render — round 11, owner item 8.
     note.style.display = next.note ? "block" : "none";
-    if (next.missing || !next.glyphFamily) {
-      glyph.style.fontFamily = "'Microsoft YaHei',serif";
-      // The missing treatment stays a DISTINCT tier below a covered
-      // glyph's --ink, but legible: measured on --sf, --ink3 reads
-      // 4.4:1 (dark) — nominally AA-large, practically illegible for a
-      // thin-stroke 44px glyph outline (the owner's r31v2 verdict);
-      // --ink2 reads 7.1:1 dark / 7.9:1 light against --ink's 14.6/17.9,
-      // so missing-vs-covered stays obvious at reading strength.
-      glyph.style.color = next.missing ? "var(--ink2)" : "";
-    } else {
-      glyph.style.fontFamily = next.glyphFamily;
-      glyph.style.color = "";
-    }
+    ink.removeAttribute("style");
+    if (next.glyphStyle) Object.assign(ink.style, next.glyphStyle);
+    glyph.style.display = next.glyph ? "" : "none";
+    glyph.style.fontFamily = next.glyphFamily ?? "";
+    // --ink2 keeps the missing treatment distinct and legible even
+    // on the thin strokes of a 44px glyph (round 31v2).
+    glyph.style.color = next.missing ? "var(--ink2)" : "";
     baseBtn.style.display = next.showBase ? "" : "none";
     donorBtn.style.display = next.showDonor ? "" : "none";
     // Round 8: a side whose font lacks this codepoint disables its
@@ -210,19 +214,37 @@ export function mountCharPopup(): CharPopup {
     reset.style.display = next.showReset ? "" : "none";
   };
 
+  const placeAt = (cell: HTMLElement): void => {
+    // Hover scales a cell around its center. Its animated edges would
+    // leave the glyph a pixel away from where a faster click put it.
+    const box = cell.getBoundingClientRect();
+    const width = cell.offsetWidth;
+    const height = cell.offsetHeight;
+    const left = Math.round(box.left + (box.width - width) / 2);
+    const top = Math.round(box.top + (box.height - height) / 2);
+    fitPopup(popup, new DOMRect(left, top, width, height));
+  };
+
   const openAt = (cell: HTMLElement, next: CharPopupFacts): void => {
     if (facts !== null && facts !== next) close();
     anchorCell = cell;
     facts = next;
     render(next);
     popup.classList.add("open");
-    fitPopup(popup, cell.getBoundingClientRect());
+    placeAt(cell);
   };
 
-  const refresh = (next: CharPopupFacts): void => {
+  const refresh = (next: CharPopupFacts, cell: HTMLElement | undefined): void => {
     if (facts === null) return; // nothing open to refresh
+    // Keyboard navigation can change the cursor without an outside click.
+    if (!cell?.isConnected || facts.code !== next.code) {
+      close();
+      return;
+    }
+    anchorCell = cell;
     facts = next;
     render(next);
+    placeAt(cell);
   };
 
   baseBtn.addEventListener("click", () => {
@@ -258,7 +280,7 @@ export function mountCharPopup(): CharPopup {
   });
   window.addEventListener("resize", () => {
     if (facts !== null && anchorCell !== null && anchorCell.isConnected) {
-      fitPopup(popup, anchorCell.getBoundingClientRect());
+      placeAt(anchorCell);
     }
   });
 

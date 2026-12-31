@@ -281,9 +281,6 @@ export function mountActionBar(
     locateInput ??= (() => {
       const input = document.createElement("input");
       input.setAttribute("aria-label", "定位");
-      // Shrink floor for the one-row discipline (the sheet owns the
-      // resting width; inline 120px would block the shrink).
-      input.style.minWidth = "84px";
       input.dataset.role = "locate";
       input.addEventListener("keydown", (e) => {
         if (e.key === "Enter" && props.onLocate) {
@@ -421,10 +418,13 @@ export function mountActionBar(
       }
     }
 
-    el.appendChild(
+    const tools = document.createElement("div");
+    tools.className = "kit-grid-tools";
+    el.appendChild(tools);
+    tools.appendChild(
       toggleButton("多选", props.multi, props.onToggleMulti, "toggle-multi"),
     );
-    el.appendChild(
+    tools.appendChild(
       toggleButton(
         "编码",
         props.showCodepoints,
@@ -439,14 +439,14 @@ export function mountActionBar(
     undo.dataset.role = "undo";
     undo.disabled = !props.canUndo;
     undo.addEventListener("click", props.onUndo);
-    el.appendChild(undo);
+    tools.appendChild(undo);
 
     const grow = document.createElement("span");
     grow.className = "kit-grow";
-    el.appendChild(grow);
+    tools.appendChild(grow);
 
     if (props.page && props.page.count > 1) {
-      el.appendChild(gridPager(props.page));
+      tools.appendChild(gridPager(props.page));
     }
 
     if (props.adjustedLegend) {
@@ -470,13 +470,13 @@ export function mountActionBar(
           ),
       });
       legend.appendChild(legendHelp.anchor);
-      el.appendChild(legend);
+      tools.appendChild(legend);
     }
 
     if (props.onLocate) {
       const input = ensureLocateInput();
       input.placeholder = props.locatePlaceholder ?? "永 U+6C38";
-      el.appendChild(input);
+      tools.appendChild(input);
     } else if (locateInput?.isConnected) {
       locateInput.remove();
     }
@@ -488,7 +488,7 @@ export function mountActionBar(
       range.textContent = "按编码指定";
       range.dataset.role = "range-specify";
       range.addEventListener("click", () => props.onRangeSpecify!());
-      el.appendChild(range);
+      tools.appendChild(range);
     }
   };
 

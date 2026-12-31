@@ -56,6 +56,7 @@ export interface GridCellData {
   cursor?: boolean;
   /** CSS font-family stack for the glyph (the effective font). */
   fontFamily?: string;
+  glyphStyle?: Partial<CSSStyleDeclaration>;
   /**
    * Round 20: for a MISSING cell whose codepoint a picked font maps to
    * a suspected placeholder glyph — the cell KEEPS rendering the
@@ -64,9 +65,9 @@ export interface GridCellData {
    */
   placeholderFamily?: string;
   /**
-   * Round 20: for a MISSING cell nothing maps — the 图标 ranges render
-   * NO glyph at all (the codepoint row is the only content). The NF
-   * icon area has no fixed meanings: a fallback face's tofu would lie.
+   * A private icon has no fixed meaning outside its source font.
+   * Show only the codepoint until we have a face for it, even before
+   * the first selection or after the last font is unloaded.
    */
   noFallbackGlyph?: boolean;
   /** Codepoint label (e.g. "U+4E2D") exposed as data-cp for walkability. */
@@ -88,17 +89,14 @@ export function formatCodepoint(ch: string): string {
   return ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0");
 }
 
-/**
- * The UI font stack (tokens.css's body face). The codepoint label always
- * renders in it: the cell's own face — a winner font or a placeholder
- * mapping — may lack the label's digits and hex letters entirely, and a
- * label that follows the cell font stops reading as hex (f9: the audit
- * frames read "6E74" as "6■74", and the placeholder cells' "E000" as
- * "■000" — the box glyph standing in for the letter the font draws).
- */
-const CP_LABEL_FONT = 'system-ui, "Segoe UI", "Microsoft YaHei", sans-serif';
-
 export function gridCell(props: GridCellProps): HTMLElement {
+  const cell = createCell(props);
+  if (cell.classList.contains("hascp")) ensureLabel(cell);
+  return cell;
+}
+
+// Mounted grids attach codepoint labels when the row enters the scroll margin.
+function createCell(props: GridCellProps): HTMLElement {
   const { data } = props;
   const cell = document.createElement(
     props.interactive ? "button" : "span",
@@ -106,86 +104,85 @@ export function gridCell(props: GridCellProps): HTMLElement {
   if (props.interactive) (cell as HTMLButtonElement).type = "button";
   cell.dataset.ch = data.ch;
   if (data.cp) cell.dataset.cp = data.cp;
-  if (data.attrs) {
-    for (const [key, value] of Object.entries(data.attrs)) {
-      cell.dataset[key] = value;
-    }
-  }
-  cell.className =
-    "kit-cell" +
-    (data.adjusted ? " ov" : "") +
-    (data.state === "none" ? " miss" : "") +
-    (data.selected ? " sel" : "") +
-    (data.cursor ? " cur" : "");
-  if (data.state === "none") cell.setAttribute("aria-disabled", "true");
-
   const glyph = document.createElement("span");
   glyph.className = "ch";
-  glyph.textContent = data.ch;
   cell.appendChild(glyph);
-
-  // The codepoint row: 编码 mode shows it on every cell, and a missing
-  // glyph ALWAYS shows it (prototype: `if(S.showCP||w==='none')`) — the
-  // dashed cell is unrenderable ink, the codepoint is its only content.
-  const showCp = props.showCodepoint || data.state === "none";
-  if (showCp) {
-    const cp = document.createElement("span");
-    cp.className = "cp";
-    // The row shows the bare hex (the prototype's compact form); the
-    // cell's data-cp attribute keeps the full U+XXXX label. The label
-    // pins to the UI font (f9): it must never inherit the cell's
-    // winner/placeholder face, whatever that face covers.
-    cp.textContent = (data.cp ?? formatCodepoint(data.ch)).replace(/^U\+/, "");
-    cp.style.fontFamily = CP_LABEL_FONT;
-    cell.classList.add("hascp");
-    cell.appendChild(cp);
-  }
-
-  // Missing glyphs, three ways (round 20): a placeholder mapping keeps
-  // the FONT'S OWN glyph under the missing frame; an unmapped 图标-range
-  // codepoint renders NO glyph at all (no fallback tofu — the codepoint
-  // row is the only content); every other missing glyph falls back to a
-  // system reference face, clearly marked.
-  if (data.state === "none") {
-    if (data.placeholderFamily) {
-      cell.style.fontFamily = data.placeholderFamily;
-    } else if (data.noFallbackGlyph) {
-      glyph.textContent = "";
-      // f14: the emptied glyph area carries a visible "no glyph" mark —
-      // a small dashed strike box over the cell — plus a data hook.
-      // Without it the state is pixel-indistinguishable from any other
-      // dashed missing cell (the audit's f7 pair read as zero diff).
-      cell.dataset.nofallback = "true";
-      const mark = document.createElement("span");
-      mark.style.cssText =
-        "position:absolute;left:50%;top:34%;transform:translate(-50%,-50%);" +
-        "width:12px;height:12px;border:1.5px dashed var(--dgr);" +
-        "border-radius:3px;background:linear-gradient(to top right," +
-        "transparent 44%,var(--dgr) 44%,var(--dgr) 56%,transparent 56%);" +
-        "pointer-events:none;";
-      cell.appendChild(mark);
-    } else {
-      cell.style.fontFamily = "'Microsoft YaHei',serif";
-    }
-  } else {
-    cell.style.fontFamily = data.fontFamily ?? "";
-  }
-
-  // A SELECTED missing cell keeps an unmistakable ring (f14): the .sel
-  // accent can drown under the dashed danger frame, so the selection is
-  // restated inline — a 2px accent ring (and the accent border), with
-  // the details-cursor insets kept when both states coincide.
-  if (data.state === "none" && data.selected) {
-    cell.style.borderColor = "var(--ac)";
-    cell.style.boxShadow = data.cursor
-      ? "0 0 0 2px var(--ac), inset 0 0 0 2px var(--sf), inset 0 0 0 3px var(--ac)"
-      : "0 0 0 2px var(--ac)";
-  }
-
+  paintCell(cell, data, props.showCodepoint);
   if (props.interactive && props.onClick) {
     cell.addEventListener("click", () => props.onClick!(data, cell));
   }
   return cell;
+}
+
+// A cell keeps its codepoint for its lifetime. Reuse its label when
+// switching between missing and covered or toggling codepoint mode.
+const labels = new WeakMap<HTMLElement, HTMLElement>();
+
+function ensureLabel(cell: HTMLElement): void {
+  if (cell.childElementCount > 1) return;
+  let label = labels.get(cell);
+  if (!label) {
+    label = document.createElement("span");
+    label.className = "cp";
+    label.textContent = (cell.dataset.cp ?? formatCodepoint(cell.dataset.ch!)).replace(/^U\+/, "");
+    labels.set(cell, label);
+  }
+  cell.appendChild(label);
+}
+
+/** Refresh a cell in place only while it represents the same codepoint. */
+function paintCell(
+  cell: HTMLElement,
+  data: GridCellData,
+  showCodepoint?: boolean,
+  previous?: GridCellData,
+): void {
+  const glyph = cell.firstElementChild as HTMLElement;
+  if (previous?.attrs) {
+    for (const key of Object.keys(previous.attrs)) {
+      if (!data.attrs || !(key in data.attrs)) delete cell.dataset[key];
+    }
+  }
+  if (previous?.glyphStyle && previous.glyphStyle !== data.glyphStyle) glyph.removeAttribute("style");
+  if (data.attrs) {
+    for (const [key, value] of Object.entries(data.attrs)) {
+      if (previous?.attrs?.[key] !== value) cell.dataset[key] = value;
+    }
+  }
+  const missing = data.state === "none";
+  const noFallback = !data.placeholderFamily && data.noFallbackGlyph;
+  const showCp = showCodepoint || missing || noFallback;
+  const classes =
+    "kit-cell" +
+    (data.adjusted ? " ov" : "") +
+    (missing ? " miss" : "") +
+    (showCp ? " hascp" : "") +
+    (data.selected ? " sel" : "") +
+    (data.cursor ? " cur" : "");
+  if (cell.className !== classes) cell.className = classes;
+  if (missing !== (previous?.state === "none")) {
+    if (missing) cell.setAttribute("aria-disabled", "true");
+    else cell.removeAttribute("aria-disabled");
+  }
+  if (noFallback) {
+    if (!cell.hasAttribute("data-nofallback")) cell.dataset.nofallback = "true";
+  } else if (cell.hasAttribute("data-nofallback")) delete cell.dataset.nofallback;
+
+  // The font's own placeholder still renders. Unmapped icon cells
+  // intentionally have no fallback text. Other misses show a reference.
+  const family = missing ? data.placeholderFamily : data.fontFamily;
+  const oldFamily = previous?.state === "none" ? previous.placeholderFamily : previous?.fontFamily;
+  if (family !== oldFamily) cell.style.fontFamily = family ?? "";
+  const ch = noFallback ? "" : data.ch;
+  if (glyph.textContent !== ch) glyph.textContent = ch;
+  if (data.glyphStyle && previous?.glyphStyle !== data.glyphStyle) {
+    Object.assign(glyph.style, data.glyphStyle);
+  }
+
+  // Update the codepoint and coverage on every cell. Defer attaching
+  // hundreds of missing-glyph labels until their rows can display them.
+  if (!showCp) glyph.nextElementSibling?.remove();
+  else if (cell.parentElement && !cell.parentElement.classList.contains("deferred")) ensureLabel(cell);
 }
 
 export interface CharGridProps {
@@ -197,12 +194,10 @@ export interface CharGridProps {
   onCellClick?(data: GridCellData, cell: HTMLElement): void;
   /**
    * The grid's live COLUMN count (PRODUCT-EXTENSION for the responsive
-   * page fill, round 5): reported after every render and on container
-   * resizes, so the consumer can page in full rows (a page size that is
-   * a multiple of the column count never leaves a partial last row on a
-   * non-final page).
+   * page fill, round 5). On a resize, report the previous nearby cursor
+   * so the consumer can find its new page before the rows are replaced.
    */
-  onColumns?(columns: number): void;
+  onColumns?(columns: number, cursor?: string): void;
 }
 
 export interface CharGrid {
@@ -223,49 +218,126 @@ export function mountCharGrid(host: HTMLElement): CharGrid {
   wrap.appendChild(grid);
   host.appendChild(wrap);
 
-  let cells = new Map<string, HTMLElement>();
-  let onColumns: ((columns: number) => void) | undefined;
+  const cells = new Map<string, HTMLElement>();
+  let previous: readonly GridCellData[] = [];
+  let nodes: HTMLElement[] = [];
+  let columns = 0;
+  let onColumns: CharGridProps["onColumns"];
 
-  /** Report the laid-out column count (0 when the grid has no tracks). */
-  const measureColumns = (): void => {
-    const tracks = getComputedStyle(grid).gridTemplateColumns;
-    const columns = tracks.trim() === "" || tracks === "none"
-      ? 0
-      : tracks.split(/\s+/).length;
-    if (columns > 0) onColumns?.(columns);
+  // Chromium can pre-render the entire page with content-visibility:auto.
+  // Bound shaping to the scrollport plus three rows on either side. Keep
+  // the outer boxes addressable for locate, selection and keyboard focus.
+  const nearby = new IntersectionObserver(
+    (entries) => {
+      // Detaching the map for scene mode makes every row non-intersecting.
+      // Keep the old viewport until resize has re-paged its visible cursor.
+      if (!wrap.isConnected) return;
+      for (const entry of entries) {
+        entry.target.classList.toggle("deferred", !entry.isIntersecting);
+        if (entry.isIntersecting) {
+          for (const cell of entry.target.querySelectorAll<HTMLElement>(".hascp")) ensureLabel(cell);
+        }
+      }
+    },
+    { root: wrap, rootMargin: "128px 0px" },
+  );
+  const placeRows = (): void => {
+    nearby.disconnect();
+    const fragment = document.createDocumentFragment();
+    for (let start = 0; start < nodes.length; start += columns) {
+      const row = document.createElement("div");
+      row.className = "kit-grid-row deferred";
+      row.append(...nodes.slice(start, start + columns));
+      fragment.append(row);
+      nearby.observe(row);
+    }
+    grid.replaceChildren(fragment);
   };
 
-  // A resize (window, rail collapse, zoom) reflows the tracks; the page
-  // fill must follow the new column count.
-  const observer = new ResizeObserver(() => measureColumns());
+  const measureColumns = (freshPage = false): void => {
+    const tracks = getComputedStyle(grid).gridTemplateColumns;
+    if (!nodes.length || !tracks || tracks === "none" || tracks.includes("repeat(")) return;
+    const widths = tracks.split(/\s+/);
+    grid.style.setProperty("--row-height", widths[0]!);
+    if (columns !== widths.length) {
+      columns = widths.length;
+      const before = nodes;
+      // A locate can switch back from scenes with new window dimensions.
+      // Fresh rows have not received their first visibility event yet.
+      const cursor = grid.querySelector<HTMLElement>(
+        freshPage ? ".kit-cell.cur" : ".kit-grid-row:not(.deferred) .cur",
+      );
+      const ch = cursor?.dataset.ch;
+      onColumns?.(columns, ch);
+      // A page change can already have installed a new set of rows.
+      if (nodes.length && nodes === before) placeRows();
+      // A second resize can arrive before the new rows receive their
+      // first intersection events. Keep the previously visible cursor
+      // row active until the observer takes over, even across pages.
+      if (ch) cells.get(ch)?.parentElement?.classList.remove("deferred");
+    }
+  };
+
+  // The scroll box can shrink while the grid keeps exactly the same
+  // tracks. Follow a cursor clipped by that change, without dragging
+  // someone who scrolled away back to an old search result.
+  let viewportHeight = 0;
+  const observer = new ResizeObserver(() => {
+    if (!wrap.isConnected) return;
+    const oldColumns = columns;
+    measureColumns();
+    const height = wrap.clientHeight;
+    if (oldColumns === columns && height < viewportHeight) {
+      const cursor = grid.querySelector<HTMLElement>(".kit-cell.cur");
+      if (cursor) {
+        const bottom = cursor.getBoundingClientRect().bottom - wrap.getBoundingClientRect().top;
+        if (bottom > height && bottom <= viewportHeight) onColumns?.(columns, cursor.dataset.ch);
+      }
+    }
+    viewportHeight = height;
+  });
   observer.observe(grid);
+  observer.observe(wrap);
 
   const render = (props: CharGridProps): void => {
     onColumns = props.onColumns;
     grid.style.setProperty("--cell", `${props.cellSize ?? 40}px`);
-    grid.innerHTML = "";
-    cells = new Map();
-    if (props.cells.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "kit-gempty";
-      empty.textContent = "当前筛选下没有字符";
-      grid.appendChild(empty);
-      return;
-    }
-    const fragment = document.createDocumentFragment();
-    for (const data of props.cells) {
-      const cell = gridCell({
+    // The workspace delegates clicks. Reuse cells that stay at the same
+    // index, including the common part of a page after a resize. Demo
+    // buttons own their callbacks and need fresh nodes on each render.
+    const prior = previous;
+    previous = props.onCellClick ? [] : props.cells;
+    let changed = nodes.length !== props.cells.length;
+    const next = props.cells.map((data, i) => {
+      const old = prior[i];
+      if (!props.onCellClick && old && old.ch === data.ch && old.cp === data.cp) {
+        const cell = nodes[i]!;
+        paintCell(cell, data, props.showCodepoints, old);
+        return cell;
+      }
+      changed = true;
+      return createCell({
         data,
         showCodepoint: props.showCodepoints,
         interactive: Boolean(props.onCellClick),
         onClick: props.onCellClick,
       });
-      cells.set(data.ch, cell);
-      fragment.appendChild(cell);
+    });
+    if (!changed && next.length) return;
+    nodes = next;
+    cells.clear();
+    nodes.forEach((cell, i) => cells.set(props.cells[i]!.ch, cell));
+    if (nodes.length === 0) {
+      nearby.disconnect();
+      const empty = document.createElement("div");
+      empty.className = "kit-gempty";
+      empty.textContent = "当前筛选下没有字符";
+      grid.replaceChildren(empty);
+      return;
     }
-    grid.appendChild(fragment);
-    // After the nodes land, the tracks exist and can be measured.
-    measureColumns();
+    if (columns) placeRows();
+    else grid.replaceChildren(...nodes);
+    measureColumns(true);
   };
 
   return {

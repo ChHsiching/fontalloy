@@ -11,10 +11,10 @@
  *   completion line shows the full path; a dialog is never a
  *   dependency of saving.
  * - **The 另存为 save (`saveArtifactAs`)** — the explicit export: the
- *   NATIVE save dialog (`prepare_save`, Rust side) picks a path and
- *   the bytes travel the raw IPC pipe to `save_artifact` — no JSON
- *   serialization of a multi-MB font, no fs-scope widening beyond the
- *   catalog. When the dialog is unavailable or errors (headless
+ *   NATIVE save dialog (`prepare_save`, Rust side) picks a path. Both
+ *   flows pass the build id and report checksum to `save_artifact`.
+ *   The shell streams directly from the sidecar to a staged file.
+ *   When the dialog is unavailable or errors (headless
  *   Linux, a broken dialog backend) the CALLER falls back to the
  *   default path with a plain notice (see synthesize.ts).
  *
@@ -33,6 +33,7 @@ import {
   isTauri,
   readConfig,
   type ArtifactProbe,
+  type ArtifactSaver,
   type ArtifactSaveResult,
 } from "./config";
 
@@ -90,6 +91,13 @@ export async function pickOutputDir(): Promise<string | null> {
 
 /* ---------------- the savers ---------------- */
 
+export interface BuiltFont {
+  buildId: string;
+  faceIndex?: number;
+  sha256: string | undefined;
+  download(): Promise<Response>;
+}
+
 /**
  * The same-name collision pre-flight (round 17, owner item 3): does a
  * file already sit at the default-path save target this name resolves
@@ -103,57 +111,107 @@ export async function pickOutputDir(): Promise<string | null> {
  */
 export async function probeArtifact(
   suggestedName: string,
+  directory?: string,
 ): Promise<ArtifactProbe> {
   const injected = readConfig().probeArtifact;
   if (injected !== undefined) return injected(suggestedName);
   if (isTauri()) {
-    const dir = await resolveOutputDir();
+    const dir = directory ?? await resolveOutputDir();
     const { invoke } = await import("@tauri-apps/api/core");
     const [exists, path] = await invoke<[boolean, string]>(
       "artifact_exists",
       { dir, name: suggestedName },
     );
-    return { exists, path };
+    return { exists, path, directory: dir };
   }
   return { exists: false, path: suggestedName };
 }
 
+interface SaveOptions {
+  directory?: string;
+  overwrite?: boolean;
+  sources?: string[];
+}
+
+interface SaveTicket {
+  path: string;
+  token: string;
+}
+
+/** The dialog opened successfully but writing the chosen file failed.
+ * Do not divert this case into the default-directory fallback. */
+export class ArtifactWriteError extends Error {}
+
+async function writeTicket(ticket: SaveTicket, font: BuiltFont): Promise<ArtifactSaveResult> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  try {
+    if (!font.sha256) throw new Error("合成报告不完整，请重新合成。");
+    const saved = await invoke<boolean>("save_artifact", {
+      token: ticket.token, buildId: font.buildId, sha256: font.sha256,
+      ...(font.faceIndex === undefined ? {} : { faceIndex: font.faceIndex }),
+    });
+    return saved
+      ? { saved: true, path: ticket.path }
+      : { saved: false, path: null, notice: "已有同名文件，请另存为。" };
+  } catch (error) {
+    await invoke("discard_save", { token: ticket.token }).catch(() => {});
+    throw new ArtifactWriteError(error instanceof Error ? error.message : String(error));
+  }
+}
+
 async function tauriSaveToDefault(
   suggestedName: string,
-  bytes: Uint8Array,
+  font: BuiltFont,
+  options: SaveOptions,
 ): Promise<ArtifactSaveResult> {
-  const dir = await resolveOutputDir();
+  const dir = options.directory ?? await resolveOutputDir();
   const { invoke } = await import("@tauri-apps/api/core");
-  // Park the joined default-dir path (no dialog), then stream the
-  // bytes to it through the raw IPC pipe.
-  const path = await invoke<string>("park_save_path", {
+  // A save ticket binds the target even when multiple builds finish together.
+  const ticket = await invoke<SaveTicket>("park_save_path", {
     dir,
     name: suggestedName,
+    overwrite: options.overwrite ?? false,
+    sources: options.sources ?? [],
   });
-  await invoke("save_artifact", bytes);
-  return { saved: true, path };
+  return writeTicket(ticket, font);
 }
 
 async function tauriSaveWithDialog(
   suggestedName: string,
-  bytes: Uint8Array,
+  font: BuiltFont,
+  sources: string[],
 ): Promise<ArtifactSaveResult> {
   const { invoke } = await import("@tauri-apps/api/core");
-  const path = (await invoke<string | null>("prepare_save", {
+  const ticket = await invoke<SaveTicket | null>("prepare_save", {
     defaultName: suggestedName,
-  })) as string | null;
-  if (path === null) return { saved: false, path: null };
-  await invoke("save_artifact", bytes);
-  return { saved: true, path };
+    sources,
+  });
+  if (ticket === null) return { saved: false, path: null };
+  return writeTicket(ticket, font);
 }
 
-function browserSave(
+async function readDownload<T>(
+  font: BuiltFont,
+  read: (response: Response) => Promise<T>,
+): Promise<T> {
+  try {
+    return await read(await font.download());
+  } catch (error) {
+    // A failed transfer must not trigger the unavailable-dialog fallback.
+    throw new ArtifactWriteError(error instanceof Error ? error.message : String(error));
+  }
+}
+
+async function browserSave(
   suggestedName: string,
-  bytes: Uint8Array,
-): ArtifactSaveResult {
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  const blob = new Blob([copy.buffer], { type: "font/ttf" });
+  font: BuiltFont,
+  injected?: ArtifactSaver,
+): Promise<ArtifactSaveResult> {
+  if (injected) {
+    const bytes = await readDownload(font, (response) => response.arrayBuffer());
+    return injected(suggestedName, new Uint8Array(bytes));
+  }
+  const blob = await readDownload(font, (response) => response.blob());
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
   anchor.href = url;
@@ -169,12 +227,12 @@ function browserSave(
  */
 export async function saveArtifact(
   suggestedName: string,
-  bytes: Uint8Array,
+  font: BuiltFont,
+  options: SaveOptions = {},
 ): Promise<ArtifactSaveResult> {
   const injected = readConfig().saveArtifact;
-  if (injected !== undefined) return injected(suggestedName, bytes);
-  if (isTauri()) return tauriSaveToDefault(suggestedName, bytes);
-  return browserSave(suggestedName, bytes);
+  if (!injected && isTauri()) return tauriSaveToDefault(suggestedName, font, options);
+  return browserSave(suggestedName, font, injected);
 }
 
 /**
@@ -185,12 +243,10 @@ export async function saveArtifact(
  */
 export async function saveArtifactAs(
   suggestedName: string,
-  bytes: Uint8Array,
+  font: BuiltFont,
+  sources: string[] = [],
 ): Promise<ArtifactSaveResult> {
   const injected = readConfig().saveArtifactAs;
-  if (injected !== undefined) return injected(suggestedName, bytes);
-  if (isTauri()) return tauriSaveWithDialog(suggestedName, bytes);
-  // The browser's own save flow (a second download of the same bytes;
-  // whether the browser prompts is the browser's setting, not ours).
-  return browserSave(suggestedName, bytes);
+  if (!injected && isTauri()) return tauriSaveWithDialog(suggestedName, font, sources);
+  return browserSave(suggestedName, font, injected);
 }

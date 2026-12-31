@@ -10,7 +10,7 @@
  *   bootstrapping → ready | unavailable + error string; the first-run
  *   progress screen, the picker loading row, and the picker footer are
  *   all driven by it, and when the catalog is unavailable the footer
- *   shows the serve's error string VERBATIM;
+ *   offers a retry without exposing transport details;
  * - `GET /catalog/families` — the family documents (issue #38): the
  *   display names from the REAL name tables, the cuts, per-family
  *   readiness. The picker's rows render from these;
@@ -51,7 +51,7 @@ import {
   type CatalogState,
   type LoadedFont,
 } from "../state";
-import { evictCssFamily, registerCatalogUrlFaces } from "../fonts/registry";
+import { availableCssFamily, registerCatalogUrlFaces } from "../fonts/registry";
 import type { CpIntervals } from "../state";
 import { isTauri, readConfig } from "../platform/config";
 import { synthStore, SIDECAR_TIMEOUT_ERROR } from "../service/state";
@@ -82,6 +82,8 @@ export interface CatalogStatusDoc {
    * first-run choice screen).
    */
   scope?: string | null;
+  archive_bytes?: number;
+  installed_bytes?: number;
   /** The materializer's last snapshot (absent until it reports). */
   materializer?: CatalogMaterializerProgress;
 }
@@ -135,7 +137,7 @@ export function previewCssFamily(family: string): string {
   return `fa-cat-${family}`;
 }
 
-const previewRegistered = new Set<string>();
+const previewRegistered = new Map<string, { url: string; face: FontFace }>();
 
 /**
  * Register every scanned family's preview subset as its OWN lazy URL
@@ -145,15 +147,26 @@ const previewRegistered = new Set<string>();
  */
 function registerPreviewFonts(documents: readonly CatalogFamilyDoc[], base: string): void {
   if (typeof document === "undefined") return;
+  // A download can replace a bundled sample under the same family
+  // name. Keep one registration for the current subset URL only.
+  const urls = new Map<string, string>();
   for (const doc of documents) {
-    if (doc.preview === null || previewRegistered.has(doc.family)) continue;
-    previewRegistered.add(doc.family);
+    if (doc.preview) urls.set(doc.family, base + doc.preview);
+  }
+  for (const [family, current] of previewRegistered) {
+    if (urls.get(family) !== current.url) {
+      document.fonts.delete(current.face);
+      previewRegistered.delete(family);
+    }
+  }
+  for (const [family, url] of urls) {
+    if (previewRegistered.has(family)) continue;
     try {
-      document.fonts.add(
-        new FontFace(previewCssFamily(doc.family), `url(${base}${doc.preview})`),
-      );
+      const face = new FontFace(previewCssFamily(family), `url(${JSON.stringify(url)})`);
+      document.fonts.add(face);
+      previewRegistered.set(family, { url, face });
     } catch {
-      previewRegistered.delete(doc.family);
+      // A malformed subset must not prevent the other rows from loading.
     }
   }
 }
@@ -248,15 +261,8 @@ export function startCatalogServe(): void {
   }
   const unsubscribe = synthStore.subscribe(() => {
     const service = synthStore.get().service;
-    // The sidecar never came up (serve_url -> null after the shell's
-    // 120 s budget): close the connecting screen and land the honest
-    // failure — the picker footer shows the string verbatim through
-    // the existing unavailable branch, and local fonts never cared.
-    // The subscription STAYS ARMED: the CLI panel's 重新检测 calls
-    // connectService() again (the shell's serve_url gets a fresh 120 s
-    // budget per invoke), and a late sidecar must still light the
-    // catalog poller up — unsubscribing here stranded the catalog at
-    // unavailable while synthesize kept working.
+    // A missing address or failed initial probe must release the screen.
+    // Keep listening so a later successful retry can still start the catalog.
     if (service.status === "sidecar-timeout") {
       patchCatalog({
         status: "unavailable",
@@ -296,6 +302,7 @@ export async function setCatalogScope(
   const client = synthStore.get().service.client;
   if (client === null) return;
   await client.setCatalogScope(mode);
+  void runCatalogPoll(client.baseUrl);
 }
 
 /**
@@ -306,6 +313,26 @@ export async function fetchCatalogFamily(family: string): Promise<void> {
   const client = synthStore.get().service.client;
   if (client === null) throw new Error("no service connection");
   await client.fetchCatalogFamily(family);
+  void runCatalogPoll(client.baseUrl);
+}
+
+export async function retryCatalog(): Promise<void> {
+  const client = synthStore.get().service.client;
+  if (!client) throw new Error("no service connection");
+  await client.retryCatalog();
+  void runCatalogPoll(client.baseUrl);
+}
+
+let pollGeneration = 0;
+
+export async function cancelCatalogFamily(family: string): Promise<void> {
+  const client = synthStore.get().service.client;
+  if (client === null) return;
+  try {
+    await client.cancelCatalogFamily(family);
+  } finally {
+    void runCatalogPoll(client.baseUrl);
+  }
 }
 
 /**
@@ -314,15 +341,22 @@ export async function fetchCatalogFamily(family: string): Promise<void> {
  * catalog's status fields; every patch is a full snapshot.
  */
 async function runCatalogPoll(base: string): Promise<void> {
+  const generation = ++pollGeneration;
+  let lastDocKey = "";
   const sweep =
     typeof document !== "undefined" ? document.documentElement : null;
-  patchCatalog({ status: "connecting" });
+  patchCatalog({
+    polling: true,
+    ...(store.get().catalog.status === "none" ? { status: "connecting" } : {}),
+  });
   sweep?.setAttribute("data-catalog-sweep", "running");
-  for (;;) {
+  while (generation === pollGeneration) {
     let status: CatalogStatusDoc;
     try {
       status = await getJson<CatalogStatusDoc>(`${base}/catalog/status`);
+      if (generation !== pollGeneration) return;
     } catch (err) {
+      if (generation !== pollGeneration) return;
       patchCatalog({
         status: "unavailable",
         error: describe(err),
@@ -352,29 +386,39 @@ async function runCatalogPoll(base: string): Promise<void> {
         (family) =>
           family.state === "downloading" || family.state === "extracting",
       );
-    let scanning = false;
+    let scanning = store.get().catalog.scanning ?? false;
     // docsKnown: THIS pass actually read /catalog/families. A failed
     // documents fetch leaves `scanning` at its false default — letting
     // that pass settle the screen closes the panel onto a picker full
     // of 索引构建中 rows (the r31v4 owner hit). An unknown documents
     // state must hold the screen, not release it.
-    let docsKnown = false;
+    // Download byte counters change often. Face coverage is large and
+    // changes only at a state transition or while the worker is scanning.
+    const docKey = JSON.stringify([
+      status.tag, status.state, status.scope,
+      status.families.map(({ family, state }) => [family, state]),
+    ]);
+    let docsKnown = lastDocKey === docKey && !scanning;
     let families: CatalogFamiliesDoc["families"] | null = null;
-    try {
-      const doc = await getJson<CatalogFamiliesDoc>(`${base}/catalog/families`);
-      scanning = doc.scanning;
-      families = doc.families;
-      docsKnown = true;
-    } catch {
-      // The status is the truth; documents refresh on the next pass.
+    if (!docsKnown) {
+      try {
+        const doc = await getJson<CatalogFamiliesDoc>(`${base}/catalog/families`);
+        scanning = doc.scanning;
+        families = doc.families;
+        lastDocKey = docKey;
+        docsKnown = true;
+      } catch {
+        // The status is the truth; documents refresh on the next pass.
+      }
     }
     // r31v4 (owner item 4): a FULL first run is not over when the sync
     // reports ready — the documents' indexing tail (scanning) is part
     // of the same loading story, and the panel stays up for it. Only a
     // FULL scope holds: the on-demand choice dismissed its own screen,
     // and a warm boot never raised one.
+    if (generation !== pollGeneration) return;
     const firstRunDocsHold =
-      status.scope === "full" && docsKnown && scanning && !screenDismissed;
+      status.scope === "full" && !status.warm && docsKnown && scanning && !screenDismissed;
     patchCatalog({
       status: status.state,
       error: status.state === "unavailable" ? (status.error ?? "") : undefined,
@@ -385,10 +429,13 @@ async function runCatalogPoll(base: string): Promise<void> {
       // (undefined) is treated as "full, no choice screen" — only an
       // explicit null (present key, undecided) offers the choice.
       scope: status.scope,
+      archiveBytes: status.archive_bytes,
+      installedBytes: status.installed_bytes,
       materializer: status.materializer,
       screen:
         (!screenDismissed &&
           status.state === "bootstrapping" &&
+          status.scope !== "on-demand" &&
           !warmSuppress) ||
         firstRunDocsHold,
       ...(families !== null ? { documents: families, scanning } : {}),
@@ -410,27 +457,28 @@ async function runCatalogPoll(base: string): Promise<void> {
       ((status.state === "ready" && docsKnown && !scanning) ||
         status.state === "unavailable") &&
       !matActive &&
-      // ADR-0010 on-demand: the serve idles ready but single-family
-      // fetches land at any time — the poll keeps refreshing the
-      // status feed and family documents forever (the picker's rows
-      // and the pending picks ride it).
-      status.scope !== "on-demand"
+      !status.families.some(({ state }) =>
+        state === "queued" || state === "downloading" ||
+        state === "extracting" || state === "verifying"
+      )
     ) {
       patchCatalog({ screen: false });
       break;
     }
     await new Promise((resolve) => setTimeout(resolve, POLL_MS));
   }
-  sweep?.setAttribute("data-catalog-sweep", "done");
+  if (generation === pollGeneration) {
+    patchCatalog({ polling: false });
+    sweep?.setAttribute("data-catalog-sweep", "done");
+  }
 }
 
 /* ---------- the pick path (ticket #32: URL FontFaces only) ---------- */
 
-/** The cut a pick resolves to: the variant's own, else the default. */
+/** Only an unspecified cut may resolve to the default. */
 function cutOf(doc: CatalogFamilyDoc, variant: string | null): CatalogFamilyDoc["cuts"][number] | null {
-  const exact =
-    variant !== null ? doc.cuts.find((cut) => cut.variant === variant) : null;
-  return exact ?? doc.cuts.find((cut) => cut.def) ?? doc.cuts[0] ?? null;
+  if (variant !== null) return doc.cuts.find((cut) => cut.variant === variant) ?? null;
+  return doc.cuts.find((cut) => cut.def) ?? doc.cuts[0] ?? null;
 }
 
 /**
@@ -447,6 +495,7 @@ function slotWinners(
 ): CatalogFaceDoc[] {
   const winners = new Map<string, CatalogFaceDoc>();
   for (const face of faces) {
+    if (face.selected === false) continue;
     const key = `${face.weight}/${face.italic ? "italic" : "normal"}`;
     const held = winners.get(key);
     if (held === undefined || (held.placeholder && !face.placeholder)) {
@@ -488,28 +537,19 @@ export function ensureCatalogRegistered(
   if (existing !== undefined) return existing.cssFamily;
   const winners = slotWinners(cut.faces);
   if (winners.length === 0) return null;
-  // A DIFFERENT cut's pick replaces the family's registration
-  // wholesale: the prior cut's FontFaces must come off document.fonts
-  // before the new cut's register, or both cuts' slot faces stay live
-  // under the one css family and the browser keeps matching the stale
-  // cut (spec #25 review P2-4). The record replacement below already
-  // handles the store's side; this is the FontFace side of the same
-  // move. (The record filter is by catalog family, so a same-named
-  // LOCAL registration colliding with the id evicts with it — the
-  // documented acceptable edge, re-loadable from either side.)
-  if (store.get().fonts.some((font) => font.catalog?.family === family)) {
-    evictCssFamily(family);
-  }
-  // The coverage the counters read (ticket #36): the representative
-  // face's scanned run-length intervals — the same face the record's
-  // fileName names, falling back to the first slot winner (a dropped
-  // side-cut is never the representative in practice).
-  const coverageFace =
-    winners.find((face) => face.file === cut.representative) ?? winners[0]!;
+  // Do not disturb the active cut while this one is loading.
+  const cssKey = availableCssFamily(family);
+  // All slots of a TTC share a filename. Use the service's text face
+  // for coverage, even when the collection starts with a lighter slot.
+  const coverageFace = winners.find((face) =>
+    face.file === cut.representative &&
+    (cut.representative_index === undefined || face.face_index === cut.representative_index)
+  ) ?? winners[0]!;
   registerCatalogUrlFaces(
-    family,
+    cssKey,
     winners.map((face) => ({
       url: `${client.baseUrl}${face.href}`,
+      preferWoff: true,
       weight: face.weight,
       style: face.italic ? ("italic" as const) : ("normal" as const),
     })),
@@ -526,25 +566,20 @@ export function ensureCatalogRegistered(
   const displayName =
     cut.display_name ?? doc.display_name ?? cut.label ?? family;
   const font: LoadedFont = {
-    cssFamily: family,
+    cssFamily: cssKey,
     family,
     names: { family: displayName, display: displayName },
-    fileName: cut.representative ?? winners[0]!.file,
+    fileName: coverageFace.file,
+    path: coverageFace.path,
     origin: "catalog",
     catalog: identity,
+    members: winners.map(({ path, weight, italic, face_index }) => ({
+      path, weight, italic, face: face_index,
+    })),
     intervals: coverageFace.coverage.intervals as unknown as CpIntervals,
     placeholderIntervals: coverageFace.coverage
       .placeholder_intervals as unknown as CpIntervals,
   };
-  // One record per catalog family: a prior pick of another variant is
-  // the stale identity — every label surface resolves by css family
-  // (find-first), so the record must follow the LATEST pick, exactly as
-  // the pre-merge pick path's per-binary name key moved with the cut.
-  store.set({
-    fonts: [
-      ...store.get().fonts.filter((prior) => prior.catalog?.family !== family),
-      font,
-    ],
-  });
-  return family;
+  store.set({ fonts: [...store.get().fonts, font] });
+  return cssKey;
 }

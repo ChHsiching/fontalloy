@@ -104,7 +104,9 @@ export function fontPairTags(
   el.append(baseTag, plus, donorTag);
   const set = (b: string, d: string): void => {
     baseTag.textContent = b;
+    baseTag.title = b;
     donorTag.textContent = d;
+    donorTag.title = d;
     baseTag.style.display = b ? "" : "none";
     donorTag.style.display = d ? "" : "none";
     plus.style.display = b && d ? "" : "none";

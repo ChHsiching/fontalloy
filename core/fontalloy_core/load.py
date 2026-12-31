@@ -21,8 +21,10 @@ from pathlib import Path
 
 from fontTools.ttLib import TTFont
 from fontTools.varLib.instancer import instantiateVariableFont
+from fontTools.varLib.varStore import NO_VARIATION_INDEX
 
 from fontalloy_core.errors import BuildError
+from fontalloy_core.output import release_font
 from fontalloy_core.recipe import FontRef
 
 #: The sfnt tag of a TrueType Collection file.
@@ -57,6 +59,23 @@ class FaceInfo:
     italic: bool
     variable: bool
     style_consistent: bool = True
+    width_class: int = 5
+
+    def slot_priority(self) -> tuple[bool, int, bool]:
+        return slot_priority(self.subfamily, self.width_class, self.style_consistent)
+
+
+def slot_priority(subfamily: str, width_class: int, consistent: bool) -> tuple[bool, int, bool]:
+    """Break ties within a weight/style slot, preserving input order among equals."""
+    style = subfamily.strip().casefold()
+    distance = abs(width_class - 5) if 1 <= width_class <= 9 else 0
+    # Some publishers (e.g. 3270) mark even Condensed as width class 5.
+    # Older scan documents also have the typographic name but no width class.
+    if not distance and any(word in style for word in (
+        "condensed", "narrow", "compressed", "extended", "expanded", "wide",
+    )):
+        distance = 1
+    return not consistent, distance, style != "regular"
 
 
 @dataclass(frozen=True)
@@ -107,9 +126,9 @@ def resolve_base_faces(
     italic.
 
     Resolution: when faces collide on a slot, the one whose own flags
-    describe its ink (``style_consistent``) keeps the slot; the file
-    order decides among equals, and a slot with no consistent face
-    keeps its first face. Dropped faces come back as
+    describe its ink (``style_consistent``) has priority. Prefer the
+    normal width and Regular over alternate cuts. File order decides
+    among equals. Dropped faces come back as
     :class:`SkippedFace` records for the report — a drop is stated,
     never silent. A pool with no collisions passes through untouched.
     """
@@ -138,8 +157,7 @@ def resolve_slot_faces(
     for (weight, italic), group in slots.items():
         if len(group) == 1:
             continue
-        consistent = [info for info in group if info.style_consistent]
-        winner = (consistent or group)[0]
+        winner = min(group, key=FaceInfo.slot_priority)
         style = "italic" if italic else "upright"
         for info in group:
             if info is winner:
@@ -196,14 +214,23 @@ def load_faces(ref: FontRef, *, role: str) -> list[LoadedFace]:
     how one reference carries a whole weight matrix.
     """
     faces: list[LoadedFace] = []
-    for path in _ref_paths(ref, role):
-        if not path.is_file():
-            raise BuildError(f"{role} file not found: {path}")
-        face_count = _face_count(path)
-        indices = range(face_count) if ref.face is None else [ref.face]
-        faces.extend(
-            _load_face_at(path, index, ref.instance, role) for index in indices
-        )
+    try:
+        for path in _ref_paths(ref, role):
+            if not path.is_file():
+                raise BuildError(f"{role} file not found: {path}")
+            if ref.faces:
+                indices = [index for source, index in ref.faces if source == path]
+            elif ref.face is not None:
+                indices = [ref.face]
+            else:
+                indices = range(_face_count(path))
+            faces.extend(
+                _load_face_at(path, index, ref.instance, role) for index in indices
+            )
+    except Exception:
+        for face in faces:
+            release_font(face.font)
+        raise
     return faces
 
 
@@ -240,33 +267,29 @@ def _load_face_at(
     """Load one face of ``path`` at ``face_index`` (shared load path)."""
     _select_face(path, face_index, role)
     try:
-        font = TTFont(path, fontNumber=face_index)
-        best_cmap = font.getBestCmap()
-    except Exception as exc:  # fontTools raises TTLibError and friends
+        # Multi-face sources share one file. Do not buffer a whole
+        # collection in memory separately for each index.
+        font = TTFont(path, fontNumber=face_index, lazy=True)
+    except Exception as exc:
         raise BuildError(f"{role} file is not a valid font: {path} ({exc})") from None
-    if not best_cmap:
-        raise BuildError(f"{role} has no Unicode coverage (no usable cmap): {path}")
+    try:
+        best_cmap = font.getBestCmap()
+        if not best_cmap:
+            raise BuildError(f"{role} has no Unicode coverage (no usable cmap): {path}")
 
-    if "fvar" in font:
-        _instantiate(font, instance, role, path)
+        if "fvar" in font:
+            instantiate_static(font, instance, role, path)
 
-    # A woff2 input is decoded: clearing the flavor makes every later
-    # save (and the pass-through output) a plain TTF.
-    font.flavor = None
-    italic, style_consistent = _style_identity(font)
-    return LoadedFace(
-        font=font,
-        info=FaceInfo(
-            path=path,
-            face_index=face_index,
-            family=_name(font, 16, 1),
-            subfamily=_name(font, 17, 2),
-            weight=_weight(font),
-            italic=italic,
-            variable=False,  # instantiated above: the face is static now
-            style_consistent=style_consistent,
-        ),
-    )
+        # A woff2 input is decoded: clearing the flavor makes every later
+        # save (and the pass-through output) a plain TTF.
+        font.flavor = None
+        return LoadedFace(font=font, info=read_face_info(font, path, face_index))
+    except BuildError:
+        release_font(font)
+        raise
+    except Exception as exc:
+        release_font(font)
+        raise BuildError(f"{role} file is not a valid font: {path} ({exc})") from None
 
 
 def scan_families(paths: Iterable[Path | str]) -> tuple[Family, ...]:
@@ -292,8 +315,8 @@ def scan_families(paths: Iterable[Path | str]) -> tuple[Family, ...]:
 def aggregate_families(faces: Iterable[FaceInfo]) -> tuple[Family, ...]:
     """Group faces by family name into weight/style matrices.
 
-    Families sort by name, faces within a family by (weight, style,
-    path, face index), so the result is deterministic for equal input.
+    Within each slot put the preferred width and style first. Donor
+    matching and explicit weight overrides both take the first such face.
     """
     grouped: dict[str, list[FaceInfo]] = {}
     for face in faces:
@@ -307,6 +330,7 @@ def aggregate_families(faces: Iterable[FaceInfo]) -> tuple[Family, ...]:
                     key=lambda face: (
                         face.weight,
                         face.italic,
+                        face.slot_priority(),
                         face.subfamily,
                         str(face.path),
                         face.face_index,
@@ -322,21 +346,13 @@ def _scan_face(path: Path, index: int) -> FaceInfo:
     """Read one face's identity without loading it as a merge input."""
     try:
         font = TTFont(path, fontNumber=index)
+    except MemoryError:
+        raise
     except Exception as exc:  # fontTools raises TTLibError and friends
         raise BuildError(f"file is not a valid font: {path} ({exc})") from None
     try:
-        italic, style_consistent = _style_identity(font)
-        return FaceInfo(
-            path=path,
-            face_index=index,
-            family=_name(font, 16, 1),
-            subfamily=_name(font, 17, 2),
-            weight=_weight(font),
-            italic=italic,
-            variable="fvar" in font,
-            style_consistent=style_consistent,
-        )
-    except BuildError:
+        return read_face_info(font, path, index)
+    except (BuildError, MemoryError):
         raise
     except Exception as exc:  # round 27: a truncated table read inside
         # the identity pass is as fatal as an unopenable file — convert
@@ -349,7 +365,45 @@ def _scan_face(path: Path, index: int) -> FaceInfo:
         font.close()
 
 
-def _instantiate(
+def _sanitize_layout_deltas(font: TTFont) -> None:
+    """Keep static positioning when a variable layout delta has no data.
+
+    Some installed variable fonts reference missing GDEF rows from GPOS
+    pair adjustments. Instancing those indices raises a KeyError. Preserve
+    the original kerning and all valid variations, including pinned axes.
+    """
+    if "GDEF" not in font:
+        return
+    # The device-index visitor skips lazy pair lists. Decode only the two
+    # layout tables eagerly, leaving outlines and unrelated tables lazy.
+    lazy = font.lazy
+    try:
+        font.lazy = False
+        gdef = font["GDEF"].table
+        store = getattr(gdef, "VarStore", None)
+        if store is None:
+            return
+        data = store.VarData
+        for tag in ("GDEF", "GPOS"):
+            if tag not in font:
+                continue
+            layout = font[tag].table
+            indices: set[int] = set()
+            layout.collect_device_varidxes(indices)
+            invalid = set()
+            for index in indices:
+                outer, inner = divmod(index, 0x10000)
+                if outer >= len(data) or data[outer] is None or inner >= data[outer].ItemCount:
+                    invalid.add(index)
+            if invalid:
+                layout.remap_device_varidxes({
+                    i: NO_VARIATION_INDEX if i in invalid else i for i in indices
+                })
+    finally:
+        font.lazy = lazy
+
+
+def instantiate_static(
     font: TTFont,
     instance: tuple[tuple[str, int | float], ...] | None,
     role: str,
@@ -380,6 +434,7 @@ def _instantiate(
         limits.setdefault(tag, axis.defaultValue)
 
     try:
+        _sanitize_layout_deltas(font)
         instantiateVariableFont(font, limits, inplace=True)
     except Exception as exc:
         raise BuildError(
@@ -417,7 +472,13 @@ def _face_count(path: Path) -> int:
         if tag != _TTC_TAG:
             return 1
         stream.seek(8)  # past the tag and the version field
-        return struct.unpack(">I", stream.read(4))[0]
+        raw = stream.read(4)
+        if len(raw) != 4:
+            raise BuildError(f"file is not a valid font: {path} (short collection header)")
+        count = struct.unpack(">I", raw)[0]
+        if count == 0 or 12 + count * 4 > path.stat().st_size:
+            raise BuildError(f"file is not a valid font: {path} (invalid collection size)")
+        return count
 
 
 def _name(font: TTFont, preferred_id: int, fallback_id: int) -> str:
@@ -431,11 +492,17 @@ def _name(font: TTFont, preferred_id: int, fallback_id: int) -> str:
     return ""
 
 
-def _weight(font: TTFont) -> int:
+def read_face_info(font: TTFont, path: Path, index: int) -> FaceInfo:
+    """Read the same identity for the build and every scan worker."""
     os2 = font.get("OS/2")
-    if os2 is None:
-        return 400
-    return int(os2.usWeightClass)
+    italic, consistent = _style_identity(font)
+    return FaceInfo(
+        path=path, face_index=index, family=_name(font, 16, 1),
+        subfamily=_name(font, 17, 2),
+        weight=int(os2.usWeightClass) if os2 is not None else 400,
+        italic=italic, variable="fvar" in font, style_consistent=consistent,
+        width_class=int(getattr(os2, "usWidthClass", 5)),
+    )
 
 
 def _style_identity(font: TTFont) -> tuple[bool, bool]:

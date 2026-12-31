@@ -20,24 +20,23 @@ half-written preview behind.
 from __future__ import annotations
 
 import hashlib
-import re
 from pathlib import Path
 
 from fontTools import subset
 
+from fontalloy_core.atomic import atomic_target
+
 #: The directory under the catalog cache the subsets live in.
 PREVIEW_DIR = "previews"
-
-#: Temp suffix of an in-flight subset write (swept by regeneration).
-PART_SUFFIX = ".part"
-
 
 def preview_cache_dir(catalog_dir: Path) -> Path:
     """The previews directory under one catalog cache directory."""
     return catalog_dir / PREVIEW_DIR
 
 
-def preview_key(source_sha: str, names: list[str] | tuple[str, ...]) -> str:
+def preview_key(
+    source_sha: str, names: list[str] | tuple[str, ...], *, face_index: int = 0
+) -> str:
     """The cache key: the source face's checksum plus the names.
 
     Names are part of the key ON PURPOSE: a renamed family regenerates
@@ -45,12 +44,16 @@ def preview_key(source_sha: str, names: list[str] | tuple[str, ...]) -> str:
     name plus unchanged source is a permanent cache hit — the artifact
     is immutable, exactly like the face bytes it derives from.
     """
-    material = source_sha + "\n" + "\n".join(names)
+    # Preserve valid old single-face previews. Members of a collection
+    # share the same file checksum and often have identical family names.
+    identity = f"{source_sha}:{face_index}" if face_index else source_sha
+    material = identity + "\n" + "\n".join(names)
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
 def ensure_preview(
-    source: Path, source_sha: str, names: list[str] | tuple[str, ...], cache_dir: Path
+    source: Path, source_sha: str, names: list[str] | tuple[str, ...], cache_dir: Path,
+    *, face_index: int = 0,
 ) -> tuple[Path, str]:
     """The subset for one family, generated on miss, cached on hit.
 
@@ -59,23 +62,21 @@ def ensure_preview(
     covers the name codepoints the source itself covered (a name the
     source cannot draw is absent from the subset — never synthesized).
     """
-    key = preview_key(source_sha, names)
+    key = preview_key(source_sha, names, face_index=face_index)
     target = cache_dir / f"preview-{key}.ttf"
     if target.is_file():
         return target, key
 
     cache_dir.mkdir(parents=True, exist_ok=True)
-    # Stray temp files from a killed run never count as artifacts.
-    for stray in cache_dir.glob(f"*{PART_SUFFIX}"):
-        try:
-            stray.unlink()
-        except OSError:
-            pass
 
     unicodes = sorted(
         {ord(character) for name in names for character in name if not character.isspace()}
     )
     options = subset.Options()
+    options.font_number = face_index
+    # A name ribbon needs no cross-script baseline table. Some otherwise
+    # usable releases carry a malformed BASE that fails during subsetting.
+    options.drop_tables.append("BASE")
     options.hinting = False  # a name ribbon does not need it
     font = subset.load_font(str(source), options)
     try:
@@ -83,9 +84,8 @@ def ensure_preview(
         subsetter.populate(unicodes=unicodes)
         subsetter.subset(font)
         font.flavor = None  # whatever the source was, the preview is a TTF
-        temp = cache_dir / f"preview-{key}.ttf{PART_SUFFIX}"
-        subset.save_font(font, str(temp), options)
-        temp.replace(target)
+        with atomic_target(target) as temp:
+            subset.save_font(font, str(temp), options)
     finally:
         font.close()
     return target, key

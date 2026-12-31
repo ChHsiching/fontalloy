@@ -33,6 +33,7 @@ without the fixture carrying one.
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import socket
 import time
@@ -46,6 +47,7 @@ from conftest import fontalloy_exe, synth_font  # noqa: F401
 from fontalloy_core.catalog import load_manifest
 from fontalloy_core.catalog_sync import CatalogSync
 from fontalloy_core.family_docs import FamilyDocuments
+from fontalloy_core.release import METADATA_NAME
 from test_cli_serve import running_service
 from test_serve_catalog_sync import build_site
 from test_serve_family_docs import (
@@ -74,42 +76,21 @@ HOLD_ENV = "FONTALLOY_TEST_SCAN_HOLD_SECONDS"
 #: parent; the parent only ever reads small JSON.
 PARENT_RSS_BUDGET_MB = 128
 
-#: Every module attribute a face parse goes through. Counting these
-#: counts every fontTools face open the serve's scan paths can make.
-_PARSE_REFS = (
-    "fontTools.ttLib.TTFont",
-    "fontalloy_core.load.TTFont",
-    "fontalloy_core.family_docs.TTFont",
-    "fontalloy_core.placeholder.TTFont",
-    "fontalloy_core.systemfonts.TTFont",
-    "fontalloy_core.local_fonts.TTFont",
-)
-
-
 @pytest.fixture
 def parse_counter(monkeypatch) -> list[str]:
-    """Every face construction the SERVE PROCESS performs, via a
-    counting wrapper that still delegates to the real fontTools."""
+    """Count every file open, including aliases imported before the test."""
+    from fontTools.ttLib import TTFont
+
     calls: list[str] = []
+    original = TTFont.__init__
 
-    def counting(*args: Any, **kwargs: Any):
-        first = args[0] if args else kwargs.get("file", "?")
-        calls.append(str(first))
-        return _real_ttfont(*args, **kwargs)
+    def counting(self, *args: Any, **kwargs: Any):
+        source = args[0] if args else kwargs.get("file")
+        if source is not None:  # FontBuilder also constructs empty fixtures.
+            calls.append(str(source))
+        original(self, *args, **kwargs)
 
-    import fontTools.ttLib
-    from fontalloy_core import (
-        family_docs,
-        load as load_mod,
-        local_fonts,
-        placeholder,
-        systemfonts,
-    )
-
-    _real_ttfont = fontTools.ttLib.TTFont
-    monkeypatch.setattr(fontTools.ttLib, "TTFont", counting)
-    for module in (load_mod, family_docs, placeholder, systemfonts, local_fonts):
-        monkeypatch.setattr(module, "TTFont", counting)
+    monkeypatch.setattr(TTFont, "__init__", counting)
     return calls
 
 
@@ -238,6 +219,98 @@ class TestDocumentsNeverParseInServe:
             f"the serve process opened {len(parse_counter)} face(s) with "
             "fontTools while building family documents"
         )
+
+    def test_quota_breach_does_not_fail_the_next_family(
+        self, tmp_path, monkeypatch, parse_counter
+    ):
+        from fontalloy_core import family_docs, font_worker, quota
+
+        site = build_picker_site(
+            tmp_path / "site",
+            families=[
+                FamilySpec(
+                    family=name,
+                    cuts=[
+                        CutSpec(
+                            variant="",
+                            faces=[FaceSpec(file=f"{name}-Regular.ttf", family=name)],
+                        )
+                    ],
+                )
+                for name in ("First", "Second")
+            ],
+        )
+        catalog_dir = tmp_path / "catalog"
+        sync = CatalogSync(site.release_origin, catalog_dir)
+        sync.request_sync(verify_hashes=False)
+        assert sync._thread is not None
+        sync._thread.join(timeout=120)
+        assert sync.status_document()["state"] == "ready"
+        docs = FamilyDocuments(None, sync, catalog_dir)
+
+        def refuse_allocation(**kwargs):
+            raise MemoryError
+
+        def failed_worker(job, *, stop):
+            assert len(job["families"]) == 2
+            with pytest.raises(MemoryError):
+                font_worker._family_documents(job)
+            return quota.WorkerOutcome(quota.EXIT_QUOTA, "memory quota exceeded")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(family_docs, "build_family_document", refuse_allocation)
+            patch.setattr(family_docs, "run_worker", failed_worker)
+            assert docs._pass()
+        first, second = docs.documents()["families"]
+        assert first["readiness"] == "failed" and "quota" in first["error"]
+        assert second["readiness"] == "indexing"
+        assert docs._pass()
+        first, second = docs.documents()["families"]
+        assert first["readiness"] == "failed"
+        assert second["readiness"] == "done"
+        assert not docs._pass()
+        assert parse_counter == []
+
+    @pytest.mark.parametrize("reset", ["restart", "release"])
+    def test_worker_failure_expires_on_restart_or_release_change(
+        self, picker_site, parse_counter, reset
+    ):
+        site, manifest, catalog_dir, _work = picker_site
+        sync = CatalogSync(site.release_origin, catalog_dir)
+        sync.request_sync(verify_hashes=False)
+        assert sync._thread is not None
+        sync._thread.join(timeout=120)
+        assert sync.status_document()["state"] == "ready"
+        catalog = load_manifest(manifest)
+        docs = FamilyDocuments(catalog, sync, catalog_dir)
+
+        # Fail the child after the parent has read the test manifest.
+        original = manifest.read_bytes()
+        try:
+            manifest.write_text("not a manifest", encoding="utf-8")
+            assert docs._pass()
+        finally:
+            manifest.write_bytes(original)
+        (first,) = docs.documents()["families"]
+        assert first["readiness"] == "failed"
+        assert "document computation failed" in first["error"]
+        assert not docs._pass(), "a worker failure must not cause an automatic retry loop"
+
+        if reset == "restart":
+            docs = FamilyDocuments(catalog, sync, catalog_dir)
+        else:
+            path = catalog_dir / METADATA_NAME
+            metadata = json.loads(path.read_bytes())
+            metadata["tag"] += "-new"
+            path.write_text(json.dumps(metadata), encoding="utf-8")
+        assert docs.documents()["scanning"]
+        assert docs._pass()
+        (recovered,) = docs.documents()["families"]
+        assert recovered["readiness"] == "done"
+        assert recovered["scanned"] and not recovered["error"]
+        assert any(cut["faces"] for cut in recovered["cuts"])
+        assert not docs._pass()
+        assert parse_counter == []
 
     def test_request_time_document_serving_parses_nothing(
         self, picker_site, parse_counter
@@ -401,6 +474,57 @@ class TestScanPathsNeverParseInServe:
         assert len(document["families"]) == 1
         assert document["families"][0]["family"] == "MemLocal"
         assert parse_counter == []
+
+    def test_serving_a_collection_member_never_parses_in_the_caller(
+        self, tmp_path, parse_counter
+    ):
+        """A scan alone does not exercise a browser's lazy face request."""
+        from threading import Thread
+
+        from conftest import synth_ttc
+        from fontalloy_core.serve import ServeOptions, ServeState, _ServeHTTPServer
+        from test_cli_serve import ServeClient
+
+        path = tmp_path / "Pair.ttc"
+        synth_ttc(path, faces=[
+            {"family": "Pair", "weight": 400, "codepoints": (0x41,)},
+            {"family": "Pair", "weight": 700, "codepoints": (0x42,), "subfamily": "Bold"},
+        ])
+        options = ServeOptions(work_dir=tmp_path / "jobs", port=0)
+        state = ServeState(options, 0, tmp_path)
+        doc = state.local_fonts.scan_document({"paths": [str(path)]})
+        faces = doc["families"][0]["cuts"][0]["faces"]
+        bold = next(face for face in faces if face["weight"] == 700)
+        parse_counter.clear()
+        with _ServeHTTPServer(options, state) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                client = ServeClient(state.port)
+                response = client.get(bold["href"])
+                assert response.status == 200
+                assert response.data.startswith(b"\x00\x01\x00\x00")
+                assert parse_counter == []
+            finally:
+                server.shutdown()
+                thread.join(timeout=10)
+
+    @pytest.mark.parametrize("step", ["TTFont", "_style_identity"])
+    def test_directory_worker_does_not_label_a_quota_failure_as_a_corrupt_font(
+        self, tmp_path, monkeypatch, step
+    ):
+        from fontalloy_core import font_worker, load
+
+        font = synth_font(tmp_path / "Dir.ttf", family="MemDir", codepoints=(0x41,))
+        out = tmp_path / "verdict.json"
+
+        def exhausted(*args, **kwargs):
+            raise MemoryError
+
+        monkeypatch.setattr(load, step, exhausted)
+        with pytest.raises(MemoryError):
+            font_worker._scan_font_dirs({"paths": [str(font)], "out": str(out)})
+        assert not out.exists()
 
     def test_the_fonts_directory_scan_never_parses_in_the_caller(
         self, tmp_path, parse_counter

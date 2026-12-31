@@ -72,6 +72,7 @@ removed before exit.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -95,6 +96,7 @@ from fontalloy_core.build import build_recipe
 from fontalloy_core.catalog import Catalog, load_manifest
 from fontalloy_core.catalog_materialize import materialize_with_refresh
 from fontalloy_core.catalog_sync import SCOPE_FULL, CatalogSync
+from fontalloy_core.upstream import upstream_catalog
 from fontalloy_core.errors import BuildCancelled, FontAlloyError
 from fontalloy_core.family_docs import FamilyDocuments
 from fontalloy_core.fonts_scan import (
@@ -104,8 +106,11 @@ from fontalloy_core.fonts_scan import (
     scan_font_dirs,
 )
 from fontalloy_core.load import aggregate_families
-from fontalloy_core.local_fonts import FONT_SUFFIXES, LocalFonts, extract_face
+from fontalloy_core.local_fonts import FONT_SUFFIXES, LocalFonts
+from fontalloy_core.matrix import preview_slot_index
 from fontalloy_core.precedence_api import resolve_document
+from fontalloy_core.preview_raster import PreviewBases
+from fontalloy_core.quota import WorkerRequests
 from fontalloy_core.recipe import Recipe, parse_recipe
 from fontalloy_core.stars import StarsCache
 from fontalloy_core.systemfonts import (
@@ -144,6 +149,7 @@ FONT_CONTENT_TYPES = {
     "ttf": "font/ttf",
     "otf": "font/otf",
     "ttc": "font/collection",
+    "woff": "font/woff",
     "woff2": "font/woff2",
 }
 
@@ -215,6 +221,7 @@ class ServeOptions:
     # per explicit fetch), or "choose" (the desktop client's first-run
     # choice screen: nothing downloads until POST /catalog/scope).
     catalog_scope: str = SCOPE_FULL
+    upstream_catalog: bool = False
 
 
 class _BuildAborted(Exception):
@@ -273,6 +280,11 @@ class BuildJob:
     build_dir: Path | None = None
     font_size: int | None = None
     font_sha256: str | None = None
+    face_count: int = 0
+    preview_index: int | None = None
+    # Explicit single-face copies share the job's scratch lifetime.
+    face_copies: dict[int, tuple[Path, str]] = field(default_factory=dict)
+    copy_lock: threading.Lock = field(default_factory=threading.Lock)
     #: Round 19: the cooperative-cancel flag. The cancel endpoint sets
     #: it; the pipeline consults it at stage boundaries and inside the
     #: long loops, so a running build stops within a fraction of a wide
@@ -315,6 +327,7 @@ class ServeState:
         self.recipe_root = recipe_root
         self.lock = threading.Lock()
         self.stop = threading.Event()
+        self.worker_requests = WorkerRequests(self.stop)
         self.jobs: dict[str, BuildJob] = {}
         self._queue: queue.Queue[BuildJob] = queue.Queue()
         self.catalog: Catalog | None = self._load_catalog(options.manifest)
@@ -387,6 +400,7 @@ class ServeState:
             options.catalog_release_origin,
             options.catalog_dir,
             scope_mode=options.catalog_scope,
+            upstream=upstream_catalog(self.catalog) if options.upstream_catalog else None,
         )
         # Issue #38: the picker-facing catalog model (family documents,
         # face/preview byte sources) and the launch-cached stars. The
@@ -402,6 +416,7 @@ class ServeState:
         # scan runs inside the POST, bounded per file and yielding
         # between files; later scans of unchanged paths are cache reads.
         self.local_fonts = LocalFonts()
+        self.preview_bases = PreviewBases()
         # Ticket #36: the serve-owned scratch dir uploaded font FILES
         # land in (POST /local-fonts/upload — the browser fallback's
         # byte-free flow). Created lazily; removed with every other
@@ -446,6 +461,13 @@ class ServeState:
 
     # -- submission --------------------------------------------------------
 
+    def verify_inputs(self, recipe: Recipe) -> None:
+        if self.options.catalog_dir is None:
+            return
+        for ref in (recipe.base, *recipe.donors):
+            for path in ref.paths or ((ref.path,) if ref.path is not None else ()):
+                self.catalog_sync.verify_source(path)
+
     def submit(self, data: object) -> BuildJob:
         """Validate a recipe submission and queue it as a build.
 
@@ -455,6 +477,7 @@ class ServeState:
         never occupy the queue.
         """
         recipe = parse_recipe(data, self.recipe_root)
+        self.verify_inputs(recipe)
         job = BuildJob(id=uuid.uuid4().hex, recipe=recipe)
         with self.lock:
             self.jobs[job.id] = job
@@ -477,6 +500,9 @@ class ServeState:
             data,
             root=self.recipe_root,
             manifest=self.options.manifest,
+            scans=self.local_fonts,
+            catalog=self.family_docs,
+            preview_bases=self.preview_bases,
         )
 
     def queue_position(self, job: BuildJob) -> int | None:
@@ -584,10 +610,16 @@ class ServeState:
         self._remove_dir(build_dir)
 
     def cleanup(self) -> None:
-        """Remove every scratch directory the service created."""
+        """Stop background scans before removing the service's scratch files."""
+        self.stop.set()
         with self.lock:
+            scans = (self._system_thread, self._fonts_thread)
             dirs = list(self._created_dirs)
             self._created_dirs.clear()
+        self.worker_requests.drain()
+        for scan in scans:
+            if scan is not None:
+                scan.join(timeout=5)
         for path in dirs:
             self._remove_dir(path)
         if self._owns_root:
@@ -633,6 +665,8 @@ class ServeState:
                 "size": snapshot["font_size"],
                 "sha256": snapshot["font_sha256"],
             }
+            if job.preview_index is not None:
+                document["font"]["preview_index"] = job.preview_index
             if report_path is not None:
                 document["report"] = {"filename": report_path.name}
         document.pop("font_size")
@@ -685,7 +719,7 @@ class ServeState:
 
     def _ensure_system_scan_started(self) -> None:
         """Start the scan thread at most once, at the first touch."""
-        if self._system_thread is None and self._system_dirs:
+        if not self.stop.is_set() and self._system_thread is None and self._system_dirs:
             self._system_thread = threading.Thread(
                 target=self._scan_system_fonts, name="system-fonts", daemon=True
             )
@@ -702,7 +736,10 @@ class ServeState:
             self._system_dirs,
             previous=previous,
             cache_file=self._system_cache_file,
+            stop=self.stop,
         )
+        if self.stop.is_set():
+            return
         with self.lock:
             self._system_result = result
             self._system_ready = True
@@ -717,13 +754,14 @@ class ServeState:
         coverage — the semantics the frontend used to compute
         page-side) and every face carries its byte-source ``href``.
         """
-        self._ensure_system_scan_started()
         with self.lock:
+            self._ensure_system_scan_started()
             ready = self._system_ready
             result = self._system_result
         faces = result.faces if result else ()
 
         def _face_doc(face: Any) -> dict[str, Any]:
+            assert result is not None
             return {
                 "path": str(face.path),
                 "file": face.file,
@@ -739,7 +777,7 @@ class ServeState:
                 "intervals": [
                     [start, end] for start, end in face.intervals
                 ],
-                "href": face_href(face.path, face.face),
+                "href": face_href(face.path, face.face, result.fingerprints[str(face.path)]),
             }
 
         return {
@@ -790,11 +828,17 @@ class ServeState:
             return None
         if fingerprint is None:
             return None
+        try:
+            stat = wanted.stat()
+        except OSError:
+            return None
+        if fingerprint != (stat.st_size, stat.st_mtime_ns):
+            return None
         return wanted, face_etag(fingerprint, face_index), len(indices)
 
     def _ensure_fonts_scan_started(self) -> None:
         """Start the scan thread at most once, at the first touch."""
-        if self._fonts_thread is None and self.options.font_dirs:
+        if not self.stop.is_set() and self._fonts_thread is None and self.options.font_dirs:
             self._fonts_wake = threading.Event()
             self._fonts_wake.set()  # the first scan runs immediately
             self._fonts_thread = threading.Thread(
@@ -823,7 +867,10 @@ class ServeState:
             self.options.font_dirs,
             previous=previous,
             cache_file=self._fonts_cache_file,
+            stop=self.stop,
         )
+        if self.stop.is_set():
+            return
         with self.lock:
             self._fonts_result = result
             self._fonts_ready = True
@@ -856,8 +903,8 @@ class ServeState:
         frontend storage layer, dead since 8849488 and removed from
         real catalogs in the r31v3 cleanup.)
         """
-        self._ensure_fonts_scan_started()
         with self.lock:
+            self._ensure_fonts_scan_started()
             ready = self._fonts_ready
             result = self._fonts_result
         if result is not None and fingerprints_of(self.options.font_dirs) != (
@@ -932,10 +979,15 @@ class _BuildWorker(threading.Thread):
         with state.lock:
             if job.status == "cancelled":
                 return
-        state.mark(job, status="running", started_at=_now())
+            # Claim the job in the same critical section as the cancellation
+            # check. Verifying the selected files is part of loading them.
+            job.status = "running"
+            job.started_at = _now()
+            job.stage = "loading"
         try:
+            state.verify_inputs(job.recipe)
             job.build_dir = state.scratch_for(job)
-            build_recipe(
+            result = build_recipe(
                 job.recipe,
                 job.font_path,
                 report_path=job.report_path,
@@ -948,6 +1000,12 @@ class _BuildWorker(threading.Thread):
                 # which the progress callback owns).
                 cancelled=job.cancel.is_set,
             )
+            face_count = len(result.report.faces)
+            # This is an output slot. Several slots can share a base face.
+            preview_index = preview_slot_index([
+                (slot.weight, slot.italic) for slot in result.report.weights
+            ]) if face_count > 1 else None
+            del result  # The idle worker must not retain the full provenance table.
             # Artifact facts are computed once at completion — polling a
             # done build must not re-hash the font on every request.
             font_path = job.font_path
@@ -957,6 +1015,8 @@ class _BuildWorker(threading.Thread):
                 stage="done",
                 finished_at=_now(),
                 font_size=font_path.stat().st_size,
+                face_count=face_count,
+                preview_index=preview_index,
                 font_sha256=file_sha256(font_path),
             )
         except _BuildAborted:
@@ -1004,6 +1064,10 @@ class _ServeHTTPServer(ThreadingHTTPServer):
         self.state.port = self.server_address[1]
 
 
+class _MethodRejected(Exception):
+    """The handler has sent 405 and must not run the endpoint."""
+
+
 class _ServeHandler(BaseHTTPRequestHandler):
     """Routing, CORS, and JSON bodies for the serve contract."""
 
@@ -1019,6 +1083,16 @@ class _ServeHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         """Stay quiet on stderr — stdout carries only the ready URL."""
+
+    def handle_one_request(self) -> None:
+        try:
+            super().handle_one_request()
+        except _MethodRejected:
+            # A rejected request can still have an unread body.
+            self.close_connection = True
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            # Closing a preview can interrupt a font stream or a status poll.
+            self.close_connection = True
 
     def _cors_headers(self) -> dict[str, str]:
         origin = self.headers.get("Origin")
@@ -1155,10 +1229,13 @@ class _ServeHandler(BaseHTTPRequestHandler):
             detail = re.fullmatch(r"/builds/([^/]+)", path)
             cancel = re.fullmatch(r"/builds/([^/]+)/cancel", path)
             artifact = re.fullmatch(r"/builds/([^/]+)/(font|report)", path)
-            fetch = re.fullmatch(r"/catalog/families/([^/]+)/fetch", path)
+            copy = re.fullmatch(r"/builds/([^/]+)/faces/([0-9]{1,5})(/font)?", path)
+            fetch = re.fullmatch(r"/catalog/families/([^/]+)/(fetch|cancel)", path)
             if fetch is not None:
                 self._require_methods(method, ("POST",))
-                self._fetch_catalog_family(_path_segment(fetch.group(1)))
+                self._fetch_catalog_family(
+                    _path_segment(fetch.group(1)), cancel=fetch.group(2) == "cancel"
+                )
             elif preview is not None:
                 self._require_methods(method, ("GET",))
                 self._catalog_preview(_path_segment(preview.group(1)))
@@ -1173,6 +1250,10 @@ class _ServeHandler(BaseHTTPRequestHandler):
             elif cancel is not None:
                 self._require_methods(method, ("POST",))
                 self._cancel_build(cancel.group(1))
+            elif copy is not None:
+                download = copy.group(3) is not None
+                self._require_methods(method, ("GET" if download else "POST",))
+                self._build_face(copy.group(1), int(copy.group(2)), download=download)
             elif artifact is not None:
                 self._require_methods(method, ("GET",))
                 self._build_artifact(artifact.group(1), artifact.group(2))
@@ -1185,8 +1266,9 @@ class _ServeHandler(BaseHTTPRequestHandler):
                 405,
                 f"method {method} is not allowed here "
                 f"(allows: {', '.join(allowed)})",
-                extra_headers={"Allow": ", ".join(allowed)},
+                extra_headers={"Allow": ", ".join(allowed), "Connection": "close"},
             )
+            raise _MethodRejected
 
     def _content_length(self) -> int | None:
         """The request's Content-Length, or None when it is not a length.
@@ -1272,7 +1354,8 @@ class _ServeHandler(BaseHTTPRequestHandler):
             self._send_error(400, f"submission is not valid JSON: {exc}")
             return
         try:
-            document = self.state.precedence_resolve(data)
+            with self.state.worker_requests.track():
+                document = self.state.precedence_resolve(data)
         except FontAlloyError as exc:
             self._send_error(400, str(exc))
             return
@@ -1301,30 +1384,12 @@ class _ServeHandler(BaseHTTPRequestHandler):
             self._send_error(400, f"index must be an integer: {index!r}")
             return
         source = self.state.system_face_source(target, face_index)
-        if source is None:
+        if source is None or ("v" in query and query["v"] != [source[1]]):
             self._send_error(
                 404, f"not a scanned system font face: {target}#{index}"
             )
             return
-        font_path, etag, face_count = source
-        if face_count == 1:
-            # A plain font file: the exact bytes off disk, streamed.
-            self._send_font_file(
-                font_path,
-                FONT_CONTENT_TYPES.get(
-                    font_path.suffix.lower().lstrip("."),
-                    "application/octet-stream",
-                ),
-                etag=etag,
-            )
-            return
-        # One face of a collection: the extracted standalone font.
-        try:
-            payload, content_type = extract_face(font_path, face_index)
-        except Exception:
-            self._send_error(404, f"face is no longer readable: {font_path.name}")
-            return
-        self._send_font_bytes(payload, content_type, etag=etag)
+        self._scanned_face(*source, face_index, query)
 
     def _local_scan(self) -> None:
         """``POST /local-fonts`` (ticket #31): paths in, family documents
@@ -1348,7 +1413,8 @@ class _ServeHandler(BaseHTTPRequestHandler):
             self._send_error(400, f"submission is not valid JSON: {exc}")
             return
         try:
-            document = self.state.local_fonts.scan_document(data)
+            with self.state.worker_requests.track():
+                document = self.state.local_fonts.scan_document(data)
         except FontAlloyError as exc:
             self._send_error(400, str(exc))
             return
@@ -1415,9 +1481,8 @@ class _ServeHandler(BaseHTTPRequestHandler):
             self._send_error(500, f"the upload could not be stored: {exc}")
             return
         try:
-            document = self.state.local_fonts.scan_document(
-                {"paths": [str(target)]}
-            )
+            with self.state.worker_requests.track():
+                document = self.state.local_fonts.scan_document({"paths": [str(target)]})
         except FontAlloyError as exc:
             self._remove_quietly(target)
             self._send_error(400, str(exc))
@@ -1443,8 +1508,8 @@ class _ServeHandler(BaseHTTPRequestHandler):
         bytes; a collection face serves its EXTRACTED standalone sfnt
         (the server-side successor of the frontend's ttc.ts surgery),
         so the page never receives the collection blob. The ETag is the
-        scan's own identity (mtime, size, face), so cache truth and
-        index truth are one string."""
+        scan's own identity (mtime, size, face). New clients receive it
+        in the URL too, so immutable caching survives in-place rebuilds."""
         query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         target = query.get("path", [None])[0]
         index = query.get("index", [None])[0]
@@ -1457,13 +1522,21 @@ class _ServeHandler(BaseHTTPRequestHandler):
             self._send_error(400, f"index must be an integer: {index!r}")
             return
         source = self.state.local_fonts.face_source(target, face_index)
-        if source is None:
+        if source is None or ("v" in query and query["v"] != [source[1]]):
             self._send_error(
                 404, f"not a scanned local font face: {target}#{index}"
             )
             return
-        path, etag, face_count = source
-        if face_count == 1:
+        self._scanned_face(*source, face_index, query)
+
+    def _scanned_face(
+        self, path: Path, etag: str, face_count: int, face_index: int,
+        query: dict[str, list[str]],
+    ) -> None:
+        if "graft" in query:
+            self._graft_preview(path, face_index, etag, query)
+            return
+        if face_count == 1 and path.suffix.lower() not in (".ttc", ".otc"):
             # A plain font file: the exact bytes off disk, streamed.
             self._send_font_file(
                 path,
@@ -1473,16 +1546,66 @@ class _ServeHandler(BaseHTTPRequestHandler):
                 etag=etag,
             )
             return
-        # One face of a collection: the extracted standalone font. The
-        # extraction itself is bounded per face (fontTools re-serializes
-        # that face only), and the immutable+ETag discipline keeps the
-        # browser from asking twice.
-        try:
-            payload, content_type = extract_face(path, face_index)
-        except Exception:
-            self._send_error(404, f"face is no longer readable: {path.name}")
+        self._web_face(path, face_index, etag, woff=query.get("webfont") == ["woff"])
+
+    def _web_face(self, path: Path, index: int, etag: str, *, woff: bool) -> None:
+        """Stream one browser face from a disposable, quota-limited worker."""
+        from fontalloy_core.preview_raster import prepare_web_face
+
+        headers = self._font_headers(f"{etag}-woff" if woff else etag)
+        if headers is None:
             return
-        self._send_font_bytes(payload, content_type, etag=etag)
+        with (
+            self.state.worker_requests.track(),
+            tempfile.TemporaryDirectory(prefix="fontalloy-web-face-") as folder,
+        ):
+            try:
+                target = prepare_web_face(path, index, Path(folder), woff=woff)
+            except FontAlloyError:
+                target = None
+            if target is None:
+                self._send_error(404, f"face is no longer readable: {path.name}")
+                return
+            self._write_streamed(target, FONT_CONTENT_TYPES[target.suffix[1:]], headers)
+
+    def _graft_preview(
+        self, path: Path, index: int, etag: str, query: dict[str, list[str]]
+    ) -> None:
+        """Only reached after the ordinary source and face checks."""
+        from fontalloy_core.preview_raster import (
+            autohint_context, parse_chars, parse_profile, parse_size, prepare_preview,
+        )
+
+        graft = query["graft"][0]
+        profile, separator, token = graft.partition("~")
+        selection = query.get("chars", [""])[0]
+        try:
+            parse_profile(profile)
+            base = self.state.preview_bases.resolve(token) if separator else None
+            chars = parse_chars(selection)
+            size = parse_size(
+                query.get("em", [""])[0], query.get("scale", [""])[0], chars,
+                query.get("grid", [""])[0],
+            )
+        except ValueError:
+            self._send_error(400, "invalid preview raster settings")
+            return
+        if query.get("context") == ["autohint"]:
+            chars = autohint_context(chars)
+        key = hashlib.sha256(f"{graft}:{chars}:{size}".encode()).hexdigest()
+        with (
+            self.state.worker_requests.track(),
+            tempfile.TemporaryDirectory(prefix="fontalloy-preview-") as folder,
+        ):
+            target = Path(folder) / "preview.sfnt"
+            try:
+                ready = prepare_preview(path, index, profile, chars, target, size=size, base=base)
+            except FontAlloyError:
+                ready = False
+            if not ready:
+                self._send_error(422, f"cannot prepare preview for {path.name}")
+                return
+            self._send_font_file(target, "font/ttf", etag=f"{etag}-graft-{key}")
 
     def _build_detail(self, build_id: str) -> None:
         job = self._find_job(build_id)
@@ -1504,6 +1627,71 @@ class _ServeHandler(BaseHTTPRequestHandler):
             return
         self.state.cancel_job(job)
         self._send_json(self.state.job_document(job))
+
+    def _build_face(self, build_id: str, index: int, *, download: bool) -> None:
+        """Prepare or stream one actual output member, never a new merge.
+
+        Only the finished TTC's slot order is meaningful here. Two weights
+        may share a base index and still have different Chinese glyphs.
+        """
+        from fontalloy_core.preview_raster import prepare_web_face
+
+        if not download and not self._drain_action_body():
+            return
+        job = self._find_job(build_id)
+        if job is None or job.format != "ttc" or index >= job.face_count:
+            self._send_error(404, "no such output face")
+            return
+        path = job.font_path
+        if job.status != "done" or path is None or not path.is_file():
+            self._send_error(404, "the output collection is unavailable")
+            return
+        with job.copy_lock:
+            copy = job.face_copies.get(index)
+            if copy is not None:
+                # Browser downloads cannot rely on the native save check.
+                # Recreate a missing or altered derivative only on POST.
+                try:
+                    valid = file_sha256(copy[0]) == copy[1]
+                except OSError:
+                    valid = False
+                if not valid:
+                    del job.face_copies[index]
+                    if download:
+                        self._send_error(409, "the prepared output face changed")
+                        return
+                    copy = None
+            if copy is None and not download:
+                try:
+                    if file_sha256(path) != job.font_sha256:
+                        self._send_error(409, "the output collection changed")
+                        return
+                    with (
+                        self.state.worker_requests.track(),
+                        tempfile.TemporaryDirectory(dir=path.parent) as folder,
+                    ):
+                        face = prepare_web_face(path, index, Path(folder), woff=False)
+                        if face is None:
+                            self._send_error(409, "could not prepare this output face")
+                            return
+                        target = path.with_suffix(f".face-{index}{face.suffix}")
+                        copy = (target, file_sha256(face))
+                        face.replace(target)
+                        job.face_copies[index] = copy
+                except (FontAlloyError, OSError):
+                    self._send_error(409, "could not prepare this output face")
+                    return
+        if copy is None:
+            self._send_error(404, "this output face has not been prepared")
+            return
+        target, digest = copy
+        fmt = target.suffix[1:]
+        if download:
+            self._write_streamed(target, FONT_CONTENT_TYPES[fmt], {
+                "Content-Disposition": f'attachment; filename="face-{index}.{fmt}"',
+            })
+        else:
+            self._send_json({"sha256": digest, "format": fmt})
 
     def _build_artifact(self, build_id: str, kind: str) -> None:
         job = self._find_job(build_id)
@@ -1540,11 +1728,35 @@ class _ServeHandler(BaseHTTPRequestHandler):
         The ETag is the face's release-pinned sha256, so the cache
         truth and the checksum truth are one string.
         """
-        source = self.state.family_docs.face_source(family, file)
+        try:
+            source = self.state.family_docs.face_source(family, file)
+        except FontAlloyError as exc:
+            self._send_error(409, str(exc))
+            return
         if source is None:
             self._send_error(404, f"not a release-listed face: {family}/{file}")
             return
         path, sha256 = source
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        if "v" in query and query["v"] != [sha256]:
+            self._send_error(404, f"outdated catalog face: {family}/{file}")
+            return
+        if path.suffix.lower() in (".ttc", ".otc") and "index" in query:
+            try:
+                index = int(query["index"][0])
+                if index < 0:
+                    raise ValueError
+            except ValueError:
+                self._send_error(404, f"unknown collection face: {family}/{file}")
+                return
+            self._scanned_face(path, f"{sha256}-{index}", 1, index, query)
+            return
+        if "graft" in query:
+            self._graft_preview(path, 0, sha256, query)
+            return
+        if query.get("webfont") == ["woff"] and path.suffix.lower() in (".ttf", ".otf"):
+            self._web_face(path, 0, sha256, woff=True)
+            return
         self._send_font_file(
             path,
             FONT_CONTENT_TYPES.get(
@@ -1582,28 +1794,35 @@ class _ServeHandler(BaseHTTPRequestHandler):
             self.state.catalog_sync.request_sync(verify_hashes=False)
         self._send_json(self.state.catalog_sync.status_document())
 
-    def _fetch_catalog_family(self, family: str) -> None:
+    def _drain_action_body(self) -> bool:
+        """Drain a bodyless action so keep-alive requests start on a clean boundary."""
+        length = self._content_length()
+        if length is None:
+            self._reject_malformed_length()
+            return False
+        if length > MAX_BODY_BYTES:
+            self._send_error(413, "action body exceeds the size limit")
+            return False
+        if length:
+            self.rfile.read(length)
+        return True
+
+    def _fetch_catalog_family(self, family: str, *, cancel: bool = False) -> None:
         """POST /catalog/families/<family>/fetch — one family's bytes on
         demand (ADR-0010); the status feed streams the states. The
         request carries no body; anything a client insists on sending
         is drained anyway — an unread body poisons the connection's
         next request (the keep-alive contract)."""
-        length = self._content_length()
-        if length is None:
-            self._reject_malformed_length()
+        if not self._drain_action_body():
             return
-        if length > MAX_BODY_BYTES:
-            self._send_error(413, "fetch body exceeds the size limit")
-            return
-        if length:
-            self.rfile.read(length)
-        status = self.state.catalog_sync.request_family_fetch(family)
+        sync = self.state.catalog_sync
+        status = sync.cancel_family_fetch(family) if cancel else sync.request_family_fetch(family)
         if status == 202:
             self._send_json({"family": family, "accepted": True}, status=202)
         elif status == 404:
             self._send_error(404, f"no such catalog family: {family}")
         else:
-            self._send_error(409, f"{family} is already fetching")
+            self._send_error(409, f"{family} is not fetching" if cancel else f"{family} is already fetching")
 
     def _catalog_preview(self, family: str) -> None:
         """``GET /catalog/families/{family}/preview``: the family's tiny
@@ -1611,12 +1830,17 @@ class _ServeHandler(BaseHTTPRequestHandler):
         as its own FontFace. Served from the disk cache; the ETag is
         the subset's cache key (source checksum + names), so a name
         change means new bytes AND a new ETag."""
-        source = self.state.family_docs.preview_source(family)
-        if source is None:
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        version = query.get("v", [None])[0]
+        source = self.state.family_docs.preview_source(family, version=version)
+        if source is None or ("v" in query and query["v"] != [source[1]]):
             self._send_error(404, f"no preview subset for family: {family}")
             return
         path, etag = source
-        self._send_font_file(path, "font/ttf", etag=etag or None)
+        if isinstance(path, bytes):
+            self._send_font_bytes(path, "font/ttf", etag=etag)
+        else:
+            self._send_font_file(path, "font/ttf", etag=etag or None)
 
     def _send_font_file(
         self, path: Path, content_type: str, etag: str | None = None
@@ -1629,6 +1853,12 @@ class _ServeHandler(BaseHTTPRequestHandler):
         cache keys pin them) and the ETag itself, so a matching
         ``If-None-Match`` revalidates to a 304 without reading the file.
         """
+        headers = self._font_headers(etag)
+        if headers is not None:
+            self._write_streamed(path, content_type, headers)
+
+    def _font_headers(self, etag: str | None) -> dict[str, str] | None:
+        """Handle revalidation before starting a worker or opening a large file."""
         headers = {"Cache-Control": "public, max-age=31536000, immutable"}
         if etag is not None:
             headers["ETag"] = f'"{etag}"'
@@ -1638,8 +1868,8 @@ class _ServeHandler(BaseHTTPRequestHandler):
             for name, value in {**self._cors_headers(), **headers}.items():
                 self.send_header(name, value)
             self.end_headers()
-            return
-        self._write_streamed(path, content_type, headers)
+            return None
+        return headers
 
     def _write_streamed(
         self,
@@ -1672,20 +1902,10 @@ class _ServeHandler(BaseHTTPRequestHandler):
     def _send_font_bytes(
         self, payload: bytes, content_type: str, etag: str | None = None
     ) -> None:
-        """Serve font bytes already in memory with the byte-source cache
-        discipline (an extracted collection face — the extraction had to
-        hold the face anyway; a disk-backed artifact uses
-        :meth:`_send_font_file` and streams)."""
-        headers = {"Cache-Control": "public, max-age=31536000, immutable"}
-        if etag is not None:
-            headers["ETag"] = f'"{etag}"'
-        if etag is not None and self.headers.get("If-None-Match") == f'"{etag}"':
-            self.send_response(304)
-            for name, value in {**self._cors_headers(), **headers}.items():
-                self.send_header(name, value)
-            self.end_headers()
-            return
-        self._send(200, payload, content_type, extra_headers=headers)
+        """Serve a bundled name subset with the same cache policy as a disk file."""
+        headers = self._font_headers(etag)
+        if headers is not None:
+            self._send(200, payload, content_type, extra_headers=headers)
 
 
 def _health_document(state: ServeState) -> dict[str, Any]:
@@ -1699,6 +1919,15 @@ def _health_document(state: ServeState) -> dict[str, Any]:
     }
 
 
+# Windows can allocate ports in the registered range when binding port 0.
+# Browser fetch (and Node's fetch) rejects these even on loopback.
+# https://fetch.spec.whatwg.org/#port-blocking (non-privileged ports)
+_FETCH_BLOCKED_PORTS = frozenset({
+    1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566,
+    6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+})
+
+
 def make_serve_server(options: ServeOptions) -> _ServeHTTPServer:
     """Bind the service on 127.0.0.1 and return the ready server.
 
@@ -1707,7 +1936,12 @@ def make_serve_server(options: ServeOptions) -> _ServeHTTPServer:
     shuts down through :func:`run_serve`'s lifecycle.
     """
     state = ServeState(options, port=options.port, recipe_root=Path.cwd())
-    return _ServeHTTPServer(options, state)
+    for _ in range(16):
+        server = _ServeHTTPServer(options, state)
+        if options.port or (state.port >= 1024 and state.port not in _FETCH_BLOCKED_PORTS):
+            return server
+        server.server_close()
+    raise OSError("could not allocate a browser-accessible loopback port")
 
 
 def _watch_stdin(stop: threading.Event) -> None:

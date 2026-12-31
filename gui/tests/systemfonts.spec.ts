@@ -6,7 +6,7 @@
 // page), repeat-click unload EVICTS the registration, and a build
 // names the system files by their absolute paths like any local file.
 import { test, expect } from "@playwright/test";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import {
@@ -14,7 +14,7 @@ import {
   pointerClick,
   waitForFontsReady,
 } from "./helpers";
-import { generateSystemFonts, spawnServeOverFonts } from "./serve";
+import { generateSystemFonts, generateWeightedFace, spawnServeOverFonts } from "./serve";
 
 test.setTimeout(180_000);
 
@@ -27,6 +27,56 @@ function facesOf(page: import("@playwright/test").Page, family: string): Promise
       .sort((a, b) => Number(a.split("/")[0]) - Number(b.split("/")[0]));
   }, family);
 }
+
+test("a system family differing only by case cannot take over a local preview", async ({ page }) => {
+  const errors: string[] = [];
+  collectJsErrors(page, errors);
+  const root = await mkdtemp(resolve(tmpdir(), "fontalloy-family-case-"));
+  const local = await generateWeightedFace(root, "alloyboth", "Local", 400);
+  const system = await mkdtemp(resolve(root, "system-"));
+  await generateSystemFonts(system);
+  const service = await spawnServeOverFonts(system, ["--system-font-dir", system]);
+  try {
+    await page.addInitScript(serveUrl => {
+      Object.assign(window, { __TAURI_INTERNALS__: {}, __FONTALLOY_CONFIG__: { serveUrl } });
+    }, await service.url);
+    await page.goto("/");
+    const en = page.locator('[data-role="picker-en"] .kit-hd');
+    const cjk = page.locator('[data-role="picker-cjk"] .kit-hd');
+    const row = page.locator('[data-picker-popup="cjk"] .kit-fp')
+      .filter({ has: page.getByText("AlloyBoth", { exact: true }) });
+    await pointerClick(page, en);
+    await page.locator("input[data-role='font-file']").setInputFiles(local);
+    await expect(en.locator("b")).toHaveText("alloyboth", { timeout: 15_000 });
+    await pointerClick(page, cjk);
+    await expect(row).toBeVisible({ timeout: 15_000 });
+    await pointerClick(page, row);
+    await expect(cjk.locator("b")).toHaveText("AlloyBoth");
+    // Read the browser's actual matches for each family. Distinct
+    // strings in the two cards can still name the same CSS face.
+    const matches = () => page.locator(".kit-hd .kit-hdc b").evaluateAll(async labels =>
+      Promise.all(labels.map(async label => {
+        const name = getComputedStyle(label).fontFamily.split(",")[0];
+        return (await document.fonts.load("16px " + name, "A")).map(face => face.family);
+      })));
+    const families = await matches();
+    expect(families[0]).toEqual(["alloyboth"]);
+    expect(families[1]).toHaveLength(1);
+    expect(families[1]).not.toEqual(families[0]);
+    await pointerClick(page, cjk);
+    await pointerClick(page, row);
+    await expect(cjk.locator("b")).toHaveText("尚未加载字体");
+    expect((await matches())[0]).toEqual(["alloyboth"]);
+    expect(await page.evaluate(() => [...document.fonts]
+      .filter(f => f.family.toLowerCase().includes("alloyboth")).map(f => f.family)))
+      .toEqual(["alloyboth"]);
+  } finally {
+    await page.close();
+    await service.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+  expect(errors).toEqual([]);
+});
 
 test("system fonts list by coverage, pick as URL faces, evict on unload, and build", async ({
   page,
@@ -145,14 +195,29 @@ test("system fonts list by coverage, pick as URL faces, evict on unload, and bui
     await expect(cjkPopup.locator(".kit-fp", { hasText: "AlloyBoth" })).toHaveCount(1);
     await expect(cjkPopup.locator(".kit-fp", { hasText: "AlloyEN" })).toHaveCount(0);
 
-    // Pick the both-coverage family: the faces register as URL
-    // FontFaces (lazy — bytes stream from /system-fonts/file only as
-    // slots render), and the card reads the family.
-    await pointerClick(
-      page,
-      cjkPopup.locator(".kit-fp", { hasText: "AlloyBoth" }),
-    );
+    // The same pending face must validate for both slots. A second
+    // click must not publish a still-loading registration as a pick.
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const faceUrl = /\/system-fonts\/file\?/;
+    await page.route(faceUrl, async route => {
+      await blocked;
+      await route.continue();
+    }, { times: 1 });
+    const enHeader = page.locator('[data-role="picker-en"] .kit-hd');
+    try {
+      const requested = page.waitForRequest(faceUrl);
+      await pointerClick(page, cjkPopup.locator(".kit-fp", { hasText: "AlloyBoth" }));
+      await requested;
+      await pointerClick(page, enHeader);
+      await pointerClick(page, enPopup.locator(".kit-fp", { hasText: "AlloyBoth" }));
+      await expect(enPopup).toBeHidden();
+      await expect(enHeader.locator("b")).toHaveText("尚未加载字体");
+    } finally {
+      release();
+    }
     await waitForFontsReady(page);
+    await expect(enHeader.locator("b")).toHaveText("AlloyBoth");
     await expect(
       page.locator("[data-role='picker-cjk'] .kit-hd .kit-hdc b"),
     ).toHaveText("AlloyBoth", { timeout: 30_000 });
@@ -166,6 +231,25 @@ test("system fonts list by coverage, pick as URL faces, evict on unload, and bui
     });
     expect(renders.latin).toBe(true);
     expect(renders.cjk).toBe(true);
+
+    // Two slots can share a system face. Replacing one slot may only
+    // discard a family after the last slot has stopped using it.
+    const switchTo = async (slot: "en" | "cjk", family: string) => {
+      const header = page.locator(`[data-role='picker-${slot}'] .kit-hd`);
+      await pointerClick(page, header);
+      const popup = slot === "en" ? enPopup : cjkPopup;
+      await pointerClick(page, popup.locator(".kit-fp", { hasText: family }));
+      await expect(header.locator("b")).toHaveText(family);
+    };
+    await switchTo("cjk", "AlloyCJK");
+    expect(await facesOf(page, "AlloyBoth")).toEqual(["400/normal"]);
+    expect(await facesOf(page, "AlloyCJK")).toEqual(["400/normal"]);
+    await switchTo("cjk", "AlloyBoth");
+    expect(await facesOf(page, "AlloyCJK")).toEqual([]);
+    await pointerClick(page, page.locator('[data-role="picker-en"] .kit-hd'));
+    await pointerClick(page, enPopup.locator(".kit-fp", { hasText: "AlloyBoth" }));
+    await expect(page.locator("[data-role='picker-en'] .kit-hd b")).toHaveText("尚未加载字体");
+    expect(await facesOf(page, "AlloyBoth")).toEqual(["400/normal"]);
 
     // Repeat-click unload EVICTS the system pick (ticket #34): the
     // family's faces come off document.fonts and the slot returns to
@@ -215,12 +299,8 @@ test("system fonts list by coverage, pick as URL faces, evict on unload, and bui
     await expect(synthesize).toHaveAttribute("aria-disabled", "false");
     await pointerClick(page, synthesize);
     const body = await bodyPromise;
-    expect(String((body.base as Record<string, unknown>).path)).toContain(
-      "AlloyEN-Regular.ttf",
-    );
-    expect(
-      String((body.donors as Record<string, unknown>[])[0]!.path),
-    ).toContain("AlloyBoth-Regular.ttf");
+    expect(body.base).toEqual(expect.stringMatching(/[\\/]AlloyEN-Regular\.ttf$/));
+    expect(body.donors).toEqual([expect.stringMatching(/[\\/]AlloyBoth-Regular\.ttf$/)]);
 
     const panel = page.locator('[data-testid="build-panel"]');
     await expect(panel).toBeVisible();

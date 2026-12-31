@@ -16,6 +16,7 @@ naming the offending entry — a broken catalog must never fetch.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass, field
@@ -101,6 +102,12 @@ class Catalog:
 
     manifest_path: Path
     entries: tuple[CatalogEntry, ...]
+
+
+def manifest_id(path: Path) -> str:
+    """Stable across Git line endings and JSON key order."""
+    data = json.dumps(json.loads(path.read_bytes()), sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
 
 
 def load_manifest(path: Path | str) -> Catalog:

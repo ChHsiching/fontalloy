@@ -38,6 +38,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -56,8 +57,8 @@ YIELD_SECONDS = 0.002
 #: instead (deterministic slow scans for the responsiveness tests).
 FONTS_SCAN_DELAY_ENV = "FONTALLOY_FONTS_SCAN_DELAY"
 
-#: The on-disk cache schema version — a bump invalidates old caches.
-CACHE_VERSION = 1
+#: Version 1 could permanently classify an interrupted batch as unreadable.
+CACHE_VERSION = 2
 
 
 def _yield_between_files() -> None:
@@ -120,11 +121,21 @@ class FontsScanResult:
     fingerprints: dict[str, tuple[int, int]]
 
 
+def _row_face(path: str, row: list[Any]) -> FaceInfo:
+    """Worker rows and persisted scan rows share the same format."""
+    return FaceInfo(
+        path=Path(path), face_index=int(row[0]), family=row[1], subfamily=row[2],
+        weight=int(row[3]), italic=bool(row[4]), variable=bool(row[5]),
+        style_consistent=bool(row[6]), width_class=int(row[7]) if len(row) > 7 else 5,
+    )
+
+
 def scan_font_dirs(
     dirs: tuple[Path, ...],
     *,
     previous: FontsScanResult | None = None,
     cache_file: Path | None = None,
+    stop: threading.Event | None = None,
 ) -> FontsScanResult:
     """Scan ``dirs`` into faces, incrementally against ``previous``.
 
@@ -135,10 +146,9 @@ def scan_font_dirs(
     the quota'd worker child (the P0 memory rule: the serve parent
     never opens a face — the child pays the parse under its OS-enforced
     quota and hands back per-file verdicts). A child that dies on its
-    quota degrades to skip verdicts for the files it owed, exactly
-    like an unreadable file — the enumeration never goes down. The
-    caller's cache file (when given) is updated with the merged
-    result.
+    quota leaves the missing files skipped for this run only. Only a
+    complete batch can replace the disk cache, so restarting retries an
+    interrupted scan without a polling loop over the failing batch.
     """
     previous_faces: dict[str, list[FaceInfo]] = {}
     previous_skipped: set[str] = set()
@@ -167,36 +177,31 @@ def scan_font_dirs(
             continue
         to_parse.append(path_str)
 
+    complete = True
     if to_parse:
-        for path_str, rows in _parse_files(to_parse).items():
-            if rows is None:  # the worker could not deliver a verdict
+        verdicts = _parse_files(to_parse, stop)
+        complete = len(verdicts) == len(to_parse)
+        for path_str in to_parse:
+            rows = verdicts.get(path_str)
+            if rows is None:
                 skipped.append(Path(path_str))
                 continue
-            for row in rows:
-                faces.append(
-                    FaceInfo(
-                        path=Path(path_str),
-                        face_index=int(row[0]),
-                        family=row[1],
-                        subfamily=row[2],
-                        weight=int(row[3]),
-                        italic=bool(row[4]),
-                        variable=bool(row[5]),
-                        style_consistent=bool(row[6]),
-                    )
-                )
+            faces.extend(_row_face(path_str, row) for row in rows)
 
     result = FontsScanResult(
         faces=tuple(faces), skipped=tuple(skipped), fingerprints=prints
     )
-    if cache_file is not None:
+    # A cancelled batch has no verdict. Preserve any previous cache.
+    if complete and cache_file is not None and (stop is None or not stop.is_set()):
         save_cache(cache_file, result)
     return result
 
 
-def _parse_files(path_strs: list[str]) -> dict[str, list[list[Any]] | None]:
-    """Parse files in the quota'd worker; per file its face rows, or
-    None when no verdict could be produced (a skip)."""
+def _parse_files(
+    path_strs: list[str], stop: threading.Event | None
+) -> dict[str, list[list[Any]] | None]:
+    """Return rows for readable files, None for confirmed skips and
+    no key for missing results from an interrupted worker."""
     from fontalloy_core.errors import FontAlloyError
     from fontalloy_core.quota import run_worker
 
@@ -211,19 +216,21 @@ def _parse_files(path_strs: list[str]) -> dict[str, list[list[Any]] | None]:
     handle.close()
     job = {"command": "scan-font-dirs", "paths": path_strs, "out": str(out)}
     try:
-        run_worker(job)
+        run_worker(job, stop=stop)
         document = json.loads(out.read_text(encoding="utf-8"))
     except (FontAlloyError, OSError, ValueError):
-        return {path: None for path in path_strs}
+        return {}
     finally:
         out.unlink(missing_ok=True)
     files = document.get("files", {})
     verdicts: dict[str, list[list[Any]] | None] = {}
     for path in path_strs:
         entry = files.get(path)
-        if isinstance(entry, dict) and entry.get("error") is False:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("error") is False:
             verdicts[path] = list(entry.get("faces", []))
-        else:
+        elif entry.get("error") is True:
             verdicts[path] = None
     return verdicts
 
@@ -246,19 +253,7 @@ def load_cache(cache_file: Path) -> FontsScanResult | None:
             if entry.get("error"):
                 skipped.append(Path(path_str))
                 continue
-            for row in entry["faces"]:
-                faces.append(
-                    FaceInfo(
-                        path=Path(path_str),
-                        face_index=int(row[0]),
-                        family=row[1],
-                        subfamily=row[2],
-                        weight=int(row[3]),
-                        italic=bool(row[4]),
-                        variable=bool(row[5]),
-                        style_consistent=bool(row[6]),
-                    )
-                )
+            faces.extend(_row_face(path_str, row) for row in entry["faces"])
     except (AttributeError, KeyError, TypeError, ValueError, IndexError):
         return None
     return FontsScanResult(
@@ -286,6 +281,7 @@ def save_cache(cache_file: Path, result: FontsScanResult) -> None:
                     face.italic,
                     face.variable,
                     face.style_consistent,
+                    face.width_class,
                 ]
                 for face in faces_by_path.get(path_str, ())
             ],

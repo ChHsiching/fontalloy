@@ -1,64 +1,67 @@
 # FontAlloy
 
-> Merge multiple fonts into one, driven by codepoint rules.
+FontAlloy combines an English coding font and a CJK font into one installable font. Use it to keep a Latin typeface's punctuation, spacing and programming symbols while adding glyphs it lacks. The desktop app and the [WebApp](web/README.md) use the same preview workspace and the same Python engine as the CLI.
 
-**FontAlloy** solves the CJK font pain for people who code: give an English coding font (e.g. JetBrains Mono NF) its own Chinese glyphs (e.g. Maple's CJK), so terminal users stop fighting font fallback configuration. Pick a base font, a donor, and the language coverage — get one font file out.
+## Try a pair locally
 
-## Status
+1. Start the [desktop app](gui/README.md). The on-demand option skips the initial catalog download. Local files work offline.
+2. Pick the English base and a CJK donor. Choose individual files for a single weight, or select matching families to include multiple weights. A collection can contain more than one family.
+3. Inspect characters in the grid and try your own text in the scene preview. A dotted underline marks a character displayed by system fallback. The output cannot supply that character at the displayed weight.
+4. Keep plain merging for the fonts' original proportions. Change an individual character or range only if you want a different supplier. Give the output a new family name and run the build.
+5. Open the saved file independently. For a collection, compare the same weight and style. A font viewer can start on the lightest face while the workspace initially shows the face closest to regular.
 
-Design is settled ([docs/DESIGN.md](docs/DESIGN.md)); implementation has started at the core. The three sentences that matter:
+The desktop app saves to `Downloads/fontalloy` by default. You can change the directory in settings or choose Save As for a finished build. For a collection, the verification report also lets you save an individual weight and style from the finished file. Installing the result is a separate action.
 
-1. Everything is a "codepoint range → ordered font list"; language presets are just ranges chosen for the user in advance.
-2. Absence never overrides presence — one invariant that replaces all special-case protection logic.
-3. `core` is the only capability layer; CLI / GUI / Web are all consumers of it. Merge logic exists exactly once.
+## Build with the CLI
 
-What works today: the core skeleton, the precedence engine, glyph grafting, normalization, the output identity rewrite, the weight/style matrix, and the verification report — `fontalloy build <recipe.yaml>` loads and validates the base and donor fonts, resolves layered precedence rules (single codepoint > custom range > named set > global default; last declared wins within a layer; absence never overrides) into the effective table, grafts the donor glyphs into the base font per that table (composite closure included, CFF donors converted to TrueType outlines) with a rebuilt cmap — each donor glyph normalized onto the base face's metrics (upem unified, the terminal 2:1 grid by default with the optical ratio as a recipe knob, UAX #11 advances, usWin grown only to prevent clipping) — rewrites the name table (the full record set on both platform encodings, nameID 16/17 consistent with 1/2, the fixed brand default `ChHsich` unless the recipe overrides `output.family`) and corrects OS/2 (xAvgCharWidth per the OpenType a–z formula, weight class inherited from the base, the PANOSE mono digits), and emits the verification report (`fontalloy/verification-report@v2`): per-codepoint provenance (which font won, through which rule, as a fill or an override; `in_output` read back from the built font), the rule declarations, the same-layer conflict list, the codepoint coverage with explicit per-rule gaps, the weight borrow table (which donor weight landed in which output weight, chosen how), and the before/after metric comparison with the untouched-line-height proof — as a machine-readable JSON plus a rendered human-readable HTML beside it, with the terminal form printed on the CLI. Recipes accept `rules`, `sets`, `normalization`, and `output` on top of `base`/`donors`, plus `weights` to select the requested weight/style matrix (the base file's faces by default; donor families match their nearest OS/2 usWeightClass per slot, per-weight overrides win, a multi-slot matrix packages as one TTC), and a path-form font reference may pin its file's `sha256` — verified at load, a mismatch fails naming the reference and both hashes (catalog-family references pin through the manifest instead); language presets are bundled from fontconfig's fc-lang corpus as named-set data — every fc-lang language is selectable by name (zh_hk presents Traditional Chinese plus its supplement as toggleable sub-blocks). Official recipes live in [`recipes/`](recipes) — font references name catalog families the manifest pins (never loose URLs), so `fontalloy assets fetch --recipes recipes` plus `fontalloy build recipes/<recipe>.yaml` reproduces a released font byte-for-byte; CI builds every recipe that way, proves reproducibility (build twice, compare), and publishes the fonts with their reports and license notices to the [storefront repository's Releases](docs/storefront-releases.md).
+Use Python 3.11 or later and [uv](https://docs.astral.sh/uv/). Run these commands at the repository root.
 
-## Development setup
-
-Requirements: Python 3.11+ and [uv](https://docs.astral.sh/uv/).
-
-```console
-uv sync                                   # create .venv and install core, cli, and dev tools
-uv run pytest                             # run the full test suite
-uv run fontalloy build <recipe.yaml>      # run the CLI from the worktree
-uv run fontalloy assets fetch             # download the catalog into assets/fonts (sha256-verified)
+```sh
+uv sync --locked
+uv run fontalloy build --help
 ```
 
-The repository is a uv workspace: `core/` (distribution `fontalloy-core`) and `cli/` (distribution `fontalloy`) are built and installed together from one lockfile. Test fixture fonts are small synthetic fonts generated in-test with fontTools — the repo never contains font binaries.
+Save the following as `pair.yaml` next to your two font files, replacing the example filenames.
 
-## Layout
-
-```
-core/          pure-Python library (fontTools pipeline), the only capability layer
-cli/           thin shell (typer), calls core directly
-gui/           Tauri 2 desktop app (Windows / macOS / Linux)
-web/           pure static site (github.io / vercel, shares frontend components with gui)
-data/presets/  language charset presets (fc-lang .orth)
-recipes/       official recipes (output font = recipe × pinned source fonts, CI-reproducible)
+```yaml
+base: English-Regular.ttf
+donors:
+  - Chinese-Regular.ttf
+output:
+  family: MyPair
+  format: ttf
 ```
 
-`fontalloy serve` runs a localhost HTTP service (bound to 127.0.0.1 only); both the desktop GUI and the WebApp consume it. When the WebApp cannot reach the service, it degrades to a "copy CLI command" button.
+```sh
+uv run fontalloy build pair.yaml
+```
 
-The validated GUI prototype (split-pane workspace) lives on the `prototype/gui` branch, not on `main` — see [docs/adr/0004-gui-split-pane-workspace.md](docs/adr/0004-gui-split-pane-workspace.md).
+The command writes `pair.ttf`, `pair.report.json` and `pair.report.html`. The reports include coverage, rule provenance, borrowed weights and metrics. For multi-face inputs use `output.format: ttc` or select one slot with `weights: [{weight: 400}]`. The GUI selects TTF for one face and TTC for a collection automatically. The CLI defaults to TTF. WOFF2 also requires a single slot.
 
-## Fonts
+## How the merge works
 
-This repo ships no font binaries — the catalog is data. A committed manifest ([assets/fonts.manifest.json](assets/fonts.manifest.json)) pins every family (upstream version, URL, sha256, SPDX license, reserved-name flag); `fontalloy assets fetch` downloads and verifies it into the gitignored `assets/fonts/` directory (zip faces are extracted beside the verified archives), and `fontalloy assets notices` regenerates [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) from the manifest. The per-family license audit lives in [docs/catalog/license-audit.md](docs/catalog/license-audit.md). Installers bundle no fonts: the app downloads the full catalog on first run and retries missing families on later launches. Merged-output fonts default to a fixed name (`ChHsich`), never derived from source font names. See [docs/adr/0005-font-catalog-manifest-first-run-download.md](docs/adr/0005-font-catalog-manifest-first-run-download.md) and [docs/research/font-assets-strategy.md](docs/research/font-assets-strategy.md).
+- A character rule takes priority over a custom range, which takes priority over a language preset. Within one layer the last applicable rule wins. A font missing the character cannot replace a font that has it. The default order is base first, then donors in declaration order.
+- Plain mode converts units per em and preserves source advances. The optional grid, optical and auto modes scale around the shared baseline. The width setting applies only in these modes. The [flagship recipe](recipes/chhsich-zh-cn.yaml) explicitly requests grid alignment.
+- The default matrix includes weights from both inputs within the styles available in the base. A missing face borrows the nearest weight in the matching style when possible. A tie picks the lighter face. No outlines are interpolated.
+- TTF, OTF, TTC and WOFF2 sources pass through the [core](core/). CFF outlines are converted to TrueType as needed. Variable inputs produce static instances. The default output family is `ChHsich`.
 
-### Catalog release
+See the [design](docs/DESIGN.md), [glossary](GLOSSARY.md), [architecture decisions](docs/adr/) and [official recipes](recipes/README.md) for details.
 
-CI republishes the consolidated catalog to a dedicated release tag ([`font-catalog-v1`](https://github.com/ChHsiching/fontalloy/releases/tag/font-catalog-v1)), which is the app's download origin — upstream URLs stay recorded as provenance in the manifest. The [catalog-release workflow](.github/workflows/catalog-release.yml) runs only when the catalog data changes (a push to `main` touching the manifest, the license files, or the workflow itself) or on manual dispatch — never on every push. It fetches per the manifest (sha256-verified), stages the release with `fontalloy assets package` — one zip per family (all faces plus the license file), a `SHA256SUMS` file, `catalog-release.json` metadata, and the generated notices — and uploads everything to the tag. `catalog-release.json` carries the ordered download origin list; v1 ships exactly one origin (GitHub Releases), so adding a China mirror later is a metadata edit, not a code change. Packaging writes no wall clock, so the release is byte-reproducible from a clean checkout (see the release notes).
+## Catalog and development
 
-## Documentation
+The [manifest](assets/fonts.manifest.json) pins source artifacts, checksums and license files. Complete fonts stay out of git. To fetch only the families used in a local experiment, pass `--family` once per family.
 
-- [docs/DESIGN.md](docs/DESIGN.md) — design consensus (handoff: architecture, domain model, pipeline, normalization spec)
-- [GLOSSARY.md](GLOSSARY.md) — domain glossary
-- [docs/adr/](docs/adr/) — decision records (merge strategy / tech architecture / normalization defaults / GUI)
+```sh
+uv run fontalloy assets fetch --family JetBrainsMono --family MapleMono
+uv run fontalloy build recipes/chhsich-zh-cn.yaml --output dist/ChHsich.ttf
+```
+
+The desktop service automatically downloads original files from the authors' GitHub repositories. The first run offers full or on-demand downloads. No catalog release or mirror is required. The [catalog workflow](.github/workflows/catalog-release.yml) verifies the [index](assets/catalog-index.json) against the pinned files without publishing fonts. See [ADR-0012](docs/adr/0012-upstream-catalog-downloads.md) for the source and repair rules.
+
+Run `uv run pytest` for the core and CLI suite. See the [desktop guide](gui/README.md) for Playwright, native packaging and manual verification, and the [web guide](web/README.md) for static builds and service discovery.
 
 ## License
 
-- Tool code: **AGPL-3.0**
-- Output fonts are not affected by the tool's license: a produced font follows only the licenses of its source fonts (e.g. OFL).
+The tool uses the [AGPL-3.0 license](LICENSE). Each output font follows its source fonts' licenses. Check the [third-party notices](THIRD-PARTY-NOTICES.md) and the individual licenses before distribution.
 
-Storefront repo: [chhsich-nerd-font](https://github.com/ChHsiching/chhsich-nerd-font) (marketing page, released font binaries).
+The [storefront](https://github.com/ChHsiching/chhsich-nerd-font) hosts the presentation site and released font binaries.

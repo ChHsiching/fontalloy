@@ -28,8 +28,8 @@
  * - `saveArtifact` — the DEFAULT-PATH saver the synthesize flow hands the
  *   built font to (round 12: saving writes straight to the configured
  *   output directory, no dialog). Under Tauri it parks the joined
- *   default-dir path and streams the bytes over the raw IPC pipe; tests
- *   inject a stand-in through `page.exposeFunction`.
+ *   default-dir path and asks the shell to save the build by ID.
+ *   Tests inject a stand-in through `page.exposeFunction`.
  * - `saveArtifactAs` — the 另存为 saver (the native save dialog). Tests
  *   inject a stand-in to observe that the DEFAULT flow never touches it
  *   (the no-dialog contract) and to drive the dialog-unavailable
@@ -74,6 +74,8 @@ export interface ArtifactSaveResult {
  * same-name collision prompt — never a silent overwrite.
  */
 export interface ArtifactProbe {
+  /** Native directory captured at submission, even if settings change. */
+  directory?: string;
   /** True when the resolved target already holds a file. */
   exists: boolean;
   /** The resolved target path (display copy for the collision card). */

@@ -37,9 +37,9 @@ route (see the fontTools research note) is direct ``glyf`` surgery:
   the format upgraded, so the grafted names persist in the output and
   provenance stays readable from the built font.
 
-A donor whose winning glyph set is empty grafts nothing, and a build
-where no donor wins any codepoint leaves the base font untouched
-(the v0 pass-through bytes).
+An empty graft preserves a TrueType base unless false coverage needs
+removing. A CFF base keeps its layout tables and glyph order while its
+outlines become quadratic for the requested TrueType container.
 """
 
 from __future__ import annotations
@@ -48,17 +48,20 @@ import copy
 import struct
 from collections.abc import Callable, Mapping, Sequence
 
-from fontTools.fontBuilder import buildCmapSubTable
+from fontTools.fontBuilder import FontBuilder, buildCmapSubTable
 from fontTools.misc.fixedTools import otRound
+from fontTools.pens.basePen import DecomposingPen
 from fontTools.pens.cu2quPen import Cu2QuPen
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.pens.transformPen import TransformPen
 from fontTools.misc.transform import Transform
 from fontTools.ttLib import TTFont, newTable
+from fontTools.ttLib.tables._g_l_y_f import USE_MY_METRICS
 
+from fontalloy_core.capacity import compact_base
 from fontalloy_core.errors import BuildCancelled, BuildError
-from fontalloy_core.normalize import NormalizationPlan
-from fontalloy_core.precedence import EffectiveEntry
+from fontalloy_core.normalize import AdvanceGrid, NormalizationPlan
+from fontalloy_core.precedence import VIA_DEFAULT, EffectiveEntry
 
 #: Prefix separating the donor index from the donor's own glyph name.
 _DONOR_SEPARATOR = "."
@@ -68,6 +71,7 @@ _DONOR_SEPARATOR = "."
 #: cancel lands within a fraction of a wide graft, cheap enough that the
 #: predicate call never measures against the per-glyph work.
 _CANCEL_CADENCE = 2000
+MAX_GLYPHS = 0xFFFF  # OpenType maxp.numGlyphs is a uint16.
 
 
 def graft_effective_glyphs(
@@ -77,8 +81,8 @@ def graft_effective_glyphs(
     plan: NormalizationPlan,
     *,
     cancelled: Callable[[], bool] | None = None,
-) -> None:
-    """Graft donor glyphs into ``base`` per the effective table, in place.
+) -> tuple[str, ...]:
+    """Graft in place and report optional features omitted for capacity.
 
     ``donors`` maps donor ids (``"donor-<index>"``) to loaded fonts, in
     join order. Base-won codepoints keep the base font's own glyphs and
@@ -91,149 +95,195 @@ def graft_effective_glyphs(
     :class:`~fontalloy_core.errors.BuildCancelled` the moment it flips —
     the graft is where a wide CJK build spends its seconds.
     """
+    return _graft(
+        base, donors, effective_table, plan.scale_for,
+        None if plan.uses_donor_advances() else plan.advance_for, cancelled,
+    )
+
+
+def _graft(
+    base: TTFont,
+    donors: Mapping[str, TTFont],
+    effective_table: Sequence[EffectiveEntry],
+    scale_for: Callable[[str], float],
+    advance_for: Callable[[int], int] | None,
+    cancelled: Callable[[], bool] | None = None,
+) -> tuple[str, ...]:
+    """Both a visible subset and an exported font must split width aliases alike."""
 
     def _check_cancelled() -> None:
         if cancelled is not None and cancelled():
             raise BuildCancelled()
 
-    base_cmap = dict(base.getBestCmap())
-    # Per donor, the glyph names to graft (winning glyphs plus composite
-    # closure), in first-encounter order — the effective table is sorted
-    # by codepoint, so the order is deterministic.
-    closure: dict[str, list[str]] = {}
-    seen: dict[str, set[str]] = {}
-    # The first winning codepoint each mapped donor glyph serves (a donor
-    # glyph can be mapped at several codepoints of different UAX #11
-    # classes; the lowest codepoint's class wins, deterministically).
-    mapped_at: dict[str, dict[str, int]] = {}
-    walked = 0
-    for entry in effective_table:
-        walked += 1
-        if walked % _CANCEL_CADENCE == 0:
-            _check_cancelled()
-        if entry.winner == "base":
-            continue
-        donor = donors[entry.winner]
-        names = closure.setdefault(entry.winner, [])
-        known = seen.setdefault(entry.winner, set())
-        donor_name = _donor_glyph_for(donor, entry.codepoint)
-        mapped_at.setdefault(entry.winner, {}).setdefault(donor_name, entry.codepoint)
-        if donor_name not in known:
-            _collect_with_components(donor, donor_name, names, known)
-
-    if not any(closure.values()):
-        return  # nothing to graft: the base passes through untouched
-
+    base_cmap = base.getBestCmap()
     order = list(base.getGlyphOrder())
-    copied = 0
-    for donor_id, donor in donors.items():  # join order
-        scale = plan.scale_for(donor_id)
-        for name in closure.get(donor_id, ()):
-            copied += 1
-            if copied % _CANCEL_CADENCE == 0:
-                _check_cancelled()
-            out_name = _prefixed(donor_id, name)
-            order.append(out_name)
-            codepoint = mapped_at.get(donor_id, {}).get(name)
-            _copy_glyph(base, donor, donor_id, name, out_name, scale, plan, codepoint)
-    base.setGlyphOrder(order)
+    reserved = set(order)
+    donor_cmaps = {key: font.getBestCmap() for key, font in donors.items()}
+    # Map donor names to unique names in the output. A previous merge may
+    # already have used the same namespace. Components share this mapping.
+    closure: dict[str, dict[str, str]] = {key: {} for key in donors}
+    mapping: dict[int, str] = {}
+    advances: dict[str, int] = {}
+    aliases: dict[tuple[str, int], str] = {}
+    for index, entry in enumerate(effective_table, 1):
+        if index % _CANCEL_CADENCE == 0:
+            _check_cancelled()
+        cp, key = entry.codepoint, entry.winner
+        if key == "base":
+            mapping[cp] = base_cmap[cp]
+            continue
+        name = donor_cmaps[key].get(cp)
+        if name is None:
+            raise BuildError(f"donor glyph lookup failed at codepoint {cp:#x}")
+        names = closure[key]
+        _collect_with_components(donors[key], key, name, names, reserved)
+        target = names[name]
+        if advance_for is not None:
+            advance = advance_for(cp)
+            if advances.setdefault(target, advance) != advance:
+                # Two codepoints may share ink but occupy different cells.
+                alias = (target, advance)
+                if alias not in aliases:
+                    aliases[alias] = _unique_name(target, reserved)
+                target = aliases[alias]
+        mapping[cp] = target
 
-    mapping = {
-        entry.codepoint: (
-            base_cmap[entry.codepoint]
-            if entry.winner == "base"
-            else _prefixed(
-                entry.winner,
-                _donor_glyph_for(donors[entry.winner], entry.codepoint),
+    omitted: tuple[str, ...] = ()
+    if len(reserved) > MAX_GLYPHS:
+        added = len(reserved) - len(order)
+        winners = set(order).intersection(mapping.values())
+        if len(winners | {order[0]}) + added <= MAX_GLYPHS:
+            omitted = compact_base(base, winners, MAX_GLYPHS - added, _check_cancelled)
+            order = list(base.getGlyphOrder())
+        if len(order) + added > MAX_GLYPHS:
+            raise BuildError(
+                f"this face requires {len(order) + added} glyphs, exceeding the OpenType "
+                f"limit of {MAX_GLYPHS}. Choose a smaller source font."
             )
-        )
-        for entry in effective_table
-    }
+    if "glyf" not in base:
+        convert_cff_to_glyf(base, _check_cancelled)
+    if not any(closure.values()):
+        if mapping != base_cmap:
+            _rebuild_cmap(base, mapping)
+        return omitted
+
+    # Force metrics to load against the original glyph order.
+    vertical = base.get("vmtx")
+    grafted: list[str] = []
+    for key, names in closure.items():
+        if not names:
+            continue
+        donor = donors[key]
+        scale = scale_for(key)
+        for name, target in names.items():
+            grafted.append(target)
+            if len(grafted) % _CANCEL_CADENCE == 0:
+                _check_cancelled()
+            _copy_glyph(base, donor, names, name, target, scale, advances.get(target))
+    for (source, advance), target in aliases.items():
+        grafted.append(target)
+        base["glyf"][target] = copy.deepcopy(base["glyf"][source])
+        base["hmtx"][target] = (advance, base["hmtx"][source][1])
+    if vertical is not None:
+        # Horizontal donors need a complete vertical table as well. Follow
+        # the container's default vertical cell, keeping base entries intact.
+        default = vertical[order[0]]
+        for target in grafted:
+            vertical[target] = default
+    base.setGlyphOrder(order + grafted)
     _rebuild_cmap(base, mapping)
-    grafted_names = [
-        _prefixed(donor_id, name)
-        for donor_id in donors  # join order
-        for name in closure.get(donor_id, ())
-    ]
-    _grow_win_metrics(base, grafted_names)
+    _grow_win_metrics(base, grafted)
     _persist_glyph_names(base)
+    return omitted
 
 
-def _donor_glyph_for(donor: TTFont, codepoint: int) -> str:
-    """The donor's glyph mapped at ``codepoint`` (the resolver guarantees presence)."""
-    try:
-        return donor.getBestCmap()[codepoint]
-    except KeyError:  # pragma: no cover — the effective table spans coverage
-        raise BuildError(
-            f"donor glyph lookup failed at codepoint {codepoint:#x}"
-        ) from None
+def _unique_name(name: str, reserved: set[str]) -> str:
+    candidate = name
+    suffix = 0
+    while candidate in reserved:
+        suffix += 1
+        candidate = f"{name}.{suffix}"
+    reserved.add(candidate)
+    return candidate
 
 
 def _collect_with_components(
-    donor: TTFont, name: str, names: list[str], known: set[str]
+    donor: TTFont, key: str, name: str, names: dict[str, str], reserved: set[str]
 ) -> None:
-    """Append ``name`` and its composite-component closure (depth first)."""
-    known.add(name)
-    names.append(name)
-    if "glyf" not in donor:  # CFF outlines have no composite references
+    if name in names:
         return
-    glyph = donor["glyf"][name]
-    for component in getattr(glyph, "components", None) or ():
-        if component.glyphName not in known:
-            _collect_with_components(donor, component.glyphName, names, known)
+    names[name] = _unique_name(_prefixed(key, name), reserved)
+    if "glyf" in donor:
+        table = donor["glyf"]
+        # getComponentNames can read the compact component list without
+        # expanding tens of thousands of source outlines.
+        for component in table.glyphs[name].getComponentNames(table):
+            _collect_with_components(donor, key, component, names, reserved)
 
 
 def _copy_glyph(
     base: TTFont,
     donor: TTFont,
-    donor_id: str,
+    names: dict[str, str],
     name: str,
     out_name: str,
     scale: float,
-    plan: NormalizationPlan,
-    codepoint: int | None,
+    advance: int | None,
 ) -> None:
-    """Copy one donor glyph into ``base``, normalized (ADR-0003).
-
-    The outline scales by ``scale`` about the shared baseline; a mapped
-    winner's advance re-grids per UAX #11 through ``plan`` (an unmapped
-    composite component keeps its own scaled advance); the side bearing
-    rides the outline scale; donor hinting is stripped.
-
-    The donor's glyph object is deep-copied before its components are
-    re-pointed and its outline scaled: a TTC-output build grafts the
-    same donor face into every base face, and mutating a shared object
-    twice would double the prefix (``d0.d0.…``) and double the scale.
-    The copy also keeps the donor's in-memory tables pristine for the
-    next face.
-    """
+    """Scale a private outline and preserve the donor for other slots."""
     donor_advance, donor_lsb = donor["hmtx"][name]
     if "glyf" in donor:
-        glyph = copy.deepcopy(donor["glyf"][name])
-        # Re-point composite components at the prefixed private copies;
-        # the reference is by name in-session and by index once compiled.
-        for component in getattr(glyph, "components", None) or ():
-            component.glyphName = _prefixed(donor_id, component.glyphName)
+        table = donor["glyf"]
+        glyph = copy.deepcopy(table.glyphs[name])
+        glyph.expand(table)
+        for component in getattr(glyph, "components", ()):
+            component.glyphName = names[component.glyphName]
+            if advance is not None:
+                component.flags &= ~USE_MY_METRICS
         _scale_glyf_glyph(glyph, scale)
-        # Donor hinting never enters: the donor's instructions describe
-        # its unscaled outline (ADR-0003 drops donor hinting outright).
         glyph.removeHinting()
-        base["glyf"][out_name] = glyph
+        lsb = otRound(donor_lsb * scale)
     elif "CFF " in donor or "CFF2" in donor:
-        base["glyf"][out_name] = _convert_cff_glyph(donor, name, scale)
+        glyph = _convert_cff_glyph(donor, name, scale)
+        lsb = glyph.xMin
     else:
-        raise BuildError(
-            f"donor glyph {name!r} has no graftable outlines "
-            "(neither glyf nor CFF)"
-        )
-    advance = (
-        otRound(donor_advance * scale)
-        if plan.uses_donor_advances()
-        else plan.advance_for(codepoint)
-        if codepoint is not None
-        else otRound(donor_advance * scale)
+        raise BuildError(f"donor glyph {name!r} has no graftable outlines (neither glyf nor CFF)")
+    if advance is None:
+        advance = otRound(donor_advance * scale)
+    base["glyf"][out_name] = glyph
+    base["hmtx"][out_name] = (advance, lsb)
+
+
+def normalized_preview(
+    donor: TTFont, chars: Sequence[int], upem: int, k: float,
+    grid: AdvanceGrid | None = None,
+) -> TTFont:
+    """Graft the visible glyphs into an empty face in the output em.
+
+    CSS box widths and native text advances round differently. The subset
+    needs both the saved outlines and the saved hmtx to wrap at the same point.
+    """
+    cmap = donor.getBestCmap()
+    entries = [EffectiveEntry(cp, "donor-0", VIA_DEFAULT, "fill") for cp in chars if cp in cmap]
+    builder = FontBuilder(upem)
+    builder.setupGlyphOrder([".notdef"])
+    builder.setupCharacterMap({})
+    builder.setupGlyf({".notdef": TTGlyphPen(None).glyph()}, calcGlyphBounds=False)
+    builder.setupHorizontalMetrics({".notdef": (upem, 0)})
+    units = upem / donor["head"].unitsPerEm
+    _graft(
+        builder.font, {"donor-0": donor}, entries, lambda _: units * k,
+        grid.advance_for if grid else None,
     )
-    base["hmtx"][out_name] = (advance, otRound(donor_lsb * scale))
+    ascent = otRound(donor["hhea"].ascent * units)
+    descent = otRound(donor["hhea"].descent * units)
+    builder.setupHorizontalHeader(ascent=ascent, descent=descent)
+    builder.setupNameTable({"familyName": "FontAlloy Preview", "styleName": "Regular"})
+    builder.setupOS2(sTypoAscender=ascent, sTypoDescender=descent,
+                     usWinAscent=max(0, ascent), usWinDescent=max(0, -descent))
+    builder.setupPost(keepGlyphNames=False)
+    _grow_win_metrics(builder.font, builder.font.getGlyphOrder()[1:])
+    return builder.font
 
 
 def _scale_glyf_glyph(glyph, scale: float) -> None:
@@ -247,16 +297,49 @@ def _scale_glyf_glyph(glyph, scale: float) -> None:
     """
     if glyph.isComposite():
         for component in glyph.components:
-            component.x = otRound(component.x * scale)
-            component.y = otRound(component.y * scale)
+            # Point-attached components have point indices instead of offsets.
+            if hasattr(component, "x"):
+                component.x = otRound(component.x * scale)
+                component.y = otRound(component.y * scale)
     elif getattr(glyph, "coordinates", None) is not None:
-        coordinates = glyph.coordinates
-        for index, (x, y) in enumerate(coordinates):
-            coordinates[index] = otRound(x * scale), otRound(y * scale)
+        glyph.coordinates.scale((scale, scale))
+        glyph.coordinates.toInt()
     for attr in ("xMin", "yMin", "xMax", "yMax"):
         value = getattr(glyph, attr, None)
         if value is not None:
             setattr(glyph, attr, otRound(value * scale))
+
+
+def convert_cff_to_glyf(base: TTFont, check_cancelled: Callable[[], None]) -> None:
+    """Convert a full build base or a preview subset in its original em."""
+    if "CFF " not in base and "CFF2" not in base:
+        raise BuildError("base font has no supported outlines (neither glyf nor CFF)")
+    glyphs = {}
+    metrics = base["hmtx"]
+    for index, name in enumerate(base.getGlyphOrder()):
+        if index % _CANCEL_CADENCE == 0:
+            check_cancelled()
+        glyphs[name] = _convert_cff_glyph(base, name, 1.0)
+        metrics[name] = (metrics[name][0], glyphs[name].xMin)
+    for tag in ("CFF ", "CFF2", "VORG"):
+        if tag in base:
+            del base[tag]
+    base.sfntVersion = "\x00\x01\x00\x00"
+    builder = FontBuilder(font=base)
+    builder.isTTF = True
+    builder.setupMaxp()
+    builder.setupGlyf(glyphs, calcGlyphBounds=False)
+    _persist_glyph_names(base)
+
+
+class _CFFTransformPen(DecomposingPen, TransformPen):
+    """Draw legacy endchar accents from the source before scaling.
+
+    The output may lack the components or already have unrelated glyphs
+    with the same names. Only their actual contours can travel with us.
+    """
+
+    skipMissingComponents = False
 
 
 def _convert_cff_glyph(donor: TTFont, name: str, scale: float):
@@ -264,13 +347,20 @@ def _convert_cff_glyph(donor: TTFont, name: str, scale: float):
     (OTF in, TTF out); the stage-4 scale rides the pen chain."""
     max_err = donor["head"].unitsPerEm / 1000  # ~1 unit at 1000 upem
     pen = TTGlyphPen(None)
-    donor.getGlyphSet()[name].draw(
-        TransformPen(
+    source = donor.getGlyphSet()
+    source[name].draw(
+        _CFFTransformPen(
+            source,
             Cu2QuPen(pen, max_err, reverse_direction=True),
             Transform().scale(scale, scale),
         )
     )
-    return pen.glyph()
+    glyph = pen.glyph()
+    # CFF ink is already positioned relative to the pen origin. TrueType
+    # places its origin at xMin - lsb, where xMin includes off-curve control
+    # points. Reusing the CFF ink bearing would translate a curved glyph.
+    glyph.recalcBounds(None)
+    return glyph
 
 
 def _grow_win_metrics(base: TTFont, grafted_names: Sequence[str]) -> None:
@@ -313,15 +403,19 @@ def _rebuild_cmap(font: TTFont, mapping: dict[int, str]) -> None:
     else:
         bmp = dict(mapping)
 
-    format_ = 4
-    windows = buildCmapSubTable(bmp, format_, 3, 1)
+    windows = buildCmapSubTable(bmp, 4, 3, 1)
     try:
-        windows.compile(font)  # probe: format 4 cannot exceed 65535 segments
+        windows.compile(font)  # The length field of format 4 is 16 bits.
     except struct.error:
-        format_ = 12
-        windows = buildCmapSubTable(bmp, format_, 3, 1)
-    subtables.append(windows)
-    subtables.append(buildCmapSubTable(bmp, format_, 0, 3))
+        # Use the full-repertoire encoding IDs for format 12, even if
+        # every codepoint happens to fit into the BMP.
+        subtables = [
+            buildCmapSubTable(dict(mapping), 12, 3, 10),
+            buildCmapSubTable(dict(mapping), 12, 0, 4),
+        ]
+    else:
+        subtables.append(windows)
+        subtables.append(buildCmapSubTable(bmp, 4, 0, 3))
 
     cmap = newTable("cmap")
     cmap.tableVersion = 0
@@ -358,6 +452,15 @@ def _persist_glyph_names(font: TTFont) -> None:
         for key, value in _POST_DEFAULTS.items():
             setattr(post, key, value)
         font["post"] = post
+    # Format 2 reserves the first 258 indices for standard names. The
+    # remaining indices can run out before the glyph count itself does.
+    order = font.getGlyphOrder()
+    if len(order) > 65536 - 258:
+        from fontTools.ttLib.standardGlyphOrder import standardGlyphOrder
+
+        if len(set(order).difference(standardGlyphOrder)) > 65536 - 258:
+            post.formatType = 3.0
+            return
     post.formatType = 2.0
     post.extraNames = []
     post.mapping = {}

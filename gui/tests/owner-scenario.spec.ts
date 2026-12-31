@@ -93,7 +93,7 @@ test("the owner's window: EN 71 rows / CJK 25, self-rendered, no page-side bytes
     );
     expect(banned, `page-side byte fetches: ${banned.join(", ")}`).toEqual([]);
     const previews = requests.filter((url) =>
-      /\/catalog\/families\/[^/]+\/preview$/.test(url),
+      /\/catalog\/families\/[^/]+\/preview\?v=[a-f0-9]{64}$/.test(url),
     );
     expect(previews.length).toBeGreaterThan(0);
 

@@ -31,7 +31,7 @@
  * - **One ? per section heading.** The ? anchors sit optically centered
  *   with their heading (flex + align-items: center — the inline
  *   baseline rides high); their popovers stack ABOVE the panel
- *   (`.build-help-pop`, z-index 890 vs the panel's 880) so the panel
+ *   (`body > .kit-pop`, z-index 890 vs the panel's 880) so the panel
  *   can never cover its own help.
  * - **No raw JSON.** The report renders as the human glossary only,
  *   collapsed behind a 查看报告 disclosure so a completed row stays
@@ -160,8 +160,10 @@
  * ruling trims the ?-popovers to one per section heading.
  */
 
+import type { ReportDocument } from "../service/client";
 import { synthStore, removeBuild, type BuildRow } from "../service/state";
-import { cancelBuild, saveBuildAs } from "../service/synthesize";
+import { cancelBuild, saveBuildAs, saveBuildFaceAs } from "../service/synthesize";
+import { mountAppSelect, type AppSelect } from "../kit/appSelect";
 import { appMessages } from "./charmap";
 import {
   mountHelpPopover,
@@ -171,8 +173,6 @@ import {
 } from "../kit/helpPopover";
 import { brandMark } from "../kit/topBar";
 import { icon } from "../kit/icons";
-import { store } from "../state";
-import { variantDisplayName } from "./picker";
 
 /**
  * The pipeline stages (report-copy §1): the key drives the serve's
@@ -183,7 +183,7 @@ const STAGES: ReadonlyArray<readonly [string, string, string]> = [
   ["loading", "读取字体", "打开英文与中文字体，读取字重、样式和字符范围。"],
   ["planning", "规划字重", "确定成品要生成哪些字重与样式，每个档位用哪款字体出字。"],
   ["resolving", "解析规则", "把规则展开成一张对照表：每个码位最终由哪款字体提供。"],
-  ["grafting", "移植字形", "中文字形缩放到英文字体尺寸后并入成品，重建码位对照表。"],
+  ["grafting", "移植字形", "按所选规则和尺寸合入字形，重建码位对照表。"],
   ["rewriting", "改写名称表", "给成品写入自己的字体名和样式名，并校正字体的尺寸标记。"],
   ["saving", "保存输出", "按选定格式 ttf、ttc 或 woff2 把成品字体写入磁盘。"],
   ["reporting", "生成报告", "重新打开写好的文件核对一遍，生成这份验证报告。"],
@@ -212,8 +212,9 @@ function statusText(row: BuildRow): string {
     case "saving":
       return "正在保存";
     case "saved":
-    case "done":
       return "完成";
+    case "done":
+      return row.error === null ? "待保存" : "保存失败";
     case "cancelled":
       // Round 19: the neutral stopped word — the calm failure styling
       // with no error red, and no error box (a cancelled build is not
@@ -348,7 +349,10 @@ function stageFactLines(
     const value = facts[key];
     if (value === undefined) continue;
     const render = renders[key]!;
-    lines.push(`${render.label} ${render.format(value)}`);
+    const progress = stage === "grafting" && key === "slots" && facts.slot != null
+      ? `${facts.slot} / ${value}`
+      : render.format(value);
+    lines.push(`${render.label} ${progress}`);
     if (lines.length === 2) break;
   }
   return lines;
@@ -417,31 +421,14 @@ function basename(path: string | undefined): string {
  * (word-break), so nothing here hard-truncates at an edge.
  */
 function userFacingError(raw: string): string {
+  if (raw.includes("exceeding the OpenType limit of 65535")) {
+    return "两款字体合并后超过单个字体能容纳的字形数量。请换用字符较少的字体。";
+  }
   return raw
     .replace(/`[^`]*`/g, "…")
     .replace(/\s*\((?:the\s+)?CLI[^)]*\)/gi, "")
     .replace(/\s{2,}/g, " ")
     .trim();
-}
-
-/**
- * One report source's display name (round 9, owner item 2): the picked
- * font's OWN name-table string (「Maple Mono NF CN」) whenever the
- * source maps onto a pick (its file basename matches, or its role names
- * the current pick); the serve's file basename otherwise.
- */
-function sourceName(id: string | undefined, path: string | undefined): string {
-  const { fonts, selected } = store.get();
-  const byFile = fonts.find(
-    (font) => font.path !== undefined && basename(font.path) === basename(path),
-  );
-  const roleKey =
-    id === "base" ? selected.en : id === "donor-0" ? selected.cjk : null;
-  const byRole =
-    roleKey !== null ? fonts.find((f) => f.cssFamily === roleKey) : undefined;
-  const font = byFile ?? byRole;
-  if (font !== undefined) return variantDisplayName(font);
-  return basename(path);
 }
 
 /**
@@ -490,7 +477,7 @@ const SECTION_HELP: Record<string, SectionHelp> = {
     note: "英文字体作合并容器，中文字体提供补充字形。",
     headers: ["项目", "是什么"],
     rows: [
-      ["英文字体", "作为合并容器的字体；成品沿用它的字体名和行高"],
+      ["英文字体", "作为合并容器的字体。成品沿用它的行高，采用你填写的字体名"],
       ["中文字体", "提供补充字形的字体"],
       ["N 个码位", "这款字体在本次合并里提供的码位数量"],
     ],
@@ -557,7 +544,9 @@ const SECTION_HELP: Record<string, SectionHelp> = {
       headers: ["写法", "意思"],
       rows: [
         ["常规 / 斜体", "这一档的样式：不倾斜 / 向右倾斜"],
-        ["✓", "这一档的中文字形取自来源行写的字体"],
+        ["✓", "这一档的中文字形取自来源行写的字体，字重和样式均与表中一致"],
+        ["英文 500", "英文字形借用 500 字重，保留原来的笔画"],
+        ["中文 400 常规", "中文字形借用 400 字重的常规样式，不做人工倾斜"],
         ["无", "成品里没有这一档"],
       ],
     },
@@ -574,9 +563,7 @@ const SECTION_HELP: Record<string, SectionHelp> = {
 /**
  * The section heading's ?-anchor: title `X 是什么`, body the note plus
  * the compact sub-item tables (and the notation legend first, where the
- * section carries one). The popup carries `.build-help-pop` so it
- * stacks ABOVE this panel (the popups live on <body>, where the
- * panel's own z-index 880 would otherwise cover them).
+ * section carries one).
  */
 function helpAnchor(
   label: string,
@@ -599,7 +586,6 @@ function helpAnchor(
       return wrap;
     },
   });
-  help.popup.classList.add("build-help-pop");
   helpAnchors.push(help);
   return help.anchor;
 }
@@ -816,6 +802,27 @@ function metricTable(
  */
 type WeightCell = string | { text: string; tags: readonly string[] };
 
+type WeightSlot = NonNullable<ReportDocument["weights"]>[number];
+
+// ADR-0006 keeps each borrowed outline at its original weight and style.
+// Spell out exceptions even when the family and matching policy are shared.
+function weightCell(slot: WeightSlot, shared: boolean): WeightCell {
+  const lines: string[] = [];
+  if (slot.base_borrow !== undefined) lines.push(`英文 ${fmt(slot.base_borrow)}`);
+  const borrows = slot.borrows ?? [];
+  if (!borrows.length) lines.push("没用中文字体");
+  for (const borrow of borrows) {
+    const styleDiffers = borrow.style_fallback ||
+      (borrow.style && slot.style && borrow.style !== slot.style);
+    if (shared && !styleDiffers && borrow.weight === slot.weight) continue;
+    const name = shared ? "中文" : (borrow.family ?? borrow.donor ?? "?");
+    const style = styleDiffers ? (borrow.style === "italic" ? " 斜体" : " 常规") : "";
+    lines.push(`${name} ${fmt(borrow.weight)}${style}`);
+  }
+  const text = lines.join("\n") || "✓";
+  return shared || !borrows.length ? text : { text, tags: borrows.map((b) => viaLabel(b.via)) };
+}
+
 /**
  * The weight-slot grid (round 16, owner): one row per weight, one
  * column per style — 常规 / 斜体, the words Word's Chinese UI uses for
@@ -829,7 +836,7 @@ function weightTable(
   rows: ReadonlyArray<readonly [string, WeightCell, WeightCell]>,
 ): HTMLTableElement {
   const table = document.createElement("table");
-  table.className = "report-mtable";
+  table.className = "report-mtable report-weights";
   const head = document.createElement("thead");
   const headRow = document.createElement("tr");
   const corner = document.createElement("th");
@@ -871,6 +878,53 @@ function weightTable(
   return table;
 }
 
+const faceSelectors = new WeakMap<HTMLElement, AppSelect>();
+
+function disposeFaceSelector(container: HTMLElement): void {
+  faceSelectors.get(container)?.destroy();
+  faceSelectors.delete(container);
+}
+
+/** Save one output slot without changing the recipe or re-running the merge. */
+function addFaceSelector(container: HTMLElement, output: HTMLElement, row: BuildRow): void {
+  const slots = row.report?.weights?.filter((slot) =>
+    slot.index !== undefined && slot.weight !== undefined
+  );
+  if (row.report?.output?.format !== "ttc" || !slots || slots.length < 2) return;
+  const preview = row.previewIndex;
+  const preferred = slots.find((s) => s.index === preview) ??
+    slots.find((s) => s.weight === 400 && s.style !== "italic") ?? slots[0]!;
+  const controls = document.createElement("div");
+  controls.className = "report-face-controls";
+  const notice = document.createElement("div");
+  notice.dataset.buildFaceNotice = "";
+  notice.setAttribute("role", "status");
+  const select = mountAppSelect({
+    label: "选择成品字重",
+    value: String(preferred.index),
+    options: slots.map((slot) => ({
+      value: String(slot.index),
+      label: `${slot.weight} ${slot.style === "italic" ? "斜体" : "常规"}`,
+    })),
+    onChange: () => { notice.textContent = ""; },
+  });
+  faceSelectors.set(container, select);
+  const save = document.createElement("button");
+  save.type = "button";
+  save.className = "build-saveas";
+  save.textContent = "另存单个字重";
+  save.addEventListener("click", async () => {
+    const index = select.value;
+    save.disabled = true;
+    notice.textContent = "正在提取字重…";
+    const result = await saveBuildFaceAs(row.id, Number(index));
+    if (select.value === index) notice.textContent = result;
+    save.disabled = false;
+  });
+  controls.append(select.el, save);
+  output.append(controls, notice);
+}
+
 /**
  * Render the verification report — the machine JSON (schema v2),
  * structured. Every section degrades to omission when the schema lacks
@@ -889,6 +943,7 @@ function renderReport(
   helpAnchors: HelpPopover[],
   onToggle: () => void,
 ): void {
+  disposeFaceSelector(container);
   container.replaceChildren();
   const report = row.report;
   if (report === null) return;
@@ -897,7 +952,10 @@ function renderReport(
   details.className = "report-details";
   // Round 11 (panel sizing): the disclosure drives the panel's expanded
   // state — the panel grows to its ceiling only while a report is open.
-  details.addEventListener("toggle", onToggle);
+  details.addEventListener("toggle", () => {
+    if (!details.open) faceSelectors.get(container)?.close();
+    onToggle();
+  });
 
   const body = document.createElement("div");
   body.className = "report-body";
@@ -939,6 +997,27 @@ function renderReport(
     shaEl.title = report.output.sha256;
     output.append(fact("SHA-256 校验值", shaEl));
   }
+  // The flat statistics, coverage and metrics describe face zero in v2.
+  const firstFace = report.metrics?.faces?.[0];
+  if ((report.weights?.length ?? 0) > 1 && firstFace?.weight !== undefined) {
+    const style = firstFace.style === "italic" ? "斜体" : "常规";
+    output.append(fact("统计与尺寸", `首个字面 ${fmt(firstFace.weight)} ${style}`));
+  }
+  const reduced = report.weights?.filter((slot) => slot.omitted_features?.length) ?? [];
+  if (reduced.length) {
+    const notice = document.createElement("div");
+    notice.className = "build-notice";
+    notice.textContent = "已保留全部字符。受字体容量限制，部分备选字形未写入。";
+    container.append(notice);
+
+    const affected = reduced.length > 1 && reduced.length === report.weights?.length
+      ? `全部 ${reduced.length} 档`
+      : reduced.map((slot) =>
+          `${slot.weight} ${slot.style === "italic" ? "斜体" : "常规"}`,
+        ).join("、");
+    output.append(fact("省略备选字形", affected));
+  }
+  addFaceSelector(container, output, row);
   body.appendChild(output);
 
   if (report.sources && report.sources.length > 0) {
@@ -957,7 +1036,7 @@ function renderReport(
     let donorOrdinal = 0;
     for (const source of report.sources) {
       const id = source.id ?? source.role ?? "字体";
-      const name = sourceName(id, source.path);
+      const name = row.sourceNames?.[id] ?? basename(source.path);
       const label = plainNames
         ? name
         : id === "base"
@@ -1029,7 +1108,7 @@ function renderReport(
   // 合并前 / 合并后 columns stated once in the header, values
   // column-aligned, 「无」 for a value v2 could not compute, no ·
   // separators anywhere in the section.
-  const face = report.metrics?.faces?.[0];
+  const face = firstFace;
   if (face !== undefined) {
     const section = document.createElement("div");
     section.className = "report-section";
@@ -1051,7 +1130,7 @@ function renderReport(
     }
     if (metricRows.length > 0) section.appendChild(metricTable(metricRows));
     const untouched = face.line_height_untouched;
-    if (untouched?.hhea || untouched?.typo) {
+    if (untouched?.hhea && untouched.typo) {
       // Round 18 (owner item 5): the qualifier rides a tag like every
       // other — 「是」 + 「完全沿用英文字体」, never the colon-joined
       // value text.
@@ -1064,36 +1143,16 @@ function renderReport(
     const section = document.createElement("div");
     section.className = "report-section";
     section.appendChild(sectionHeading("字重档位", "weight-slot", helpAnchors));
-    // Round 16 (owner): the old per-slot list printed the weight twice
-    // per slot and, with one donor, the same source line for all sixteen
-    // slots. The grid states each weight once with one column per style;
-    // the source is stated ONCE above when every slot borrows from the
-    // same place, and only a differing slot carries its own source in
-    // its cell (「没用中文字体」 for a slot the donor did not feed).
-    // Round 17 (owner item 2): the via qualifier rides a TAG beside
-    // the text — the uniform sentence's brackets and the per-cell
-    // 「family · via」 dot-join are gone. The uniformity key stays a
-    // plain string (dedup only, never rendered).
-    const slotKey = (slot: (typeof report.weights)[number]): string =>
-      (slot.borrows ?? [])
-        .map((b) => `${b.family ?? b.donor ?? "?"}|${b.via ?? "?"}`)
-        .join(";");
-    const cellOf = (slot: (typeof report.weights)[number]): WeightCell => {
-      const borrows = slot.borrows ?? [];
-      if (borrows.length === 0) return "没用中文字体";
-      return {
-        text: borrows.map((b) => b.family ?? b.donor ?? "?").join("；"),
-        tags: borrows.map((b) => viaLabel(b.via)),
-      };
-    };
     const slots = [...report.weights].sort(
       (a, b) => (a.weight ?? 0) - (b.weight ?? 0),
     );
-    const fed = slots.filter((s) => (s.borrows ?? []).length > 0);
-    const sources = new Set(fed.map(slotKey));
-    const uniform = fed.length === slots.length && sources.size === 1;
+    // State a common source and matching policy only once above the grid.
+    const borrow = slots[0]?.borrows?.[0];
+    const uniform = !!borrow && slots.every(({ borrows }) =>
+      borrows?.length === 1 && borrows[0]!.family === borrow.family &&
+      borrows[0]!.donor === borrow.donor && borrows[0]!.via === borrow.via,
+    );
     if (uniform) {
-      const borrow = fed[0]!.borrows![0]!;
       section.append(
         fact(
           "中文字形来源",
@@ -1107,12 +1166,7 @@ function renderReport(
     const byWeight = new Map<number, { upright?: WeightCell; italic?: WeightCell }>();
     for (const slot of slots) {
       const row = byWeight.get(slot.weight ?? 0) ?? {};
-      const cell: WeightCell =
-        (slot.borrows ?? []).length === 0
-          ? "没用中文字体"
-          : uniform
-            ? "✓"
-            : cellOf(slot);
+      const cell = weightCell(slot, uniform);
       row[slot.style === "italic" ? "italic" : "upright"] = cell;
       byWeight.set(slot.weight ?? 0, row);
     }
@@ -1171,10 +1225,12 @@ function renderRow(
 
   const stageEl = rowEl.querySelector<HTMLElement>("[data-build-stage]")!;
   stageEl.textContent = statusText(row);
-  stageEl.classList.toggle("is-done", row.status === "saved" || row.status === "done");
+  const unsaved = row.status === "done";
+  const saveFailed = unsaved && row.error !== null;
+  stageEl.classList.toggle("is-done", row.status === "saved");
   stageEl.classList.toggle(
     "is-failed",
-    row.status === "failed" || row.status === "error",
+    row.status === "failed" || row.status === "error" || saveFailed,
   );
   // Round 19: the cancelled row carries its own neutral class — the
   // calm register of a failure with none of the danger tone (see the
@@ -1182,9 +1238,9 @@ function renderRow(
   stageEl.classList.toggle("is-cancelled", row.status === "cancelled");
 
   // The stepper (round 6): upcoming faint / current active / done
-  // lit-solid. A settled build lights every step — never all-gray at
-  // save; a failed one keeps the completed steps lit and turns the
-  // failing step danger. A cancelled build (round 19) rides the same
+  // lit-solid. A saved build lights every step. When only the destination
+  // failed, the report is still complete and only saving shows an error.
+  // A cancelled build (round 19) rides the same
   // formulas with neither failed nor active set: the steps it finished
   // stay lit, the one it stopped at stays faint — the calm failure
   // shape with none of the danger tone.
@@ -1218,15 +1274,16 @@ function renderRow(
       : row.status === "running" && row.stage === null
         ? 0
         : order.indexOf(stageKey);
-  const settled = row.status === "saved" || row.status === "done";
+  const settled = row.status === "saved" || unsaved;
   const failed = row.status === "failed" || row.status === "error";
   const active = row.status === "running" || handoff;
   const dots = steps.querySelectorAll<HTMLElement>(".build-step");
   dots.forEach((dot, index) => {
-    const passed = settled || (current >= 0 && index < current);
+    const pendingSave = unsaved && order[index] === "saving";
+    const passed = settled ? !pendingSave : current >= 0 && index < current;
     const isCurrent =
       !settled && !failed && current >= 0 && index === current && active;
-    const isFailing = failed && (current < 0 || index === current);
+    const isFailing = (saveFailed && pendingSave) || (failed && (current < 0 || index === current));
     dot.classList.toggle("is-passed", passed);
     dot.classList.toggle("is-current", isCurrent);
     dot.classList.toggle("is-failed", isFailing);
@@ -1368,6 +1425,7 @@ const reportAnchors = new WeakMap<HTMLElement, HelpPopover[]>();
 export function mountBuildPanel(): void {
   const panel = document.createElement("section");
   panel.className = "build-panel";
+  panel.dataset.kitDock = "";
   panel.dataset.testid = "build-panel";
   panel.setAttribute("aria-label", "合成任务");
   panel.hidden = true;
@@ -1427,8 +1485,16 @@ export function mountBuildPanel(): void {
       rowsEl.scrollHeight - rowsEl.scrollTop - rowsEl.clientHeight > 1,
     );
   };
-  rowsEl.addEventListener("scroll", syncPanelSize, { passive: true });
-  window.addEventListener("resize", syncPanelSize);
+  const onPanelMove = (): void => {
+    // The list is fixed to the viewport. The report can move underneath
+    // it, while scrolling inside the list must keep the options open.
+    for (const report of rowsEl.querySelectorAll<HTMLElement>("[data-build-report]")) {
+      faceSelectors.get(report)?.close();
+    }
+    syncPanelSize();
+  };
+  rowsEl.addEventListener("scroll", onPanelMove, { passive: true });
+  window.addEventListener("resize", onPanelMove);
 
   // Round 11 (owner item 6) + round 19 (the real cancellation): the
   // panel's own close × — the kit close glyph with the toast ×'s
@@ -1616,6 +1682,7 @@ export function mountBuildPanel(): void {
       for (const help of reportAnchors.get(el) ?? []) help.popup.remove();
       reportAnchors.delete(el);
       renderedReports.delete(el);
+      disposeFaceSelector(el.querySelector<HTMLElement>("[data-build-report]")!);
       el.remove();
     }
 

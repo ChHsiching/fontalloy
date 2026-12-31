@@ -26,7 +26,7 @@ import pytest
 from fontTools.ttLib import TTCollection, TTFont
 
 from conftest import BASE_CODEPOINTS, synth_font, synth_ttc
-from fontalloy_core import BuildError, RecipeError, build
+from fontalloy_core import BuildError, RecipeError, build, render_html, render_text
 
 MERGED_AT_400 = {*BASE_CODEPOINTS, 0x4E2D, 0x56FD}
 
@@ -546,7 +546,7 @@ class TestWeightOverrides:
 
 
 class TestItalicFallback:
-    """No italic in the donor: upright lands, stated, never synthesized."""
+    """A missing style uses the other style without synthesizing outlines."""
 
     @pytest.fixture
     def upright_donor(self, tmp_path: Path) -> Path:
@@ -589,6 +589,22 @@ class TestItalicFallback:
         # The borrow states the fallback: upright CJK in an italic slot.
         assert italic["borrows"][0]["style"] == "upright"
         assert italic["borrows"][0]["style_fallback"] is True
+        for render in (render_text, render_html):
+            assert "donor-0 from 400 (nearest) upright" in render(result.report)
+
+    def test_italic_only_donor_is_named_as_italic_in_every_report(self, tmp_path, base_font):
+        donor = synth_font(
+            tmp_path / "italic.ttf", family="SynthCJK", codepoints=(0x4E2D,),
+            weight=400, subfamily="Italic", italic=True,
+        )
+        recipe = _recipe(tmp_path, f"base: {base_font.name}\ndonors: [{donor.name}]\n")
+        result = build(recipe, tmp_path / "out.ttf")
+        slot = _load_report(result.report_path)["weights"][0]
+        assert slot["style"] == "upright"
+        assert slot["borrows"][0]["style"] == "italic"
+        assert slot["borrows"][0]["style_fallback"] is True
+        for render in (render_text, render_html):
+            assert "donor-0 from 400 (nearest) italic" in render(result.report)
 
     def test_nothing_is_synthesized_for_the_italic_style(
         self, tmp_path, upright_donor
@@ -769,6 +785,38 @@ class TestBorrowReporting:
 class TestMatrixPackaging:
     """The matrix lands through the format machinery; nothing regresses."""
 
+    def test_only_keep_donor_tables_until_their_last_slot(
+        self, tmp_path, matrix_base, weighty_donor, monkeypatch
+    ):
+        from importlib import import_module
+
+        pipeline = import_module("fontalloy_core.build")
+        load = pipeline.load_faces
+        donors = {}
+
+        def record(ref, *, role):
+            faces = load(ref, role=role)
+            if ref.path == weighty_donor:
+                donors.update((face.info.weight, face.font) for face in faces)
+            return faces
+
+        monkeypatch.setattr(pipeline, "load_faces", record)
+        recipe = _recipe(
+            tmp_path,
+            f"base: {matrix_base.name}\ndonors: [{weighty_donor.name}]\n"
+            "weight_mode: base\noutput: {format: ttc}\n",
+        )
+        live = []
+
+        def observe(stage, facts):
+            if stage in ("grafting", "saving"):
+                live.append({w for w, font in donors.items() if font.tables})
+
+        build(recipe, tmp_path / "out.ttc", progress=observe)
+        # The 400 donor serves Regular and Italic. Bold borrows 600.
+        # The unselected 300 face is needed only for source coverage.
+        assert live == [{400, 600}, {400, 600}, {600}, set()]
+
     def test_matrix_builds_are_byte_reproducible(
         self, tmp_path, matrix_base, weighty_donor
     ):
@@ -878,6 +926,41 @@ class TestMatrixPackaging:
         assert _name(medium, 4) == "ChHsich Medium"
         assert _name(medium, 6) == "ChHsich-Medium"
         assert (_name(medium, 16), _name(medium, 17)) == ("ChHsich", "Medium")
+
+    def test_extended_weight_links_italic_with_upright(self, tmp_path):
+        base = synth_ttc(
+            tmp_path / "extended.ttc",
+            faces=[
+                dict(family="Pair", codepoints=BASE_CODEPOINTS, weight=500,
+                     subfamily="Medium"),
+                dict(family="Pair", codepoints=BASE_CODEPOINTS, weight=500,
+                     italic=True, subfamily="Medium Italic"),
+            ],
+        )
+        recipe = _recipe(tmp_path, f"base: {base.name}\ndonors: []\noutput:\n  format: ttc\n")
+        result = build(recipe, tmp_path / "extended-out.ttc")
+        with TTCollection(result.font_path) as ttc:
+            upright, italic = ttc.fonts
+            assert _name(upright, 1) == _name(italic, 1) == "ChHsich Medium"
+            assert (_name(upright, 2), _name(italic, 2)) == ("Regular", "Italic")
+            assert _name(italic, 17) == "Medium Italic"
+            assert _name(italic, 6) == "ChHsich-MediumItalic"
+
+    def test_duplicate_regular_names_do_not_hide_distinct_weights(self, tmp_path):
+        base = synth_ttc(
+            tmp_path / "regular.ttc",
+            faces=[
+                dict(family="Pair", codepoints=BASE_CODEPOINTS, weight=weight)
+                for weight in (400, 500)
+            ],
+        )
+        recipe = _recipe(tmp_path, f"base: {base.name}\ndonors: []\noutput:\n  format: ttc\n")
+        result = build(recipe, tmp_path / "distinct-out.ttc")
+        with TTCollection(result.font_path) as ttc:
+            assert [_name(face, 6) for face in ttc.fonts] == [
+                "ChHsich-Regular", "ChHsich-Medium"
+            ]
+            assert [_name(face, 1) for face in ttc.fonts] == ["ChHsich", "ChHsich Medium"]
 
     def test_selected_slot_ttc_report_keeps_the_face_records(
         self, tmp_path, matrix_base, weighty_donor

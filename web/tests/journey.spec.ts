@@ -1,7 +1,7 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { existsSync } from "node:fs";
 import { mkdtemp, mkdir, readdir, rm, writeFile } from "node:fs/promises";
-import { spawn } from "node:child_process";
+import { journeyAssets as RUN_ASSETS, verifyJourneyFont } from "../../gui/tests/journey-font";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -44,42 +44,8 @@ import {
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, "..", "..");
-const NOTES_DIR = path.resolve(REPO_ROOT, "..", "fontalloy-notes");
+const NOTES_DIR = path.resolve(REPO_ROOT, "fontalloy-notes");
 const REPORT_PATH = path.join(NOTES_DIR, "journey-report-web.json");
-
-/**
- * The owner's real serve layout (see the GUI twin for the rationale):
- * the fetched catalog directory + its own manifest, so the catalog
- * picks resolve as catalog-family references. When the layout's
- * manifest drifts behind the repo's (spec #25's final batch: a
- * pre-typed-axes layout collapsed MapleMono's cuts), refresh it with
- * scripts/refresh_run_assets.py and point this env at the new
- * directory — never write into the source layout.
- */
-const RUN_ASSETS =
-  process.env.FONTALLOY_RUN_ASSETS ??
-  "C:/Users/Administrator/Git/fontalloy-run/assets";
-
-/**
- * The journey run's ONE serve catalog directory (ticket #37 / spec #25,
- * finding 1) and the release origin J11's serve syncs it from — the
- * preview server's own /dev-catalog (the same real catalog the gui dev
- * server serves). The stable gitignored scratch path is SHARED with the
- * gui journeys (both resolve `<repoRoot>/.scratch/journey-catalog`):
- * whichever suite runs first pays the sync; J11 boots warm.
- * FONTALLOY_JOURNEY_CATALOG_ORIGIN overrides the origin outright.
- */
-function journeyCatalogDir(): Promise<string> {
-  return (async () => {
-    const dir = path.join(REPO_ROOT, ".scratch", "journey-catalog");
-    await mkdir(dir, { recursive: true });
-    return dir;
-  })();
-}
-
-function journeyCatalogOrigin(): string {
-  return `${PREVIEW_ORIGIN}/dev-catalog`;
-}
 
 /**
  * The J11 serve's catalog (#40, mirrors the gui coloring site): the
@@ -215,71 +181,6 @@ async function step(
 /* The walk's shared vocabulary                                         */
 /* ------------------------------------------------------------------ */
 
-/** The repo's own venv python (fontTools ships with the core). */
-function venvPython(): string {
-  return path.join(REPO_ROOT, ".venv", "Scripts", "python.exe");
-}
-
-/** Parse a built font with fontTools: family, cmap size, CJK presence.
- *  A round-12 family artifact is a ttc collection — read its face 0. */
-async function parseBuiltFont(
-  fontPath: string,
-): Promise<{ family: string | null; cmap: number; cjkCodepoints: number }> {
-  const dir = await mkdtemp(path.join(tmpdir(), "fontalloy-j11-parse-"));
-  const script = path.join(dir, "parse.py");
-  await writeFile(
-    script,
-    [
-      "import json, sys",
-      "from fontTools.ttLib import TTFont",
-      "with open(sys.argv[1], 'rb') as stream:",
-      "    collection = stream.read(4) == b'ttcf'",
-      "# The identity slot: build.py sorts slots by weight ascending, so",
-      "# slot 0 is the LIGHTEST face and carries its weight in the family",
-      "# name ('ChHsich Thin'). The bare-family Regular slot is the one",
-      "# whose nameID 1 IS the family and whose subfamily is Regular.",
-      "from fontTools.ttLib import TTCollection",
-      "font = TTFont(sys.argv[1], fontNumber=0)",
-      "if collection:",
-      "    for cand in TTCollection(sys.argv[1]).fonts:",
-      "        if (cand['name'].getDebugName(1) == 'ChHsich'",
-      "                and cand['name'].getDebugName(2) == 'Regular'):",
-      "            font = cand",
-      "            break",
-      "cmap = font.getBestCmap() or {}",
-      "print(json.dumps({",
-      "    'family': font['name'].getDebugName(1),",
-      "    'cmap': len(cmap),",
-      "    'cjkCodepoints': sum(1 for c in cmap if 0x4E00 <= c <= 0x9FFF),",
-      "}))",
-    ].join("\n"),
-  );
-  return new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn(venvPython(), [script, fontPath], {
-      cwd: REPO_ROOT,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let out = "";
-    let err = "";
-    child.stdout.on("data", (chunk: Buffer) => (out += chunk.toString()));
-    child.stderr.on("data", (chunk: Buffer) => (err += chunk.toString()));
-    child.on("error", rejectPromise);
-    child.on("close", (code: number | null) => {
-      if (code !== 0) {
-        rejectPromise(new Error(`fontTools parse exited ${code}: ${err}`));
-        return;
-      }
-      resolvePromise(
-        JSON.parse(out.trim()) as {
-          family: string | null;
-          cmap: number;
-          cjkCodepoints: number;
-        },
-      );
-    });
-  });
-}
-
 /**
  * Every pick-surface wait is EXPLICITLY bounded (spec #25's final
  * batch): a missing row or chip — the stale-manifest symptom, where
@@ -362,19 +263,15 @@ async function pickFlagshipPair(page: Page): Promise<void> {
   ).toHaveText(/JetBrains/, { timeout: 20_000 });
   await page.keyboard.press("Escape");
 
-  // CJK: the Maple row narrowed to its NF-CN cut through the variant
-  // chip (round 8: per-cut chips with official labels; the identity
-  // reads the variant's REAL name). Round 20: the row reads the
-  // DEFAULT cut's representative "Maple Mono NF" (the prototype alias
-  // face is gone) — the same drift the gui journeys follow; the picked
-  // NF-CN identity is still the cut's own name-table string.
+  // Both cuts are present. The CJK slot initially shows the one with
+  // Han coverage, while the identity remains the exact name-table name.
   const cjk = await openFontPicker(page, "cjk");
   const mapleRow = cjk.locator(".kit-fp").filter({
-    has: page.locator(".kit-nm", { hasText: /^Maple Mono NF$/ }),
+    has: page.locator(".kit-nm", { hasText: /^Maple Mono NF CN$/ }),
   });
   await awaitPickSurface(
     mapleRow,
-    "the Maple Mono NF row must appear in the CJK picker",
+    "the Maple Mono NF CN row must appear in the CJK picker",
   );
   await mapleRow.scrollIntoViewIfNeeded({ timeout: PICK_WAIT_MS });
   // The chip is the journey's canary for the typed-axes manifest: a
@@ -401,9 +298,7 @@ async function pickFlagshipPair(page: Page): Promise<void> {
 /* The journey                                                          */
 /* ------------------------------------------------------------------ */
 
-// Round 12 (owner item 8): the flagship pair builds the family's whole
-// weight matrix as a ttc collection — a multi-minute build, twice
-// (the merge, then the download run).
+// Run one full-family build and inspect the collection it downloads.
 test.setTimeout(2_400_000);
 
 test("J11 Web 目标 — detection, picks, preset, live merge, report, download, degrade", async ({
@@ -431,12 +326,13 @@ test("J11 Web 目标 — detection, picks, preset, live merge, report, download,
   // file:// release origin. The run layout is the SOURCE of the
   // binaries (read by exact file), never the served font-dir.
   const j11Site = await buildJ11Site();
+  const catalogDir = await mkdtemp(path.join(tmpdir(), "fontalloy-web-j11-cat-"));
   const serve = await startServe({
     allowOrigin: PREVIEW_ORIGIN,
     fontDir: j11Site.fontsDir,
     manifest: j11Site.manifestPath,
     catalogReleaseOrigin: j11Site.originUri,
-    catalogDir: await mkdtemp(path.join(tmpdir(), "fontalloy-web-j11-cat-")),
+    catalogDir,
   });
   try {
     console.log("\n=== J11 Web 目标 ===");
@@ -499,6 +395,8 @@ test("J11 Web 目标 — detection, picks, preset, live merge, report, download,
       });
     });
 
+    let artifact: import("@playwright/test").Download | undefined;
+    page.once("download", (download) => { artifact = download; });
     await step("J11.5 synthesize runs the 7 report-copy stages to 完成", async () => {
       await pointerClick(page, page.locator(".topbar [data-role='synthesize']"));
       const panel = page.locator('[data-testid="build-panel"]');
@@ -628,47 +526,35 @@ test("J11 Web 目标 — detection, picks, preset, live merge, report, download,
       await expect(panel).not.toContainText("fontalloy/verification-report", {
         timeout: UI_WAIT_MS,
       });
-      // Round 12 (owner item 8): the matrix is the family's own — the
-      // JetBrainsMono NF cut's every face (100–800, upright + italic).
-      // Round 16: the grid — one row per weight ascending, a ✓ in
-      // every style cell, the source stated once above.
+      // JetBrains Mono provides 16 faces. The staged Maple family has
+      // only Regular, so only the upright 400 cell is an exact match.
+      await expect(panel).toContainText("首个字面 100 常规", { timeout: UI_WAIT_MS });
       const weightSection = panel
         .locator(".report-section")
         .filter({ hasText: "字重档位" });
       await expect(weightSection).toBeVisible({ timeout: UI_WAIT_MS });
       const matrix = weightSection.locator(".report-mtable");
-      expect(await matrix.locator("tbody tr th").allTextContents()).toEqual([
-        "100",
-        "200",
-        "300",
-        "400",
-        "500",
-        "600",
-        "700",
-        "800",
-      ]);
-      expect(await matrix.locator("tbody td").allTextContents()).toEqual(
-        Array.from({ length: 16 }, () => "✓"),
+      const weights = ["100", "200", "300", "400", "500", "600", "700", "800"];
+      await expect(matrix.locator("tbody tr th")).toHaveText(weights, { timeout: UI_WAIT_MS });
+      await expect(matrix.locator("tbody td")).toHaveText(
+        weights.flatMap(weight => [weight === "400" ? "✓" : "中文 400", "中文 400 常规"]),
+        { timeout: UI_WAIT_MS },
       );
     });
 
     await step("J11.7 the artifact downloads and PARSES (family ChHsich, donor CJK inside)", async () => {
-      // The web target's save flow is the browser's own download,
-      // fired by the run itself when the build settles.
-      const download = page.waitForEvent("download", { timeout: 900_000 });
-      await pointerClick(page, page.locator(".topbar [data-role='synthesize']"));
-      const downloaded = await download;
-      // Round 12: the family matrix artifact is the ttc collection.
-      expect(await downloaded.suggestedFilename()).toBe("ChHsich.ttc");
-      const target = path.join(
-        await mkdtemp(path.join(tmpdir(), "fontalloy-j11-save-")),
-        "ChHsich.ttc",
-      );
-      await downloaded.saveAs(target);
-      const parsed = await parseBuiltFont(target);
-      expect(parsed.family).toBe("ChHsich");
-      expect(parsed.cmap).toBeGreaterThan(0);
-      expect(parsed.cjkCodepoints).toBeGreaterThan(0);
+      // Inspect the download from the very first click. A second build
+      // would hide a missing or broken first artifact.
+      await expect.poll(() => artifact?.suggestedFilename(), { timeout: UI_WAIT_MS })
+        .toBe("ChHsich.ttc");
+      const dir = await mkdtemp(path.join(tmpdir(), "fontalloy-j11-save-"));
+      try {
+        const target = path.join(dir, "ChHsich.ttc");
+        await artifact!.saveAs(target);
+        await verifyJourneyFont(target);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
     });
 
     await step("J11.8 no service: the degrade panel is the honest CLI surface, no catalog waits", async () => {
@@ -742,6 +628,7 @@ test("J11 Web 目标 — detection, picks, preset, live merge, report, download,
     }
   } finally {
     await serve.stop();
+    await rm(catalogDir, { recursive: true, force: true });
     if (j11Site !== null) await rm(j11Site.root, { recursive: true, force: true });
   }
 });

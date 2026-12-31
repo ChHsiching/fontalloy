@@ -20,6 +20,7 @@ dependencies = [
     # installs cleanly everywhere FontAlloy runs. Range bounded to the
     # 0.x line; uv.lock pins the exact build.
     "py7zr>=0.22,<0.25",
+    "filelock>=3.16,<4",
 ]
 
 [build-system]

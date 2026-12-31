@@ -99,6 +99,8 @@ export interface LocalFontsDocument {
       def: boolean;
       display_name: string | null;
       representative: string | null;
+      representative_path?: string;
+      representative_index?: number;
       faces: LocalFaceDoc[];
     }>;
   }>;
@@ -130,7 +132,7 @@ export interface BuildDocument {
   finished_at: string | null;
   queue_position: number | null;
   error: string | null;
-  font: { filename: string; size: number; sha256: string } | null;
+  font: { filename: string; size: number; sha256: string; preview_index?: number } | null;
   report: { filename: string } | null;
   href: string;
 }
@@ -150,7 +152,22 @@ export interface SubmitResult {
  * discipline — a non-set rule effectively moved the winner off the
  * no-rule default.
  */
+export interface PreviewFace {
+  weight: number;
+  italic: boolean;
+  scale: number;
+  /** CFF and normalized previews request only the visible characters. */
+  graft?: string;
+  subset?: boolean;
+  target_em?: number;
+  /** Opaque advance grid for preview subsets that carry the exported hmtx. */
+  grid?: string;
+  intervals: Array<[number, number]>;
+  placeholder_intervals: Array<[number, number]>;
+}
+
 export interface PrecedenceRun {
+  advance_em?: number;
   start: number;
   end: number;
   /** Font ref: `base` or `donor-<index>`. */
@@ -164,6 +181,13 @@ export interface PrecedenceRun {
 
 /** `POST /precedence-resolve` — the effective table as compressed runs. */
 export interface PrecedenceDocument {
+  samples?: Record<string, PrecedenceDocument>;
+  preview?: {
+    slots: number;
+    weight: number;
+    italic: boolean;
+    faces: Record<string, PreviewFace>;
+  };
   /** The merge's font ids in default order (`base`, `donor-0`, …). */
   fonts: string[];
   /** The declaration count (complete rules that serialize). */
@@ -200,6 +224,8 @@ export interface ReportDocument {
     weight?: number;
     style?: string;
     base_face?: number;
+    base_borrow?: number;
+    omitted_features?: string[];
     borrows?: Array<{
       donor?: string;
       family?: string;
@@ -380,6 +406,10 @@ export class ServeClient {
     return this.getJson<CatalogDocument>("/catalog");
   }
 
+  retryCatalog(): Promise<unknown> {
+    return this.requestJson("/catalog/sync", { method: "POST" });
+  }
+
   /**
    * The first-run/settings scope choice (ADR-0010): "full" re-arms the
    * full sync server-side; "on-demand" presets the listing only. The
@@ -406,6 +436,13 @@ export class ServeClient {
   ): Promise<{ family: string; accepted: boolean }> {
     return this.requestJson<{ family: string; accepted: boolean }>(
       `/catalog/families/${encodeURIComponent(family)}/fetch`,
+      { method: "POST" },
+    );
+  }
+
+  cancelCatalogFamily(family: string): Promise<{ accepted: boolean }> {
+    return this.requestJson<{ accepted: boolean }>(
+      `/catalog/families/${encodeURIComponent(family)}/cancel`,
       { method: "POST" },
     );
   }
@@ -450,13 +487,13 @@ export class ServeClient {
       res = await fetch(`${this.baseUrl}${path}`, {
         method: "POST",
         body: file,
-        ...(timeoutSignal(BYTES_TIMEOUT_MS) !== undefined
-          ? { signal: timeoutSignal(BYTES_TIMEOUT_MS) }
-          : {}),
+        signal: timeoutSignal(BYTES_TIMEOUT_MS) ?? null,
       });
     } catch (err) {
       if (isTimeout(err)) throw new ServeError(timeoutMessage(BYTES_TIMEOUT_MS), 0);
-      throw new ServeError("无法连接本地合成服务。", 0);
+      // Fetch also rejects when the selected file changed before the
+      // browser streamed it. The renderer never reads the font to probe it.
+      throw new ServeError("请确认文件仍可读取，并检查本地合成服务是否正常运行。", 0);
     }
     if (!res.ok) throw new ServeError(await parseError(res), res.status);
     return withAbsoluteHrefs(this.baseUrl)(
@@ -519,11 +556,19 @@ export class ServeClient {
     return (await res.json()) as SubmitResult;
   }
 
-  /** The built font bytes (`font/ttf` / `font/collection` / `font/woff2`). */
-  async fontBytes(id: string): Promise<Uint8Array> {
+  /** Prepare only the requested TTC member, under the completed build. */
+  prepareFace(id: string, index: number): Promise<{ sha256: string; format: "ttf" | "otf" }> {
+    return this.requestJson(
+      `/builds/${id}/faces/${index}`, { method: "POST", body: "{}" }, BYTES_TIMEOUT_MS,
+    );
+  }
+
+  /** Only browser downloads and injected savers need the response body. */
+  async font(id: string, index?: number): Promise<Response> {
+    const member = index === undefined ? "" : `/faces/${index}`;
     let res: Response;
     try {
-      res = await fetch(`${this.baseUrl}/builds/${id}/font`, {
+      res = await fetch(`${this.baseUrl}/builds/${id}${member}/font`, {
         ...(timeoutSignal(BYTES_TIMEOUT_MS) !== undefined
           ? { signal: timeoutSignal(BYTES_TIMEOUT_MS) }
           : {}),
@@ -533,6 +578,6 @@ export class ServeClient {
       throw new ServeError("无法连接本地合成服务。", 0);
     }
     if (!res.ok) throw new ServeError(await parseError(res), res.status);
-    return new Uint8Array(await res.arrayBuffer());
+    return res;
   }
 }

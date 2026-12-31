@@ -28,6 +28,92 @@ import {
 
 export type SceneKind = "terminal" | "code" | "document";
 
+function pendingWeight(span: HTMLElement): Promise<FontFace[]> | undefined {
+  const { fontStyle, fontWeight, fontFamily } = span.style;
+  // A derived face can have its source as a fallback. Passing the whole
+  // stack to FontFaceSet.load fetches both, including unused CJK weights.
+  // cssFamily quotes names containing commas and escapes quotes.
+  const family = /^(?:"(?:\\.|[^"\\])*"|[^,]+)/.exec(fontFamily)?.[0];
+  if (!family || !fontWeight) return;
+  const spec = `${fontStyle} ${fontWeight} 16px ${family}`;
+  const text = span.textContent ?? "";
+  if (document.fonts.check(spec, text)) return;
+  // The registry replaces a failed URL face once. Follow the new
+  // registration if the document is still showing this weight.
+  return document.fonts.load(spec, text).catch(error => {
+    if (!span.isConnected) throw error;
+    return document.fonts.load(spec, text);
+  });
+}
+
+function waitForWeight(block: Element): Promise<boolean> | undefined {
+  const fonts: Promise<FontFace[]>[] = [];
+  for (const span of block.querySelectorAll<HTMLElement>("[data-winner]")) {
+    const ready = pendingWeight(span);
+    if (ready) fonts.push(ready);
+  }
+  if (!fonts.length) return;
+  block.setAttribute("aria-busy", "true");
+  return Promise.allSettled(fonts).then(results => {
+    block.removeAttribute("aria-busy");
+    return results.every(r => r.status === "fulfilled");
+  });
+}
+
+// Only the built-in document requests extra weights. Keep the rest
+// readable while CSS would otherwise paint system glyphs at 700.
+function watchDocumentWeights(label: HTMLElement, body: HTMLElement, resolving: boolean): void {
+  if (!body.isConnected) return;
+  const blocks = body.querySelectorAll("h2, h3, th, strong");
+  if (!blocks.length) return;
+  const pending: Promise<boolean>[] = [];
+  for (const block of blocks) {
+    // Resolution replaces the document. Don't use the browser's
+    // nearest weight until the output slots are known.
+    if (resolving) block.setAttribute("aria-busy", "true");
+    else {
+      const ready = waitForWeight(block);
+      if (ready) pending.push(ready);
+    }
+  }
+  if (!resolving && !pending.length) return;
+  const note = document.createElement("span");
+  note.dataset.fontLoading = "";
+  note.setAttribute("role", "status");
+  note.textContent = "正在加载字重…";
+  label.after(note);
+  if (resolving) return;
+  void Promise.all(pending).then(loaded => {
+    if (loaded.every(Boolean)) note.remove();
+    else {
+      note.removeAttribute("data-font-loading");
+      note.dataset.fallbackNote = "";
+      note.textContent = "部分字重加载失败，预览可能与成品不同";
+    }
+  });
+}
+
+function showFontNotes(
+  label: HTMLElement, body: HTMLElement, state: SceneContentProps["previewState"],
+): void {
+  label.parentElement?.querySelectorAll("[data-fallback-note], [data-font-loading]")
+    .forEach(note => note.remove());
+  const messages = [];
+  if (state === "failed") messages.push("预览解析失败，字形可能与成品不同");
+  if (state === "fallback") messages.push("预览加载失败，部分字形可能与成品不同");
+  if (body.querySelector("[data-fallback]")) messages.push("点线标记缺字，由系统补显");
+  if (messages.length) {
+    const note = document.createElement("span");
+    note.dataset.fallbackNote = "";
+    note.textContent = messages.join("。");
+    label.after(note);
+  }
+  if (body.classList.contains("kit-doc")) {
+    // Wait until the registry has added this render's subset URLs.
+    queueMicrotask(() => watchDocumentWeights(label, body, state === "resolving"));
+  }
+}
+
 export interface SceneCardProps {
   kind: SceneKind;
   /** Card caption (终端 / 代码编辑器 / 文档). */
@@ -54,17 +140,20 @@ export function mountSceneCard(
   el.dataset.scene = initial.kind;
   host.appendChild(el);
 
-  let props: SceneCardProps = initial;
   let body: HTMLElement | null = null;
+  let select: AppSelect | null = null;
 
-  const buildBody = (): HTMLElement => {
-    const content = props.content ?? {};
-    if (props.kind === "terminal") return buildTerminal(content);
-    if (props.kind === "code") return buildCode(content);
+  const buildBody = (kind: SceneKind, content: SceneContentProps = {}): HTMLElement => {
+    if (kind === "terminal") return buildTerminal(content);
+    if (kind === "code") return buildCode(content);
     return buildDocument(content);
   };
 
-  const render = (): void => {
+  // The content callbacks capture the resolved coverage maps. Only the
+  // controls need to survive rendering while this scene is off screen.
+  const render = ({ content, ...props }: SceneCardProps): void => {
+    select?.destroy();
+    select = null;
     el.innerHTML = "";
     const head = document.createElement("div");
     head.className = "kit-sc-h";
@@ -74,7 +163,7 @@ export function mountSceneCard(
     head.appendChild(cap);
 
     if (props.kind === "terminal" || props.kind === "code") {
-      const select = mountAppSelect({
+      select = mountAppSelect({
         label: props.kind === "terminal" ? "终端主题" : "编辑器主题",
         value: props.themeId ?? "",
         options:
@@ -102,7 +191,7 @@ export function mountSceneCard(
     head.appendChild(expand);
 
     el.appendChild(head);
-    body = buildBody();
+    body = buildBody(props.kind, content);
     if (props.themeId && props.kind === "terminal") {
       applyTerminalTheme(body, props.themeId);
     }
@@ -110,17 +199,11 @@ export function mountSceneCard(
       applyEditorTheme(body, props.themeId);
     }
     el.appendChild(body);
+    showFontNotes(cap, body, content?.previewState);
   };
 
-  render();
-
-  return {
-    el,
-    render(next) {
-      props = next;
-      render();
-    },
-  };
+  render(initial);
+  return { el, render };
 }
 
 /* ---------- fullscreen scene view ---------- */
@@ -207,7 +290,7 @@ export function mountFullscreenScene(
     title.textContent = current.caption;
     prev.style.display = current.onPrev ? "" : "none";
     next.style.display = current.onNext ? "" : "none";
-    themeHost.innerHTML = "";
+    themeSelect?.destroy();
     themeSelect = null;
     if (current.kind === "terminal" || current.kind === "code") {
       themeSelect = mountAppSelect({
@@ -248,12 +331,16 @@ export function mountFullscreenScene(
       applyEditorTheme(body, current.themeId);
     }
     bodyHost.appendChild(body);
+    showFontNotes(title, body, content.previewState);
   };
 
   let closed = false;
   const close = (): void => {
     if (closed) return;
     closed = true;
+    themeSelect?.destroy();
+    document.removeEventListener("keydown", escape);
+    current.onClose();
     zf.classList.add("out");
     setTimeout(() => {
       if (host.contains(zf)) host.innerHTML = "";
@@ -261,9 +348,10 @@ export function mountFullscreenScene(
   };
 
   closeBtn.addEventListener("click", close);
-  document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && !closed) close();
-  });
+  const escape = (e: KeyboardEvent): void => {
+    if (e.key === "Escape") close();
+  };
+  document.addEventListener("keydown", escape);
 
   syncChrome();
   fill();

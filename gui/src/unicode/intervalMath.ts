@@ -96,11 +96,29 @@ export function inIntervals(intervals: CpIntervals, cp: number): boolean {
   return false;
 }
 
-/** Materialize sorted-disjoint intervals as an ascending codepoint list. */
-export function materializeIntervals(intervals: CpIntervals): number[] {
+/** Position in the flattened runs, or null for a gap. */
+export function intervalIndex(intervals: CpIntervals, cp: number): number | null {
+  let offset = 0;
+  for (const [start, end] of intervals) {
+    if (cp < start) return null;
+    if (cp <= end) return offset + cp - start;
+    offset += end - start + 1;
+  }
+  return null;
+}
+
+/** Skip whole intervals and materialize at most one page of codepoints. */
+export function intervalPage(intervals: CpIntervals, offset: number, count: number): number[] {
   const out: number[] = [];
   for (const [start, end] of intervals) {
-    for (let cp = start; cp <= end; cp++) out.push(cp);
+    const length = end - start + 1;
+    if (offset >= length) {
+      offset -= length;
+      continue;
+    }
+    for (let cp = start + offset; cp <= end && out.length < count; cp++) out.push(cp);
+    if (out.length >= count) break;
+    offset = 0;
   }
   return out;
 }

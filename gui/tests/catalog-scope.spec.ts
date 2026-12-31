@@ -7,8 +7,9 @@ import {
   collectJsErrors,
   pointerClick,
   waitForFontsReady,
+  watchCatalogTitle,
 } from "./helpers";
-import { generateNamedFace, spawnServeOverFonts } from "./serve";
+import { generateFonts, generateNamedFace, spawnServeOverFonts } from "./serve";
 import {
   buildServeCatalogSite,
   type SiteFamilySpec,
@@ -17,13 +18,15 @@ import {
 test.describe("first-run catalog scope choice (ADR-0010)", () => {
   const jsErrors: string[] = [];
   let serveUrl = "";
+  let donor = "";
   let disposeServe: (() => Promise<void>) | null = null;
   let cleanupRoots: (() => Promise<void>) | null = null;
 
-  test.beforeAll(async () => {
+  test.beforeEach(async () => {
     const root = await mkdtemp(resolve(tmpdir(), "fontalloy-scope-"));
     const faceA = await generateNamedFace(root, "Scope A", "ScopeFontA");
     const faceB = await generateNamedFace(root, "Scope B", "ScopeFontB");
+    donor = (await generateFonts(root, { donorGlyphs: 120 })).donor;
     const specs: SiteFamilySpec[] = [
       {
         family: "ScopeFontA",
@@ -42,7 +45,7 @@ test.describe("first-run catalog scope choice (ADR-0010)", () => {
       site.catalogDir,
       "--catalog-scope",
       "choose",
-    ]);
+    ], { env: { FONTALLOY_CATALOG_SYNC_DELAY: "1.5" } });
     serveUrl = await spawned.url;
     disposeServe = () => spawned.dispose();
     cleanupRoots = async () => {
@@ -51,7 +54,7 @@ test.describe("first-run catalog scope choice (ADR-0010)", () => {
     };
   });
 
-  test.afterAll(async () => {
+  test.afterEach(async () => {
     await disposeServe?.();
     await cleanupRoots?.();
   });
@@ -92,26 +95,63 @@ test.describe("first-run catalog scope choice (ADR-0010)", () => {
     // Native buttons with real accessible names (keyboard + AT for free).
     await expect(
       choice.getByRole("button", { name: /下载全部字体/ }),
-    ).toBeVisible();
+    ).not.toContainText(/\d+\s*GB/);
     await expect(
-      choice.getByRole("button", { name: /按需使用/ }),
+      choice.getByRole("button", { name: /按需下载/ }),
     ).toBeVisible();
+  });
+
+  test("the full choice shows the packaged transfer and disk estimates", async ({ page }) => {
+    await page.route("**/catalog/status", async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({
+        response,
+        json: { ...(await response.json()), archive_bytes: 5764621916, installed_bytes: 17310814616 },
+      });
+    });
+    await page.reload();
+    const full = page.locator("[data-choice='full']");
+    await expect(full).toBeVisible();
+    await expect(full).toContainText("下载约 5.8 GB");
+    await expect(full).toContainText("占用约 17.3 GB");
+    await page.unrouteAll({ behavior: "wait" });
+  });
+
+  test("skipping remembers on-demand and leaves the listing usable", async ({ page }) => {
+    const panel = page.locator(".catalog-screen");
+    await expect(panel.locator(".catalog-choice")).toBeVisible();
+    const titles = await watchCatalogTitle(panel);
+    await pointerClick(page, panel.locator(".catalog-skip"));
+    await expect(panel).toBeHidden();
+    expect(await titles()).toEqual([expect.stringContaining("选择字体目录的下载方式")]);
+    await expect.poll(async () => (await fetch(`${serveUrl}/catalog/status`)).json())
+      .toMatchObject({ scope: "on-demand", state: "ready" });
+    await page.reload();
+    await waitForFontsReady(page);
+    await expect(page.locator("html")).toHaveAttribute("data-catalog-sweep", "done");
+    await expect(panel).toBeHidden();
+    await pointerClick(page, page.locator(".kit-fsel[data-role='picker-en'] .kit-hd"));
+    await expect(page.locator("[data-picker-popup='en'] .kit-fp", { hasText: "ScopeFontA" }))
+      .toContainText("未下载");
+    expect([...await statusFamilies()].map(([, state]) => state)).toEqual(["pending", "pending"]);
   });
 
   test("on-demand enters immediately; a row click delivers exactly that family", async ({
     page,
   }) => {
     const screen = page.locator(".catalog-screen");
-    await expect(screen).toBeVisible();
+    await expect(screen.locator(".catalog-choice")).toBeVisible();
+    const titles = await watchCatalogTitle(screen);
     await pointerClick(
       page,
       page
         .locator("[data-role='catalog-choice']")
-        .getByRole("button", { name: /按需使用/ }),
+        .getByRole("button", { name: /按需下载/ }),
     );
     // The serve settles ready on its own and the screen closes NOW —
     // the user chose to start using the app.
     await expect(screen).toBeHidden({ timeout: 15_000 });
+    expect(await titles()).toEqual([expect.stringContaining("选择字体目录的下载方式")]);
 
     // The listing is live with every family — tagged 未下载, not a
     // syncing lie.
@@ -154,7 +194,7 @@ test.describe("first-run catalog scope choice (ADR-0010)", () => {
       page,
       page
         .locator("[data-role='catalog-choice']")
-        .getByRole("button", { name: /按需使用/ }),
+        .getByRole("button", { name: /按需下载/ }),
     );
     await expect(screen).toBeHidden({ timeout: 15_000 });
     const card = page.locator(".kit-fsel[data-role='picker-en']");
@@ -170,12 +210,54 @@ test.describe("first-run catalog scope choice (ADR-0010)", () => {
     await expect(card.locator(".kit-hd")).toContainText("ScopeFontA", {
       timeout: 30_000,
     });
+    // The service started with an empty --font-dir. A newly fetched
+    // family must be usable without a restart or a directory rescan.
+    await pointerClick(page, page.locator('[data-role="picker-cjk"] .kit-hd'));
+    await page.locator("input[data-role='font-file']").setInputFiles(donor);
+    await expect(page.locator("[data-picker-popup='cjk']")).toBeHidden();
+    const download = page.waitForEvent("download", { timeout: 12_000 });
+    await pointerClick(page, page.locator(".topbar [data-role='synthesize']"));
+    const file = await download;
+    expect(file.suggestedFilename()).toBe("ChHsich.ttf");
+    const saved = resolve(donor, "..", file.suggestedFilename());
+    await file.saveAs(saved);
+    const readback = await page.request.post(serveUrl + "/local-fonts", {
+      data: { paths: [saved] },
+    });
+    expect((await readback.json()).families[0].cuts[0].faces[0].coverage)
+      .toMatchObject({ latin: true, cjk: true });
+    await expect(page.locator("html")).toHaveAttribute("data-catalog-sweep", "done");
+  });
+
+  test("cancel a queued pick without reviving an earlier selection", async ({ page }) => {
+    const screen = page.locator(".catalog-screen");
+    await expect(screen).toBeVisible();
+    await pointerClick(page, page.locator("[data-role='catalog-choice']").getByRole("button", { name: /按需下载/ }));
+    await expect(screen).toBeHidden();
+    const header = page.locator("[data-role='picker-en'] .kit-hd");
+    await pointerClick(page, header);
+    const popup = page.locator("[data-picker-popup='en']");
+    const first = popup.locator(".kit-fp", { hasText: "ScopeFontA" });
+    const second = popup.locator(".kit-fp", { hasText: "ScopeFontB" });
+    await pointerClick(page, first);
+    await expect(first).toContainText("取消");
+    await pointerClick(page, second);
+    await expect(second).toContainText("排队");
+    await pointerClick(page, second.locator(".kit-fp-note"));
+    await expect(second).toContainText("未下载");
+    await expect.poll(async () => (await statusFamilies()).get("ScopeFontA")).toBe("done");
+    await expect(page.locator("html")).toHaveAttribute("data-catalog-sweep", "done");
+    await expect(header).not.toContainText("ScopeFontA");
+    await expect(popup).toBeVisible();
+    await pointerClick(page, second);
+    await expect(header).toContainText("ScopeFontB", { timeout: 15_000 });
+    await expect(popup).toBeHidden();
   });
 
   test("the choice is remembered — a reload never asks again", async ({
     page,
   }) => {
-    // fullyParallel gives every test its own fresh serve; record the
+    // Each test has its own fresh serve. Record the
     // choice node-side, then prove a full page load never re-asks.
     await fetch(`${serveUrl}/catalog/scope`, {
       method: "POST",

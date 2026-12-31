@@ -172,6 +172,7 @@ class WeightSlotRecord:
     base_face: int
     base_borrow: int | None = None
     borrows: tuple[BorrowRecord, ...] = ()
+    omitted_features: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -429,6 +430,8 @@ class VerificationReport:
                     # union-inert report keeps its exact former bytes.
                     **({"base_borrow": slot.base_borrow}
                        if slot.base_borrow is not None else {}),
+                    **({"omitted_features": list(slot.omitted_features)}
+                       if slot.omitted_features else {}),
                     "borrows": [
                         {
                             "donor": borrow.donor,

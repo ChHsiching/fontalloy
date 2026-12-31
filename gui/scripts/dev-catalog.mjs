@@ -24,9 +24,9 @@
  * 2. the pinned UPSTREAM artifact, fetched ONCE over the network into
  *    a gitignored cache (`gui/.dev-catalog-cache/`), sha256-verified
  *    against the manifest's pin, and (for zip artifacts) unpacked —
- *    EVERY face the artifact carries, because the dev catalog honors
- *    the production release schema (catalog-release.yml: one zip per
- *    family, ALL faces). A one-face catalog starves the weight matrix:
+ *    EVERY face the artifact carries, just as production downloads
+ *    do. Only this development fixture repacks a family as a single
+ *    local zip. A one-face catalog starves the weight matrix:
  *    the family-cut pattern pools what exists, and a Regular-only
  *    layout builds a single 400 slot (the round-15/16 owner report).
  *    The cache is reused verbatim on later boots; a stale entry
@@ -84,7 +84,7 @@
  * gui/tests/dev-catalog-mem.spec.ts pins the flat-memory contract.
  */
 
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFile, readdir, mkdir, writeFile, rm, open, copyFile, rename } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -618,7 +618,6 @@ function crc32Update(crc, buf) {
 const DOS_TIME = 0x0000;
 const DOS_DATE = ((2026 - 1980) << 9) | (1 << 5) | 1;
 
-const sha256hex = (data) => createHash("sha256").update(data).digest("hex");
 
 /** The IO chunk every streamed read/hash/serve path uses (1 MiB). */
 const CHUNK_BYTES = 1024 * 1024;
@@ -743,54 +742,48 @@ let zipActive = 0;
 /** @type {Array<() => void>} */
 const zipWaiters = [];
 
-/** Stream one family zip to the response, honoring backpressure. */
-/**
- * Serve one manifest ENTRY's own zip (ticket #43, the client's
- * catalog parity): the entry's artifact file name, filled with the
- * faces its cut resolved — the same faces the family zip unions.
- * The desktop shell materializes these beside a client-side manifest
- * so catalog-reference verification (per-entry unique files, sha
- * pins) sees a consistent fetched layout.
- */
-/**
- * Build-once zip cache (r31v3 round 5): a served zip is built to
- * <cache>/zips/<key>.zip ONCE and streamed from disk afterwards —
- * with Content-Length, so the app's per-family download UI shows the
- * PERCENT the owner asked for (a streaming response without a length
- * forces the honest MiB fallback; production origins declare sizes).
- * Disk-cached bytes, never held in the vite process.
- */
-async function ensureZipFile(key, faceObjects) {
+// Family and cut names survive updates. Key the disk cache by the digest
+// of the actual archive, and share a pending write across matching requests.
+const zipWrites = new Map();
+
+async function cachedZip(faces, digest) {
   const dir = resolve(UPSTREAM_CACHE, "zips");
   await mkdir(dir, { recursive: true });
-  const target = resolve(dir, `${key}.zip`);
-  if (existsSync(target)) return target;
+  const target = resolve(dir, `${digest}.zip`);
+  if (existsSync(target) && await shaFile(target) === digest) return target;
+  const tmp = `${target}.${randomUUID()}.part`;
+  try {
+    await writeFile(tmp, zipStream(faces), { flag: "wx" });
+    if (await shaFile(tmp) !== digest) throw new Error("catalog faces changed during zip generation");
+    await rename(tmp, target);
+    return target;
+  } finally {
+    await rm(tmp, { force: true });
+  }
+}
+
+async function ensureZipFile(faces, expected) {
   if (zipActive >= ZIP_SERVE_CONCURRENCY) {
     await new Promise((release) => zipWaiters.push(release));
   }
   zipActive++;
   try {
-    const tmp = `${target}.part`;
-    const handle = await open(tmp, "w");
-    try {
-      for await (const chunk of zipStream(faceObjects)) await handle.write(chunk);
-    } finally {
-      await handle.close();
+    // A manifest entry pins its upstream artifact. Only a family has
+    // a precomputed hash for the locally reconstructed zip.
+    const digest = expected ?? await zipSha256Of(faces);
+    if (!zipWrites.has(digest)) {
+      zipWrites.set(digest, cachedZip(faces, digest).finally(() => zipWrites.delete(digest)));
     }
-    await rename(tmp, target);
-  } catch (err) {
-    await rm(`${target}.part`, { force: true }).catch(() => {});
-    throw err;
+    return await zipWrites.get(digest);
   } finally {
     zipActive--;
     zipWaiters.shift()?.();
   }
-  return target;
 }
 
-async function serveZipFromCache(key, faceObjects, res, cors) {
+async function serveZipFromCache(faces, res, cors, expected) {
   try {
-    const target = await ensureZipFile(key, faceObjects);
+    const target = await ensureZipFile(faces, expected);
     const size = statSync(target).size;
     res.writeHead(200, {
       ...cors,
@@ -807,14 +800,6 @@ async function serveZipFromCache(key, faceObjects, res, cors) {
   } catch (err) {
     res.destroy(err instanceof Error ? err : new Error(String(err)));
   }
-}
-
-async function serveEntryZip(faceObjects, entryName, res, cors) {
-  await serveZipFromCache(`entry-${entryName}`, faceObjects, res, cors);
-}
-
-async function serveFamilyZip(family, res, cors) {
-  await serveZipFromCache(`family-${family.family}`, family.faces, res, cors);
 }
 
 /* ---------- the catalog, built once on first request ---------- */
@@ -849,7 +834,7 @@ function resolveFamilyFile(family, available, manifestFiles = []) {
  * rule): digest facts and the on-disk path per face, the zip's pinned
  * sha256 (hashed over the deterministic stream at build). No font
  * byte and no zip byte is ever resident in this process; zips stream
- * from disk at serve time (see zipStream / serveFamilyZip).
+ * from disk at serve time (see zipStream / serveZipFromCache).
  * @typedef {{family: string, variant: string | undefined, cuts: CatalogCut[] | null, zip: string, zipSha256: string,
  *            file: string, fileSha256: string,
  *            faces: Array<{file: string, sha256: string, crc32: number, size: number, path: string}>}} CatalogFamily
@@ -1317,7 +1302,7 @@ async function handle(req, res, next) {
     ? families.find((f) => f.zip === decodeURIComponent(match[1]))
     : undefined;
   if (family) {
-    await serveFamilyZip(family, res, cors);
+    await serveZipFromCache(family.faces, res, cors, family.zipSha256);
     return;
   }
   // Ticket #43 (the client's catalog parity): the manifest itself,
@@ -1339,7 +1324,7 @@ async function handle(req, res, next) {
       const names = new Set(cut.files.map((x) => x.file));
       const faceObjects = f.faces.filter((face) => names.has(face.file));
       if (faceObjects.length === 0) break;
-      await serveEntryZip(faceObjects, wanted, res, cors);
+      await serveZipFromCache(faceObjects, res, cors);
       return;
     }
     res.writeHead(404, cors);

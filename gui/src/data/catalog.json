@@ -650,6 +650,7 @@
     },
     {
       "axes": {
+        "charset": "standard",
         "region": "SC",
         "style": "sans"
       },
@@ -694,6 +695,7 @@
     },
     {
       "axes": {
+        "charset": "standard",
         "region": "SC",
         "style": "serif"
       },

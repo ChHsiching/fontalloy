@@ -28,7 +28,7 @@ from fontTools.fontBuilder import FontBuilder
 from fontTools.pens.t2CharStringPen import T2CharStringPen
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.ttLib import TTCollection, TTFont, newTable
-from fontTools.ttLib.tables._f_v_a_r import Axis
+from fontTools.ttLib.tables.TupleVariation import TupleVariation
 
 #: Fixed head timestamps (2026-01-01 UTC): deterministic, no wall clock.
 FIXED_TIMESTAMP = 1767225600
@@ -279,10 +279,7 @@ def synth_ttc(outdir: Path, *, stem: str = "AlloyTTC") -> Path:
     return path
 
 
-#: The round-20 REAL-family fixture: sixteen faces of ONE family (the
-#: JetBrainsMono Nerd Font cut's own weight × style matrix), derived
-#: from the real release binary — the shape the pipeline's own ttc
-#: output carries (every face one name-table family, sixteen weights).
+#: Weight and style slots for the small synthetic collection.
 NF_FAMILY_FACES = (
     ("Thin", 100, False),
     ("ThinItalic", 100, True),
@@ -301,51 +298,6 @@ NF_FAMILY_FACES = (
     ("ExtraBold", 800, False),
     ("ExtraBoldItalic", 800, True),
 )
-
-
-def synth_nf_family(outdir: Path, src: Path) -> list[Path]:
-    """Write a real 16-face JetBrainsMono family over the release binary.
-
-    Each face is the REAL font with its name table, OS/2 weight and
-    italic bits rewritten to its slot of the matrix (what the upstream
-    release's own family looks like structurally); ``head`` timestamps
-    stay pinned. The files name the family cut the pipeline's cut
-    pattern resolves: ``JetBrainsMonoNerdFont-*``.
-    """
-    paths = []
-    for style, weight, italic in NF_FAMILY_FACES:
-        font = TTFont(src)
-        font["head"].created = FIXED_TIMESTAMP
-        font["head"].modified = FIXED_TIMESTAMP
-        font["OS/2"].usWeightClass = weight
-        if italic:
-            font["head"].macStyle |= 0x02
-            font["OS/2"].fsSelection = (font["OS/2"].fsSelection & ~0x40) | 0x01
-        else:
-            font["head"].macStyle &= ~0x02
-            font["OS/2"].fsSelection &= ~0x01
-        subfamily = (
-            "Italic"
-            if italic and style == "Regular"
-            else (f"{style} Italic" if italic else style)
-        )
-        ribbi = style in ("Regular", "Bold")
-        fam1 = "JetBrainsMono NF" if ribbi else f"JetBrainsMono NF {style}"
-        sub2 = subfamily if ribbi else ("Italic" if italic else "Regular")
-        for rec in font["name"].names:
-            if rec.nameID == 1:
-                rec.string = fam1
-            elif rec.nameID == 2:
-                rec.string = sub2
-            elif rec.nameID == 4:
-                rec.string = f"JetBrainsMono NF {subfamily}"
-            elif rec.nameID == 6:
-                rec.string = f"JetBrainsMonoNerdFont-{style}{'Italic' if italic else ''}"
-        path = outdir / f"JetBrainsMonoNerdFont-{style}{'Italic' if italic else ''}.ttf"
-        font.save(path)
-        font.close()
-        paths.append(path)
-    return paths
 
 
 def synth_vf(outdir: Path, *, family: str, stem: str) -> Path:
@@ -369,19 +321,20 @@ def synth_vf(outdir: Path, *, family: str, stem: str) -> Path:
     names.setName(f"{family.replace(' ', '')}-Thin", 6, 3, 1, 0x409)
     names.setName(family, 16, 3, 1, 0x409)
     names.setName("Thin", 17, 3, 1, 0x409)
-    # The variable axis: wght 100..900, default 100 — the instance the
-    # legacy pair names. The GUI reads only the table's presence (a
-    # variable face IS the whole family); the axis name id is 256.
-    fvar = newTable("fvar")
-    axis = Axis()
-    axis.axisTag = "wght"
-    axis.minValue = 100
-    axis.defaultValue = 100
-    axis.maxValue = 900
-    axis.axisNameID = 256
-    names.setName("Weight", 256, 3, 1, 0x409)
-    fvar.axes = [axis]
-    font.tables["fvar"] = fvar
+    # The default Thin face has a 600-unit advance. An optical-size axis
+    # widens both its ink and its advance by 200 units at the display end.
+    builder = FontBuilder(font=font)
+    builder.setupFvar(
+        [("wght", 100, 100, 900, "Weight"), ("opsz", 8, 12, 48, "Optical size")],
+        [],
+    )
+    builder.setupGvar({
+        name: [TupleVariation(
+            {"opsz": (0, 1, 1)},
+            [(0, 0), (200, 0), (200, 0), (0, 0), (0, 0), (200, 0), (0, 0), (0, 0)],
+        )]
+        for name in font.getBestCmap().values()
+    })
     font.save(path)
     font.close()
     return path
@@ -441,6 +394,7 @@ def synth_style_face(
     lean: int,
     codepoints: tuple[int, ...],
     height_base: int = 300,
+    ascent: int = 800,
 ) -> None:
     """Write one face of the round-29 style-parity fixtures.
 
@@ -466,11 +420,11 @@ def synth_style_face(
     builder.setupCharacterMap({cp: f"uni{cp:04X}" for cp in codepoints})
     builder.setupGlyf(glyphs)
     builder.setupHorizontalMetrics(metrics)
-    builder.setupHorizontalHeader(ascent=800, descent=-200)
+    builder.setupHorizontalHeader(ascent=ascent, descent=-200)
     builder.setupOS2(
-        sTypoAscender=800,
+        sTypoAscender=ascent,
         sTypoDescender=-200,
-        usWinAscent=900,
+        usWinAscent=ascent + 100,
         usWinDescent=300,
         usWeightClass=weight,
     )
@@ -544,7 +498,16 @@ def synth_kai_donor(outdir: Path, *, family: str, stem: str) -> Path:
         lean=-80,
         codepoints=KAI_CODEPOINTS,
         height_base=450,
+        # A donor with taller line metrics exposes previews that center
+        # each source's line box instead of sharing the output baseline.
+        ascent=1050,
     )
+    # Like older Windows CJK faces, this has a different smoothing
+    # policy at grid sizes than the Latin fixture.
+    with TTFont(path) as font:
+        font["gasp"] = newTable("gasp")
+        font["gasp"].gaspRange = {9: 2, 24: 1, 65535: 3}
+        font.save(path)
     return path
 
 
@@ -569,7 +532,7 @@ def synth_subset_donor(outdir: Path, src: Path) -> Path:
     submitter = subset.Subsetter(options)
     submitter.populate(text=text)
     submitter.subset(font)
-    path = outdir / "LXGWSubset-Regular.ttf"
+    path = outdir / "CjkSubset-Regular.ttf"
     subset.save_font(font, str(path), options)
     return path
 
@@ -577,6 +540,14 @@ def synth_subset_donor(outdir: Path, src: Path) -> Path:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("outdir", type=Path)
+    parser.add_argument(
+        "--hinted-base", action="store_true",
+        help="give the Latin base glyph instructions and size-dependent smoothing",
+    )
+    parser.add_argument(
+        "--capacity-base", action="store_true",
+        help="fill a face to the exact glyph limit with the donor and one optional alternate",
+    )
     parser.add_argument(
         "--donor-glyphs",
         type=int,
@@ -675,18 +646,10 @@ def main() -> int:
         "round-21 async-load fixture",
     )
     parser.add_argument(
-        "--nf-family",
-        type=Path,
-        metavar="SRC",
-        help="write the round-20 REAL 16-face JetBrainsMono family "
-        "(weight × style over the given release binary) instead of the "
-        "base/donor pair",
-    )
-    parser.add_argument(
         "--subset-donor",
         type=Path,
         metavar="SRC",
-        help="write LXGWSubset-Regular.ttf — a real fontTools subset of "
+        help="write CjkSubset-Regular.ttf — a real fontTools subset of "
         "the given donor (the round-20 fast fixture donor)",
     )
     parser.add_argument(
@@ -722,10 +685,6 @@ def main() -> int:
     if generated:
         print("wrote " + ", ".join(path.name for path in generated))
         return 0
-    if args.nf_family is not None:
-        paths = synth_nf_family(args.outdir, args.nf_family)
-        print("wrote " + ", ".join(path.name for path in paths))
-        return 0
     if args.subset_donor is not None:
         path = synth_subset_donor(args.outdir, args.subset_donor)
         print(f"wrote {path}")
@@ -759,11 +718,33 @@ def main() -> int:
         )
         print("wrote " + ", ".join(str(p) for p in paths))
         return 0
-    synth_font(
-        args.outdir / "base.ttf",
-        family="AlloyBase",
-        codepoints=BASE_CODEPOINTS,
-    )
+    base = args.outdir / "base.ttf"
+    if args.capacity_base:
+        from fontTools.feaLib.builder import addOpenTypeFeaturesFromString
+
+        # The mapped union plus .notdef takes all 65,535 IDs. Even after
+        # removing the unused placeholderBox, ss01 no longer fits.
+        extra = 65534 - len(BASE_CODEPOINTS) - args.donor_glyphs
+        buffer = io.BytesIO()
+        synth_font(
+            buffer, family="AlloyBase",
+            codepoints=BASE_CODEPOINTS + tuple(range(0xF0000, 0xF0000 + extra)),
+        )
+        buffer.seek(0)
+        with TTFont(buffer) as font:
+            addOpenTypeFeaturesFromString(font, "feature ss01 { sub uni0041 by sharedBox; } ss01;")
+            font.save(base)
+    else:
+        synth_font(base, family="AlloyBase", codepoints=BASE_CODEPOINTS)
+    if args.hinted_base:
+        with TTFont(base) as font:
+            font["glyf"]["uni0041"].program.fromAssembly(["PUSHB[ ] 1", "POP[ ]"])
+            font["maxp"].maxSizeOfInstructions = 3
+            font["maxp"].maxStackElements = 1
+            font["head"].flags |= 8
+            font["gasp"] = newTable("gasp")
+            font["gasp"].gaspRange = {8: 2, 16: 1, 65535: 3}
+            font.save(base)
     donor_codepoints = tuple(
         range(DONOR_FIRST, DONOR_FIRST + args.donor_glyphs)
     ) + tuple(range(0x41, 0x41 + args.donor_ascii))

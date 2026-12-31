@@ -77,6 +77,11 @@ body {
   min-height: 0;
 }
 
+/* The locator controls this scrollport while deferred rows repaint. */
+.demo-grid-view .kit-gw {
+  overflow-anchor: none;
+}
+
 .demo-zoom-host {
   position: absolute;
   inset: 0;

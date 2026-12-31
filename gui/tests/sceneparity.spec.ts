@@ -1,20 +1,7 @@
-// Round 28 feedback loop v2 (diagnosing-bugs Phase 1): the ACTUAL
-// scene preview, faithful PRE state (catalog picks — the URL FontFaces
-// ticket #32 registers per (weight, style) slot) vs POST state (the
-// synthesized output loaded locally). Signals: per-line text rects,
-// CJK ink at 400/700 (+italic), LATIN ink at 400/700 — the owner's
-// "本来是粗体的，合成完就不是了；行高也不一样".
-//
-// Ticket #30/#37 conversion: the catalog rows come from a REAL spawned
-// serve over a tiny worktree-local catalog site (the old SimCatalog
-// page-side bootstrap is gone). Ticket #32: the PRE picks are URL
-// FontFaces — the multi-face base family registers its whole weight
-// matrix by URL (the new pre-side signal: latinFaces ["400","700"]
-// BEFORE any synthesis), while the POST output still loads through the
-// local-file byte path (a local load is the one path that may hold
-// bytes). Fixtures are generated (no real appData, no host fonts): the
-// base family carries a real 400+700 matrix, the donor a single 400
-// face over the scene's own character ranges.
+// Compare two verified catalog families to a fresh session with only
+// the saved TTC. The Latin pair has two weights. The CJK donor has one
+// weight and different line metrics. Check source selection, heading
+// widths and the layout the browser actually gives the mixed lines.
 import { test, expect } from "@playwright/test";
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
@@ -67,17 +54,21 @@ def build(path, family, style, weight, ranges):
     for start, end in ranges:
         for cp in range(start, end + 1):
             name = "uni%04X" % cp
-            glyphs[name] = box(40, 0, 560, 700)
-            metrics[name] = (600, 40)
+            width = 820 if weight == 700 else 600
+            glyphs[name] = box(40, 0, width - 40, 700)
+            metrics[name] = (width, 40)
             cmap[cp] = name
     b = FontBuilder(unitsPerEm=1000, isTTF=True)
     b.setupGlyphOrder(list(glyphs))
     b.setupCharacterMap(cmap)
     b.setupGlyf(glyphs)
     b.setupHorizontalMetrics(metrics)
-    b.setupHorizontalHeader(ascent=800, descent=-200)
-    b.setupOS2(sTypoAscender=800, sTypoDescender=-200, usWinAscent=900,
-               usWinDescent=300, usWeightClass=weight)
+    # Same ink, different line metrics. A real browser sizes its line
+    # boxes from these even when every span has identical CSS leading.
+    asc, desc = (1210, 100) if family == "Scene Parity Kai" else (800, 200)
+    b.setupHorizontalHeader(ascent=asc, descent=-desc)
+    b.setupOS2(sTypoAscender=asc, sTypoDescender=-desc, usWinAscent=asc,
+               usWinDescent=desc, usWeightClass=weight)
     b.setupNameTable({"familyName": family, "styleName": style})
     b.setupPost()
     b.setupHead()
@@ -86,7 +77,8 @@ def build(path, family, style, weight, ranges):
 latin = [(${LATIN_RANGE[0]}, ${LATIN_RANGE[1]})]
 cjk = [${CJK_RANGES.map(([a, b]) => `(${a}, ${b})`).join(", ")}]
 build(out / "SceneParityMono-Regular.ttf", "Scene Parity Mono", "Regular", 400, latin)
-build(out / "SceneParityMono-Bold.ttf", "Scene Parity Mono", "Bold", 700, latin)
+# The title's first Han character exists in the base's bold face only.
+build(out / "SceneParityMono-Bold.ttf", "Scene Parity Mono", "Bold", 700, latin + [(0x4F7F, 0x4F7F)])
 build(out / "LXGWWenKai-Regular.ttf", "Scene Parity Kai", "Regular", 400, latin + cjk)
 print("ok")
 `;
@@ -129,25 +121,24 @@ async function loadViaPath(page: import("@playwright/test").Page, path: string, 
 
 async function measure(page: import("@playwright/test").Page) {
   return page.evaluate(() => {
-    const lineRects = (rootSel: string): { h: number; top: number }[] => {
-      const root = document.querySelector<HTMLElement>(rootSel);
-      if (!root) return [];
-      const out: { h: number; top: number }[] = [];
-      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-      const seen = new Set<string>();
-      while (walker.nextNode()) {
-        const range = document.createRange();
-        range.selectNodeContents(walker.currentNode);
-        for (const rect of range.getClientRects()) {
-          const key = `${Math.round(rect.top)}:${Math.round(rect.height)}`;
-          if (seen.has(key)) continue;
-          seen.add(key);
-          out.push({ h: Math.round(rect.height * 10) / 10, top: Math.round(rect.top) });
-        }
-      }
-      return out.sort((a, b) => a.top - b.top).slice(0, 20);
-    };
-    const lines = [...lineRects(".kit-term"), ...lineRects(".kit-doc")];
+    const term = document.querySelector<HTMLElement>(".kit-term")!;
+    // An empty inline block sits on the actual baseline. Text ranges
+    // measure the ink box of each run and cannot tell us the line pitch.
+    const lines = [13, 36].map((size) => {
+      const probe = term.cloneNode(true) as HTMLElement;
+      probe.style.cssText = `position:absolute;visibility:hidden;white-space:pre;font-size:${size}px`;
+      const anchors = [...probe.querySelectorAll("br")].map((br) => {
+        const marker = document.createElement("i");
+        marker.style.cssText = "display:inline-block;width:0;height:0;vertical-align:baseline";
+        br.before(marker);
+        return marker;
+      });
+      term.after(probe);
+      const { top, height } = probe.getBoundingClientRect();
+      const baselines = anchors.map((marker) => marker.getBoundingClientRect().top - top);
+      probe.remove();
+      return { height, baselines };
+    });
 
     const spanOf = (re: RegExp, scope: string): HTMLElement | undefined =>
       [...document.querySelectorAll<HTMLElement>(`${scope} span`)].find((s) =>
@@ -155,16 +146,12 @@ async function measure(page: import("@playwright/test").Page) {
       );
     const cjkSpan = spanOf(/[\u4E00-\u9FFF]/, ".kit-term");
     const latinSpan = spanOf(/[A-Za-z]/, ".kit-term");
-    // NOTE: no canvas ink here — canvas text ignores CSS
-    // font-synthesis, so it draws synthetic bold the scene preview
-    // (font-synthesis: none) would never show. The real-rendering
-    // gate is the vision comparison on captured screenshots; the
-    // numeric signal is the document.fonts face inventory.
+    // Use DOM styles here so synthetic browser weights cannot pass as
+    // real faces. The heading width probe checks distinct source ink.
     const probe = (el?: HTMLElement): Record<string, string> =>
       el
         ? {
             fontSize: getComputedStyle(el).fontSize,
-            lineHeight: getComputedStyle(el).lineHeight,
             fontWeight: getComputedStyle(el).fontWeight,
             synthesis: getComputedStyle(el).fontSynthesis,
           }
@@ -318,9 +305,7 @@ test("scene parity v2: catalog picks vs synthesized output", async ({ page }) =>
 
     // PRE: catalog picks — the multi-face base by URL (its whole
     // weight matrix registers), the single-weight donor by its row.
-    console.log("[parity] picking en");
     await pickCatalogRow(page, "en", "Scene Parity Mono");
-    console.log("[parity] picking cjk");
     // The WenKai manifest families collapse into ONE curated group
     // row, and the fixture catalog carries only the Regular cut of
     // only one member — a single-cut row renders NO variant chips
@@ -332,7 +317,6 @@ test("scene parity v2: catalog picks vs synthesized output", async ({ page }) =>
       "Scene Parity Kai",
       { timeout: 30_000 },
     );
-    console.log("[parity] waiting fonts (pre)");
     await waitForFontsReady(page);
     // The resolve document must LAND before measuring: the scene
     // spans resolve through it (a URL pick carries no client-side
@@ -360,43 +344,49 @@ test("scene parity v2: catalog picks vs synthesized output", async ({ page }) =>
         { timeout: 30_000 },
       )
       .toBe(true);
-    await page.waitForTimeout(400);
-    console.log("[parity] measuring pre");
+    const title = (cp: string) => page.locator(`.kit-doc h2 span[data-cp~="${cp}"]`).first();
+    const titleWidth = (cp: string) => title(cp).evaluate(async (el, cp) => {
+      const ch = String.fromCodePoint(Number.parseInt(cp.slice(2), 16));
+      if (!el.textContent?.includes(ch)) throw new Error(`Missing ${cp} in title`);
+      const { fontWeight, fontFamily, fontStyle } = getComputedStyle(el);
+      const font = `${fontStyle} ${fontWeight} 100px ${fontFamily}`;
+      await document.fonts.load(font, ch);
+      const ctx = document.createElement("canvas").getContext("2d")!;
+      ctx.font = font;
+      return Math.round(ctx.measureText(ch).width);
+    }, cp);
+    await expect(title("U+4F7F")).toHaveAttribute("data-winner", "base");
+    await expect(title("U+7528")).toHaveAttribute("data-winner", "donor-0");
+    expect(await titleWidth("U+4F7F")).toBe(82);
+    expect(await titleWidth("U+7528")).toBe(60);
     const pre = await measure(page);
 
-    // POST: the synthesized output in the CJK slot.
-    console.log("[parity] loading merged");
-    await loadViaPath(page, artifact, "cjk");
+    // Start with empty picks. The English source must not rescue any
+    // missing or incorrectly selected glyph in the saved collection.
+    await page.reload();
+    await expect(page.locator(".catalog-screen")).toBeHidden({ timeout: 60_000 });
     await waitForFontsReady(page);
-    await page.waitForTimeout(400);
-    console.log("[parity] measuring post");
+    await loadViaPath(page, artifact, "cjk");
+    await pointerClick(page, page.locator(".kit-modebar .kit-mseg button[data-value='scene']"));
+    await expect(title("U+4F7F")).toHaveAttribute("data-winner", "donor-0");
+    await expect(title("U+0046")).toHaveAttribute("data-winner", "donor-0");
+    await waitForFontsReady(page);
+    expect(await titleWidth("U+4F7F")).toBe(82);
+    expect(await titleWidth("U+7528")).toBe(60);
     const post = await measure(page);
 
-    console.log("PRE  cjkFamily:", pre.cjkFamily, "faces:", JSON.stringify(pre.cjkFaces));
-    console.log("POST cjkFamily:", post.cjkFamily, "faces:", JSON.stringify(post.cjkFaces));
-    console.log("PRE  latinFamily:", pre.latinFamily, "faces:", JSON.stringify(pre.latinFaces));
-    console.log("POST spanStyles:", JSON.stringify(post.spanStyles));
-
-    // Round 28 assertions (the sharp, deterministic parity signals):
-    // 1. The scene preview never synthesizes weight/style — the
-    //    preview shows exactly what the fonts contain, pre and post
-    //    alike.
+    // This scene deliberately disables synthetic styles.
     expect(pre.spanStyles.cjk?.synthesis).toBe("none");
     expect(post.spanStyles.cjk?.synthesis).toBe("none");
-    // 2. Visual line spacing is font-independent pre/post (the
-    //    computed line-height, not the font-metric Range-rect
-    //    artifact).
-    expect(pre.spanStyles.cjk?.lineHeight).toBe(post.spanStyles.cjk?.lineHeight);
-    expect(pre.spanStyles.latin?.lineHeight).toBe(post.spanStyles.latin?.lineHeight);
-    // 3. A single-weight donor carries its one face pre; the merged
-    //    output carries the slot faces post — the weights are REAL on
-    //    both sides, never synthetic. Ticket #32: the PRE side is now
-    //    the URL registration — the multi-face base family already
-    //    carries its whole matrix before any synthesis.
+    // The physical baselines and total height must survive reimport.
+    expect(pre.lines[0]!.baselines.length).toBeGreaterThan(10);
+    expect(pre.lines).toEqual(post.lines);
+    // The output has both weights even with a single-weight donor.
     expect(pre.cjkFaces).toEqual(["400"]);
     expect(pre.latinFaces).toEqual(["400", "700"]);
     expect(post.cjkFaces).toEqual(["400", "700"]);
-    console.log("ASSERTIONS GREEN");
+    expect(post.cjkFamily).toContain("sceneparityv2");
+    expect(post.latinFamily).toEqual(post.cjkFamily);
   } finally {
     await service.dispose();
     await rm(site.root, { recursive: true, force: true });

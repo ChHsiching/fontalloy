@@ -1,13 +1,14 @@
 import { store, type AppState } from "../state";
+import { failedSource, fontDisplayName } from "../fonts/registry";
 import { mountStatusBar, type StatusBar } from "../kit/statusBar";
 import {
   liveDocument,
-  lookupEntry,
   precedenceError,
   precedenceStore,
   precedenceVersion,
+  previewPicks,
 } from "../precedence/document";
-import { pickRefs, type PickRefs } from "../precedence/picks";
+import type { PickRefs } from "../precedence/picks";
 import { missingCodepoints } from "./missing";
 import { BROWSE_UNIVERSE, CJK_UNIVERSE } from "../unicode/universe";
 import {
@@ -82,7 +83,7 @@ function computeStats(state: AppState, picks: PickRefs): LiveStats {
   }
 
   const hasPick = picks.base !== null || picks.donor !== null;
-  const missing = hasPick ? missingCodepoints() : [];
+  const missing = hasPick ? missingCodepoints().count : 0;
   const doc = hasPick ? liveDocument() : null;
 
   let en = 0;
@@ -104,21 +105,31 @@ function computeStats(state: AppState, picks: PickRefs): LiveStats {
     cjk = countIntervals(intersectIntervals(universe, CJK_UNIVERSE));
     en = countIntervals(universe) - cjk;
     if (doc !== null) {
-      for (const [start, end] of universe) {
-        let entry = lookupEntry(doc, start);
-        for (let cp = start; cp <= end; cp++) {
-          const next = lookupEntry(doc, cp);
-          if (next !== entry) entry = next;
-          if (entry !== null && entry.adjusted) adjusted++;
-        }
-      }
+      const changed = doc.runs
+        .filter((run) => run.adjusted)
+        .map((run): [number, number] => [run.start, run.end]);
+      adjusted = countIntervals(intersectIntervals(universe, changed));
     }
   }
-  const total = hasPick ? en + cjk + missing.length : 0;
+  const total = hasPick ? en + cjk + missing : 0;
   const pct = total > 0 ? ((100 * (en + cjk)) / total).toFixed(2) : "0.00";
-  const stats = { total, en, cjk, adjusted, missing: missing.length, coveragePct: pct };
+  const stats = { total, en, cjk, adjusted, missing, coveragePct: pct };
   statsMemo = { signature, stats };
   return stats;
+}
+
+function previewWarning(picks: PickRefs): string | null {
+  for (const font of [picks.base, picks.donor]) {
+    if (!font) continue;
+    const slot = failedSource(font.cssFamily);
+    if (slot) {
+      const style = slot.style === "italic" ? " 斜体" : "";
+      return `字重 ${slot.weight}${style} 加载失败，预览可能与成品不同。请重新加载 ${fontDisplayName(font)}。`;
+    }
+  }
+  return precedenceStore.get().previewFallback
+    ? "预览加载失败，部分字形可能与成品不同。请重新选择字体。"
+    : null;
 }
 
 export function mountStatsbar(root: HTMLElement): StatusBar {
@@ -135,6 +146,7 @@ export function mountStatsbar(root: HTMLElement): StatusBar {
   // the bar's own counters and the 覆盖 label never get crushed or
   // reflowed by it.
   const errEl = document.createElement("span");
+  errEl.setAttribute("role", "alert");
   errEl.className = "kit-c";
   errEl.style.color = "var(--dgr)";
   errEl.style.display = "none";
@@ -147,12 +159,11 @@ export function mountStatsbar(root: HTMLElement): StatusBar {
   bar.el.appendChild(errEl);
 
   const render = (): void => {
-    bar.render(computeStats(store.get(), pickRefs()));
-    const picks = pickRefs();
-    const error =
-      picks.base !== null ? precedenceError() : null;
-    if (error !== null) {
-      const full = `优先级解析失败：${error}`;
+    const picks = previewPicks();
+    bar.render(computeStats(store.get(), picks));
+    const error = picks.refs.length ? precedenceError() : null;
+    const full = error !== null ? `优先级解析失败：${error}` : previewWarning(picks);
+    if (full) {
       errEl.textContent = full;
       errEl.title = full;
       // inline-block, not bare inline: maxWidth + text-overflow only
@@ -162,10 +173,13 @@ export function mountStatsbar(root: HTMLElement): StatusBar {
       errEl.style.verticalAlign = "bottom";
     } else {
       errEl.style.display = "none";
+      errEl.textContent = "";
+      errEl.removeAttribute("title");
     }
   };
   store.subscribe(render);
   precedenceStore.subscribe(render);
+  document.fonts.addEventListener("loadingerror", render);
   render();
   return bar;
 }

@@ -270,6 +270,41 @@ test.describe("action bar rule wiring", () => {
     });
   }
 
+  test("the CJK page number stays readable and editable down to the desktop minimum", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await openWithFonts(page, makeLocalFixtures());
+    await pointerClick(page, page.locator(".kit-cat-g[data-group='cjk']"));
+    await pointerClick(page, page.locator(".kit-cat-s[data-block='cjk-unified']").first());
+    const row = page.locator(".kit-toolrow");
+    const label = row.locator("[data-pager-label]");
+    const editor = row.locator("[data-pager-input]");
+    const range = row.locator("[data-role='range-specify']");
+    for (const [width, height, target] of [
+      [1280, 800, 12],
+      [960, 600, 10],
+      [1200, 800, 15],
+      [1440, 900, 11],
+    ]) {
+      await page.setViewportSize({ width, height });
+      await expect(label).toBeVisible();
+      await expect.poll(
+        () => label.evaluate((el) => el.scrollWidth - el.clientWidth),
+        { message: `Page label clipped at ${width}px`, timeout: 2000 },
+      ).toBeLessThanOrEqual(1);
+      await pointerClick(page, label);
+      await expect(editor).toBeFocused();
+      await expect(range).toBeInViewport({ ratio: 1 });
+      expect(await row.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+      await editor.fill(String(target));
+      await editor.press("Enter");
+      await expect(label).toHaveText(new RegExp(`^第 ${target}/\\d+ 页$`));
+      expect(await label.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+      await expect(range).toBeInViewport({ ratio: 1 });
+    }
+  });
+
   test("the group segment assigns every block of the group in one undo step", async ({
     page,
   }) => {
@@ -367,39 +402,18 @@ test.describe("action bar rule wiring", () => {
       const groupButton = (label: string) =>
         groupRow.locator(".kit-mseg button", { hasText: new RegExp(`^${label}$`) });
 
-      // Boot state — DERIVED from the staged pair (ticket #37: the
-      // CI-staged base carries the fullwidth braces U+FF5B/FF5D, so
-      // the 半形与全形字符 block votes base and the group's boot
-      // default is mixed — neither chip pressed). The derivation is
-      // the toolbar's own rule (effectiveGroupSide): a block votes
-      // the base when the base covers any of it, the donor when only
-      // the donor does; the group carries a side only when its voting
-      // blocks agree. The first visible cell (、U+3001) is
-      // donor-only either way: it resolves via the default with no
-      // adjusted dot.
+      // Derive the default directly from each covered character's source.
+      // A shared block may contain both base glyphs and donor-only glyphs.
       const cjkBlocks = BLOCK_GROUPS.find((group) => group.id === "cjk")!.blocks;
       const baseCps = new Set(fontTruth(real.base).codepoints);
       const donorCps = new Set(fontTruth(real.donor).codepoints);
-      const covers = (
-        cps: Set<number>,
-        block: (typeof cjkBlocks)[number],
-      ): boolean =>
-        cps.size > 0 &&
-        [...cps].some((cp) => cp >= block.start && cp <= block.end);
-      let bootSide: "base" | "donor" | "" = "";
-      for (const block of cjkBlocks) {
-        const vote = covers(baseCps, block)
-          ? "base"
-          : covers(donorCps, block)
-            ? "donor"
-            : null;
-        if (vote === null) continue; // uncovered blocks abstain
-        if (bootSide === "") bootSide = vote;
-        else if (bootSide !== vote) {
-          bootSide = "";
-          break;
+      const winners = new Set<string>();
+      for (const cp of new Set([...baseCps, ...donorCps])) {
+        if (cjkBlocks.some((b) => cp >= b.start && cp <= b.end)) {
+          winners.add(baseCps.has(cp) ? "base" : "donor");
         }
       }
+      const bootSide = winners.size === 1 ? [...winners][0] : "";
       const pressedLabel =
         bootSide === "donor" ? "全用中文" : bootSide === "base" ? "全用英文" : null;
       if (pressedLabel !== null) {
@@ -426,6 +440,25 @@ test.describe("action bar rule wiring", () => {
       });
       await expect(cell).toHaveAttribute("data-via", "default");
       await expect(cell).not.toHaveClass(/ov/);
+
+      // The winner is known before the paired face is ready. Check the
+      // actual glyph so a fallback cannot pass on the data attributes.
+      const paintedDonor = async () => {
+        const glyph = cell.locator(".ch");
+        await expect(glyph).toHaveText("、");
+        await glyph.scrollIntoViewIfNeeded();
+        await expect.poll(() => glyph.evaluate((el) => {
+          const style = getComputedStyle(el);
+          const family = style.fontFamily.split(",")[0]!.replace(/["']/g, "");
+          return / Preview \d+$/.test(family) && [...document.fonts].some((face) =>
+            face.family.replace(/["']/g, "") === family && face.status === "loaded"
+            && face.weight === "400" && face.style === "normal",
+          );
+        }), { timeout: 60_000 }).toBe(true);
+        await waitForFontsReady(page);
+        return glyph.screenshot({ animations: "disabled" });
+      };
+      const original = await paintedDonor();
 
       // Assign 全用英文 — the rule must visibly take the group.
       await pointerClick(page, groupButton("全用英文"));
@@ -477,10 +510,9 @@ test.describe("action bar rule wiring", () => {
         timeout: 60_000,
       });
       await expect(cell).not.toHaveClass(/ov/);
-      // Quiesce before the dispose: killing the serve while a boot-time
-      // probe (the /system-fonts scan) is still in flight would surface
-      // as a browser-level ERR_CONNECTION_RESET and trip the gate.
-      await page.waitForLoadState("networkidle");
+      // A navigation's networkidle can already have fired before undo.
+      // Keep the service alive through the restored preview's paint.
+      expect((await paintedDonor()).equals(original)).toBe(true);
     } finally {
       await catalog.dispose();
     }

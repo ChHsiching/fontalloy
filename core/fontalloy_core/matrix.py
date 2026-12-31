@@ -52,7 +52,7 @@ from io import BytesIO
 from fontTools.ttLib import TTFont
 
 from fontalloy_core.errors import BuildError
-from fontalloy_core.load import LoadedFace
+from fontalloy_core.load import FaceInfo, LoadedFace
 from fontalloy_core.recipe import WeightRequest
 from fontalloy_core.rewrite import apply_weight_identity
 
@@ -106,6 +106,7 @@ def plan_matrix(
     requests: Sequence[WeightRequest],
     *,
     union: bool = True,
+    donor_only: bool = False,
 ) -> tuple[MatrixSlot, ...]:
     """Plan the requested weight/style matrix over the loaded faces.
 
@@ -116,6 +117,7 @@ def plan_matrix(
     the module docstring) — unless ``union`` is false, which a pinned
     base reference asks for: a face pin narrows the matrix to that one
     face (ADR-0006), an explicit selection like a ``weights`` entry.
+    With ``donor_only``, only weights supplied by a donor are requested.
     Otherwise each request must match a base face's
     ``(usWeightClass, italic)`` exactly — a weight the base has no face
     for is a clear :class:`~fontalloy_core.errors.BuildError`, never a
@@ -125,104 +127,75 @@ def plan_matrix(
     collection's output order is its file's order whatever the recipe
     listed.
     """
-    if not requests:
-        if union:
-            return _union_matrix(bases, pools)
-        return tuple(
-            MatrixSlot(
-                base=base,
-                donors=tuple(
-                    _match_donor(pool, base.info.weight, base.info.italic, {})
-                    for pool in pools.values()
-                ),
-            )
-            for base in bases
+    if requests:
+        requested = _select_bases(bases, requests)
+        keys = [(face.info.weight, face.info.italic) for face in requested]
+    else:
+        keys = matrix_keys(
+            [face.info for face in bases],
+            [face.info for pool in pools.values() for face in pool.faces],
+            union=union,
+            donor_only=donor_only,
         )
-    slots_bases = _select_bases(bases, requests)
     overrides = {
         (request.weight, request.italic): dict(request.donor_weights)
         for request in requests
     }
-    return tuple(
-        MatrixSlot(
+    available = {(face.info.weight, face.info.italic): face for face in bases}
+    slots: list[MatrixSlot] = []
+    for weight, italic in keys:
+        base = available.get((weight, italic))
+        borrowed = None
+        if base is None:
+            container, _ = _nearest_face(bases, weight, italic)
+            base = _borrowed_container(container, weight)
+            borrowed = container.info.weight
+        slots.append(MatrixSlot(
             base=base,
             donors=tuple(
-                _match_donor(
-                    pool,
-                    base.info.weight,
-                    base.info.italic,
-                    overrides.get((base.info.weight, base.info.italic), {}),
-                )
+                _match_donor(pool, weight, italic, overrides.get((weight, italic), {}))
                 for pool in pools.values()
             ),
-        )
-        for base in slots_bases
-    )
+            borrowed_base=borrowed,
+        ))
+    return tuple(slots)
 
 
-def _union_matrix(
-    bases: Sequence[LoadedFace], pools: Mapping[str, DonorPool]
-) -> tuple[MatrixSlot, ...]:
-    """The default matrix: the union of both sides' weights (r26).
+def preview_slot_index(slots: Sequence[tuple[int, bool]], requested: int = 400) -> int:
+    """Choose the same text face in the workspace and the finished collection."""
+    def rank(index: int) -> tuple[bool, bool, int, int]:
+        weight, italic = slots[index]
+        # Headings try heavier faces before falling back to a lighter one.
+        return (italic, requested > 500 and weight < requested, abs(weight - requested), weight)
 
-    Base faces keep their own slots exactly as before; every donor-only
-    (weight, style) — no base face there, and a style the base carries
-    somewhere (the ADR-0006 italic rule) — becomes a slot whose
-    container is a private copy of the nearest base face at that style,
-    restamped with the slot's weight identity. Donors match the union
-    slot like any other: nearest weight, style preference first.
+    return min(range(len(slots)), key=rank)
+
+
+def matrix_keys(
+    bases: Sequence[FaceInfo],
+    donors: Sequence[FaceInfo],
+    *,
+    union: bool,
+    donor_only: bool,
+) -> list[tuple[int, bool]]:
+    """The output slots for a family pick, shared by preview and build.
+
+    Preserve base order, append donor additions in weight order, and
+    borrow only styles that the base can supply (ADR-0006).
     """
-    slots = [
-        MatrixSlot(
-            base=base,
-            donors=tuple(
-                _match_donor(pool, base.info.weight, base.info.italic, {})
-                for pool in pools.values()
-            ),
-        )
-        for base in bases
-    ]
-    base_slots = {(base.info.weight, base.info.italic) for base in bases}
-    base_styles = {italic for _, italic in base_slots}
-    additions: dict[tuple[int, bool], MatrixSlot] = {}
-    for pool in pools.values():
-        for face in pool.faces:
-            key = (face.info.weight, face.info.italic)
-            if key in base_slots or key in additions:
-                continue
-            if face.info.italic not in base_styles:
-                continue  # a base without the style has no slot to borrow for
-            additions[key] = _borrowed_slot(bases, pools, *key)
-    return tuple(slots + [additions[key] for key in sorted(additions)])
-
-
-def _borrowed_slot(
-    bases: Sequence[LoadedFace],
-    pools: Mapping[str, DonorPool],
-    weight: int,
-    italic: bool,
-) -> MatrixSlot:
-    """One donor-only union slot: nearest-base container, donor matches."""
-    container = _nearest_base(bases, weight, italic)
-    return MatrixSlot(
-        base=_borrowed_container(container, weight),
-        donors=tuple(
-            _match_donor(pool, weight, italic, {}) for pool in pools.values()
-        ),
-        borrowed_base=container.info.weight,
-    )
-
-
-def _nearest_base(
-    bases: Sequence[LoadedFace], weight: int, italic: bool
-) -> LoadedFace:
-    """The base face a donor-only slot borrows: nearest weight, same
-    style (the gate in :func:`_union_matrix` guarantees the style
-    exists), a tie preferring the lighter face."""
-    same_style = [base for base in bases if base.info.italic == italic]
-    return min(
-        same_style, key=lambda base: (abs(base.info.weight - weight), base.info.weight)
-    )
+    keys = [(face.weight, face.italic) for face in bases]
+    if not union:
+        return keys
+    styles = {face.italic for face in bases}
+    additions = {(face.weight, face.italic) for face in donors if face.italic in styles}
+    keys.extend(sorted(additions.difference(keys)))
+    if donor_only:
+        wanted = {face.weight for face in donors}
+        keys = [key for key in keys if key[0] in wanted]
+        # A donor offering only the opposite style can still supply ink.
+        missing = wanted.difference(weight for weight, _ in keys)
+        keys.extend((weight, False not in styles) for weight in sorted(missing))
+    return keys
 
 
 def _borrowed_container(container: LoadedFace, weight: int) -> LoadedFace:
@@ -302,17 +275,15 @@ def _nearest_face(
     not exist (the upright-for-italic terminal convention, symmetric so
     an italic-only family still contributes).
     """
-    same_style = [face for face in faces if face.info.italic == italic]
-    fallback = not same_style
-    pool = same_style or [face for face in faces if not face.info.italic] or list(
-        faces
-    )
-    # Nearest by |usWeightClass - target|; an exact tie prefers the
-    # lighter face (the key states it — no reliance on pool order).
-    face = min(
-        pool, key=lambda face: (abs(face.info.weight - weight), face.info.weight)
-    )
-    return face, fallback
+    info = nearest_info([face.info for face in faces], weight, italic)
+    return next(face for face in faces if face.info is info), info.italic != italic
+
+
+def nearest_info(faces: Sequence[FaceInfo], weight: int, italic: bool) -> FaceInfo:
+    """Match style first, then nearest weight, preferring lighter ties."""
+    return min(faces, key=lambda face: (
+        face.italic != italic, abs(face.weight - weight), face.weight,
+    ))
 
 
 def _exact_face(

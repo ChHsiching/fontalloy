@@ -1,6 +1,6 @@
 import { store } from "../state";
 import { synthStore } from "../service/state";
-import { synthesize, synthesizeReady } from "../service/synthesize";
+import { synthesize } from "../service/synthesize";
 import { mountTopBar, type TopBar } from "../kit/topBar";
 import { icon } from "../kit/icons";
 import { applyStoredThemePreference } from "../kit/theme";
@@ -31,7 +31,7 @@ function disabledReason(): string | null {
   if (service.status === "none") {
     return (
       "未连接本地合成服务 fontalloy serve。桌面版会随应用自动启动服务；" +
-      "当前环境未提供服务地址，无法进行合成。可继续加载字体并浏览字符映射。"
+      "连接后即可加载和合成字体。"
     );
   }
   if (service.status === "connecting") {
@@ -41,13 +41,13 @@ function disabledReason(): string | null {
     // The desktop shell's own service never came up — an explicit
     // branch (the fall-through would return null with both picks made,
     // leaving a clickable action over a dead client).
-    return `${service.error ?? "字体服务未能启动"}。合成功能需要服务运行；字体加载与字符映射不受影响。`;
+    return service.error ?? "字体服务未能启动，请重新打开应用。";
   }
   if (service.status === "unavailable") {
     return (
       "本地合成服务不可用" +
       (service.error ? `——${service.error}` : "") +
-      "。合成功能需要服务运行；字体加载与字符映射不受影响。"
+      "。连接字体服务后即可加载和合成字体。"
     );
   }
   if (selected.en === null || selected.cjk === null) {
@@ -86,7 +86,7 @@ export function mountTopbar(root: HTMLElement): TopBar {
     onSynthesize: () => {
       const reason = disabledReason();
       if (reason !== null) {
-        notice.querySelector<HTMLElement>(".notice-text")!.textContent = reason;
+        noticeText.textContent = reason;
         notice.hidden = false;
         // Without a service the flow offers the CLI alternative (the
         // absorbed #22 builder): copy-CLI command + recipe YAML
@@ -131,6 +131,7 @@ export function mountTopbar(root: HTMLElement): TopBar {
     <button class="notice-close" aria-label="关闭" type="button">${icon("close")}</button>
     <span class="notice-text"></span>
   `;
+  const noticeText = notice.querySelector<HTMLElement>(".notice-text")!;
   document.body.appendChild(notice);
   notice
     .querySelector<HTMLButtonElement>(".notice-close")!
@@ -154,8 +155,11 @@ export function mountTopbar(root: HTMLElement): TopBar {
       return font ? variantDisplayName(font) : "";
     };
     topBar.setPair(label(selected.en), label(selected.cjk));
-    // The service state and the pick pair both feed the enablement.
-    synthesizeEl.setAttribute("aria-disabled", String(!synthesizeReady()));
+    // Keep the explanation clickable until the pair and service are ready.
+    const reason = disabledReason();
+    synthesizeEl.setAttribute("aria-disabled", String(reason !== null));
+    synthesizeEl.classList.toggle("pri", reason === null);
+    if (!notice.hidden && noticeText.textContent !== reason) notice.hidden = true;
   };
   store.subscribe(render);
   synthStore.subscribe(render);

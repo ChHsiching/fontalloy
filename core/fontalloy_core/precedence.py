@@ -38,6 +38,7 @@ preset data lands.
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 from collections.abc import Callable, Iterable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass
 
@@ -119,7 +120,12 @@ class PrecedenceRule:
             return codepoint == self.codepoint
         if self.granularity == RANGE:
             return self.span[0] <= codepoint <= self.span[1]  # type: ignore[index]
-        return any(start <= codepoint <= end for start, end in named_sets[self.set_name])  # type: ignore[index]
+        # Presets and parsed custom sets are sorted and disjoint. Only
+        # the last interval starting at or below this scalar can match.
+        assert self.set_name is not None
+        intervals = named_sets[self.set_name]
+        index = bisect_right(intervals, (codepoint, MAX_CODEPOINT)) - 1
+        return index >= 0 and codepoint <= intervals[index][1]
 
     def declared_intervals(
         self, named_sets: Mapping[str, Sequence[Interval]]

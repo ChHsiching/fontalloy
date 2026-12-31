@@ -20,6 +20,11 @@ export default defineConfig({
   root: __dirname,
   clearScreen: false,
   base: "./",
+  // Shared modules live under gui/src. Resolve their guarded desktop
+  // imports from this target even when only web/ has been installed.
+  resolve: {
+    dedupe: ["@tauri-apps/api"],
+  },
   define: {
     "import.meta.env.VITE_WEB_CATALOG": '"1"',
   },

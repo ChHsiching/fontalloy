@@ -22,7 +22,9 @@ web/    pure static site (github.io / vercel), shares its frontend components wi
 - The GUI's end state is Tauri (the user asked for the best result); a serve-plus-browser loop may validate the core API first.
 - CLI installs via pipx / brew / scoop.
 
-## Catalog runtime contract (owner rulings, 2026-11 acceptance)
+## Catalog runtime contract
+
+- **Download source** (ADR-0012). The service downloads from the pinned upstream GitHub URLs. The manifest and generated index ship with the service. FontAlloy does not host the font archives.
 
 - **First run offers the scope choice**: 「下载全部字体」 (full download, real size stated, per-family progress) or 「按需下载」/skip — nothing downloads up front, the listing is identical via the bundled preview pack, a family's bytes arrive on first pick with inline progress, and local-file users never download. The choice is remembered, changeable in settings, never re-nagged (ADR-0010).
 - **The second launch is immediate**: the completion-marker ledger is trusted, verification happens at use time and in the background, never as a gate between the user and the app (ADR-0011).
@@ -43,6 +45,12 @@ Everything is a precedence rule: a codepoint range mapped to an ordered font lis
 
 The preview grid is the GUI/WebApp's core interaction: one cell per codepoint rendering the effective result; click a cell or type a codepoint to set precedence. The preview always renders the effective result — however complex the rules, it never lies.
 
+Small preview subsets retain the reference outlines used by FreeType's automatic hinter. Otherwise the same glyph can change weight or position when a different page supplies the surrounding characters. The workspace requests `context=autohint` and limits each CSS font face to its visible winners with `unicode-range`. Plain subset requests keep their exact character list. These references do not change the build, coverage or precedence. See the [script reference glyphs](https://github.com/freetype/freetype/blob/VER-2-14-3/src/autofit/afscript.h) and [alignment zone data](https://github.com/freetype/freetype/blob/VER-2-14-3/src/autofit/afblue.dat).
+
+A paired variable TrueType face uses its default static outlines. The preview marks overlapping contours and components as the exported instance does. Otherwise the same outline can receive different grayscale coverage. Base previews keep the selected face's hinting and layout after subsetting. Donor previews use the base's raster settings and mark only the visible graft, so opening a page never instantiates the full variable CJK font.
+
+Scene previews resolve every codepoint against the same table. They shape compatible characters together to avoid rounding each advance separately. Ordinary fills can use a base-first font stack. When a rule overrides a glyph, the base has placeholders, or a different donor weight or style is required, custom text puts the selected donor face first and limits it to its winning codepoints. An explicit advance box remains one character wide. The wrap tests compare both the pair and the reopened output with a plain text node rendered from the saved font.
+
 Language preset data: bundle fontconfig's fc-lang `.orth` files (permissive license) — zh_cn 6,765 / zh_tw 13,063 / ja 2,314 / ko 2,442 / zh_hk 1,083 codepoints, plus the rest of fc-lang (any language with a well-defined codepoint set is selectable). zh_hk (and zh_mo, whose file includes zh_hk's) is a supplementary set that presupposes Traditional Chinese, so its preset presents zh_tw plus the supplement, with the supplement as its own toggleable sub-block; the raw fc-lang set stays selectable alongside. Language charsets are a coverage question, not a partition (zh_cn and ja overlap by 1,391 codepoints, measured from the bundled fc-lang data). Region-specific donors (MapleMono-CN, Source Han SC) already carry the correct default variants — no `locl` handling needed.
 
 ## Merge pipeline (core, seven stages)
@@ -51,9 +59,10 @@ Language preset data: bundle fontconfig's fc-lang `.orth` files (permissive lice
 2. **Resolve rules**: precedence rules expand to codepoint level, producing the effective table ("which glyph from which font, per codepoint") plus a conflict/fill report.
 3. **Subset donors**: extract the needed glyphs from each donor per the effective table (fontTools subset).
 4. **Normalize** (transform only, never reshape — ADR-0003):
-   - **Plain is the default (round 26, owner ruling)**: direct combination — the donor's glyphs land verbatim (unit conversion aside) and keep the donor's own advances. The preview renders the source fonts as they are, so WYSIWYG holds by construction. The harmonization schools below are opt-in recipe/interface knobs.
+   - **Plain is the default (round 26, owner ruling)**. Direct combination preserves the donor's outlines and advances apart from unit conversion. The harmonization schools below are opt-in.
+   - The paired preview uses the same small-size rendering policy as the graft. When needed a quota-limited worker prepares a temporary donor face without donor layout tables, glyph instructions or bitmap strikes and uses the selected base's pixel rounding (`head.flags` bit 3), smoothing (`gasp`) and TrueType size program (`prep` with its functions and control values). Each requested weight uses its own base face. For CFF sources and optional alignment modes the worker prepares only the current page or scene. It scales the outlines in the output em before rasterization so small text keeps the same pixel size as the saved font. If loading that preview fails, the workspace warns the user and applies the planned scale to the original face. Opening a font alone always uses the original face.
    - Unify upem: scale the donor by s₀ = U/u (always, plain included — unit conversion, not shaping).
-   - Harmonization schools (opt-in since round 26): scale by k = min(school term, 0.95·(typoAsc + |typoDesc|)/H_ink) — the **auto** school: the grid term 2A/U capped by the optical term 1.23·cap/H_ink, so the Han ink stays inside the Noto-school zone (≈1.05–1.3× the Latin cap height; Noto Sans SC's own pairing measures 906/733 = 1.236). The bare grid school (CJK ink fills the em the 2-cell advance bought — the Maple Mono CN / Sarasa convention) and the bare optical school (Han ink pinned at the ratio). The interface's 直接组合（不调整） is plain (default), 自动对齐 is auto, 底边一样高 is grid, 缩小一点更匀称 is optical.
+   - Harmonization schools (opt-in since round 26): scale by k = min(school term, 0.95·(typoAsc + |typoDesc|)/H_ink) — the **auto** school: the grid term 2A/U capped by the optical term 1.23·cap/H_ink, so the Han ink stays inside the Noto-school zone (≈1.05–1.3× the Latin cap height; Noto Sans SC's own pairing measures 906/733 = 1.236). The bare grid school (CJK ink fills the em the 2-cell advance bought — the Maple Mono CN / Sarasa convention) and the bare optical school (Han ink pinned at the ratio). The interface's 直接组合（不调整） is plain (default), 自动对齐 is auto, 按英文字符宽度缩放 is grid, 按中英文字形高度缩放 is optical.
    - Measure the Han ink height over the U+4E00–9FFF common characters (a percentile, never the header extremes).
    - Zero vertical displacement: one shared baseline; the CJK em box sits at [−0.12em, +0.88em] by convention; no top alignment.
    - Line height fully inherits the base font (hhea/typo untouched); only usWinAscent/Descent grow, to prevent clipping.
@@ -65,9 +74,17 @@ Language preset data: bundle fontconfig's fc-lang `.orth` files (permissive lice
 
 Measured anchor — JetBrains Mono × Noto/Source Han (both 1000 upem): A = 600, k = 0.9988 (the auto school's optical term; the grid term 1.2 would put the ink at 1.48× the cap height), Han ink spans [−68, +830] = 1.23× the cap height, entirely inside the base font's existing metrics; zero table changes. The same measurement on JetBrains Mono × LXGW WenKai Mono (round 20's verdict pair): grid 1.515× (the reported "CJK visibly taller" defect) → auto 1.230×.
 
+### Large character sets
+
+One output face can hold at most 65,535 glyphs, including the missing-glyph slot, composite parts and unencoded variants. The limit comes from [OpenType maxp.numGlyphs](https://learn.microsoft.com/en-us/typography/opentype/spec/maxp). It applies to each weight in a collection independently.
+
+After resolving the winners and counting donor components, the graft preserves the complete base whenever it fits. On overflow it shares identical unencoded TrueType components with matching instructions and metrics. It uses [fontTools subsetting](https://fonttools.readthedocs.io/en/latest/subset/) to retain the winning base glyphs and their layout and component dependencies. If keeping every feature still exceeds the budget, it can omit optional style sets, character variants and alternate selectors. Required substitutions, default shaping, positioning, hinting, advances and all winning characters remain. The report records omitted feature tags per output slot. If those required glyphs still cannot fit, the build fails before replacing an existing file.
+
 ## Weight and style mapping
 
 The default matrix keeps both sides' weights (round 26): its slots are the union of the base's and the donors' (weight, style) slots, confined to the styles the base carries — a base without an italic never gains one. A donor-only slot borrows the nearest base face for its base-side contribution (a tie prefers the lighter face), stated in the borrow table next to the donor borrows; only the slot's identity records (weight class, style bits, subfamily names) state the union weight — the outlines stay the borrowed face's and the donor's own. An explicit `weights` selection — or a base face pin — replaces the union. Donors match nearest by default (by OS/2 usWeightClass), and every borrow is stated explicitly — in the interface and the build report. A recipe may rewrite the mapping per weight. When the base font has no italic, CJK falls back to upright (the terminal convention). Interpolation and synthesis stay out: they violate transform-only.
+
+When a selected family contains several widths in the same weight and style, the preview and build use the same face. Consistent style flags take priority, followed by the width closest to normal, a Regular subfamily, then stable source order. A width name such as Condensed can identify a narrower cut even when a font reports normal width. A collection member is identified by its file and face index. In the build status, `font.preview_index` identifies the output slot for the default text preview, even when multiple slots borrow the same base face. Saving a copy of that slot from the report leaves the single build artifact intact.
 
 ## Output naming
 

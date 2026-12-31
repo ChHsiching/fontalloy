@@ -259,7 +259,7 @@ function cjkName(): string {
 const langHost = section("文字范围");
 const hint = document.createElement("div");
 hint.className = "hint2";
-hint.textContent = "勾选的文字由中文字体提供，并入成品";
+hint.textContent = "默认保留英文字体已有的字形，中文补缺";
 langHost.appendChild(hint);
 
 const langChips = mountLangChips(langHost, {
@@ -431,7 +431,7 @@ previewInput.placeholder = "自定义预览文字";
 previewInput.setAttribute("aria-label", "自定义预览文字");
 previewInput.dataset.role = "preview-text";
 previewInput.addEventListener("input", () => {
-  state.customPreview = previewInput.value.trim();
+  state.customPreview = previewInput.value;
   if (state.mode === "scene") renderScenes(false);
 });
 modeBar.appendChild(previewInput);
@@ -464,7 +464,7 @@ function locate(ch: string): void {
   state.page = Math.floor(block.chars.indexOf(ch) / PAGE_SIZE);
   setMode("grid");
   renderGridArea();
-  window.setTimeout(() => {
+  window.requestAnimationFrame(() => {
     const cell = grid.cellAt(ch);
     if (cell) {
       cell.style.outline = "2px solid var(--ac)";
@@ -473,7 +473,7 @@ function locate(ch: string): void {
         cell.style.outline = "";
       }, 2000);
     }
-  }, 60);
+  });
 }
 
 /* ---------- content: grid view ---------- */

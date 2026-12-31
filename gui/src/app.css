@@ -14,7 +14,32 @@
  */
 
 body {
+  --workspace-rail-width: 260px;
   overflow: hidden;
+}
+
+/* Keep action cards and their hover pause clear of the settings rail.
+   The build panel occupies the opposite corner. */
+body > .kit-msgs {
+  left: min(calc(var(--workspace-rail-width) + 14px), max(14px, 100vw - 374px));
+}
+
+/* A search result needs a clear cell, even in the smallest window
+   with four imports still on screen. Reserve the right corner for
+   an active build and keep the cards clear of the settings rail. */
+body:has(.kit-gw[data-cursor-side]):not(:has([data-kit-dock]:not([hidden]))) > .kit-msgs {
+  max-width: max(280px, calc((100vw - var(--workspace-rail-width)) / 2 - 48px));
+}
+
+body:has(.kit-gw[data-cursor-side="left"]):not(:has([data-kit-dock]:not([hidden]))) > .kit-msgs {
+  left: auto;
+  right: 14px;
+}
+
+@media (max-width: 1060px) {
+  body:has(.build-panel:not([hidden])) > .kit-msgs {
+    left: 14px;
+  }
 }
 
 #app {
@@ -50,7 +75,7 @@ body {
 
 .workspace-rail {
   flex: none;
-  width: 260px;
+  width: var(--workspace-rail-width);
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -820,11 +845,10 @@ body {
   );
 }
 
-/* The panel's ?-popovers (mounted on <body> by the kit) stack ABOVE
-   their own panel — the popups would otherwise paint under the panel's
-   z-index 880. Stays below the app notices (900) and the first-run
-   catalog screen (950). */
-.build-help-pop {
+/* The task panel can grow after a popover opens. Keep body-mounted
+   details usable even when space is tight, below the app notices (900)
+   and the first-run catalog screen (950). */
+body > .kit-pop {
   z-index: 890;
 }
 
@@ -1120,7 +1144,8 @@ body {
   color: var(--ink2);
 }
 
-.build-saved[hidden] {
+.build-saved[hidden],
+.build-saved-path[hidden] {
   display: none;
 }
 
@@ -1161,6 +1186,34 @@ body {
 
 .build-saveas[hidden] {
   display: none;
+}
+
+.report-face-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 6px 0 2px;
+}
+
+.report-face-controls .kit-cselw {
+  flex: 1 1 105px;
+  min-width: 0;
+}
+
+.report-face-controls .build-saveas {
+  min-height: 28px;
+}
+
+.report-face-controls button:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+
+[data-build-face-notice] {
+  color: var(--ink2);
+  overflow-wrap: anywhere;
+  user-select: text;
 }
 
 /* Round 12: the plain notice beside the saved line (the 另存为
@@ -1394,6 +1447,11 @@ body {
 
 .report-mtable td.is-none {
   color: var(--ink3);
+}
+
+.report-weights td {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
 }
 
 /* The report disclosure (round 10): a settled row stays calm — the

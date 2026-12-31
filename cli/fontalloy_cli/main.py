@@ -99,16 +99,16 @@ def build(
 ) -> None:
     """Build a merged font from a recipe.
 
-    Donor glyphs graft into the base font per the recipe's precedence
-    rules, the output identity is rewritten (name table and OS/2, the
-    fixed brand default `ChHsich` unless the recipe overrides
-    `output.family`), and the requested weight/style matrix (the base
-    file's faces by default, a recipe `weights` selection otherwise)
-    emits one merged face per slot with donors matched at the nearest
-    weight. Every build emits a verification report with codepoint
-    coverage, the weight borrow table, and the metric comparison —
-    printed here in the terminal form, written beside the font as the
-    machine-readable JSON plus the rendered HTML.
+    The base keeps its glyphs unless a rule gives a donor priority.
+    Plain merging preserves donor advances after unit conversion.
+    Set `output.family` to change the default family name ChHsich.
+
+    By default, combine weights from both sides within the styles
+    available in the base. Use --format ttc for multiple faces, or
+    limit the recipe to one slot for TTF or WOFF2.
+
+    The terminal summary and the JSON and HTML reports beside the
+    output show coverage, borrowed weights and metric changes.
     """
     try:
         result = fontalloy_core.build(
@@ -168,7 +168,7 @@ def serve(
             "(default: assets/fonts.manifest.json in the working directory; "
             "a missing manifest means an empty catalog).",
         ),
-    ] = Path("assets") / "fonts.manifest.json",
+    ] = None,
     font_dir: Annotated[
         Optional[list[Path]],
         typer.Option(
@@ -240,9 +240,8 @@ def serve(
         typer.Option(
             "--catalog-dir",
             help="Cache directory the catalog sync fills with verified "
-            "family archives and extracted faces (the app's font "
-            "directory). Together with --catalog-release-origin it "
-            "activates the sync.",
+            "sources and extracted faces. Use with --upstream-catalog, "
+            "--bundled-catalog or a custom --catalog-release-origin.",
         ),
     ] = None,
     catalog_manifest_origin: Annotated[
@@ -258,6 +257,18 @@ def serve(
             "holds for the desktop client's split layout (ticket #43).",
         ),
     ] = None,
+    bundled_catalog: Annotated[
+        bool,
+        typer.Option("--bundled-catalog", help="Use the sidecar's offline catalog metadata."),
+    ] = False,
+    upstream_catalog: Annotated[
+        bool,
+        typer.Option(
+            "--upstream-catalog",
+            help="Sync directly from the pinned manifest URLs. Requires --catalog-dir "
+            "and the matching catalog-index.json next to the manifest.",
+        ),
+    ] = False,
     catalog_scope: Annotated[
         str,
         typer.Option(
@@ -286,6 +297,18 @@ def serve(
     shutdown on SIGINT/SIGTERM (Ctrl-Break on Windows) removes every
     temporary artifact.
     """
+    if upstream_catalog and (catalog_release_origin or catalog_manifest_origin or not catalog_dir):
+        raise typer.BadParameter(
+            "--upstream-catalog requires --catalog-dir without an explicit catalog origin"
+        )
+    if bundled_catalog:
+        if manifest is not None:
+            raise typer.BadParameter("--manifest and --bundled-catalog are mutually exclusive")
+        manifest = Path(fontalloy_core.__file__).parent / "desktop" / "fonts.manifest.json"
+        if not manifest.is_file():
+            raise typer.BadParameter("this binary has no bundled catalog")
+    elif manifest is None:
+        manifest = Path("assets") / "fonts.manifest.json"
     options = fontalloy_core.ServeOptions(
         port=port,
         allow_origins=tuple(allow_origin or ()),
@@ -302,6 +325,10 @@ def serve(
         catalog_dir=catalog_dir,
         catalog_manifest_origin=catalog_manifest_origin,
         catalog_scope=catalog_scope,
+        upstream_catalog=upstream_catalog or (
+            bundled_catalog and catalog_dir is not None
+            and not catalog_release_origin and not catalog_manifest_origin
+        ),
     )
     try:
         fontalloy_core.run_serve(options)

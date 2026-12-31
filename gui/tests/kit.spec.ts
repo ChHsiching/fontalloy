@@ -164,7 +164,7 @@ test.describe("kit demo page", () => {
   test("AppSelect keyboard: arrows open, move, and commit", async ({ page }) => {
     const select = page.locator('[data-role="select-baseline"] .kit-csel');
     // Round 26 made plain merge the default, so the baseline list runs
-    // [直接组合，不调整·默认, 自动对齐, 底边一样高, 缩小一点]; the
+    // [直接组合，不调整·默认, 自动对齐, 按英文字符宽度缩放, 按中英文字形高度缩放]; the
     // keyboard walk pins the CURRENT default-first order.
     await expect(select).toHaveText("直接组合，不调整 默认");
     await select.focus();
@@ -362,6 +362,14 @@ test.describe("kit demo page", () => {
     await expect(maple.locator(".kit-chk")).toBeVisible();
     const unselected = rows.filter({ hasText: "Noto Sans SC" });
     await expect(unselected).toHaveAttribute("aria-pressed", "false");
+    const unchanged = rows.filter({ hasText: "LXGW WenKai" });
+    const original = await unchanged.elementHandle();
+    await pointerClick(page, unselected);
+    await expect(popup).toBeHidden();
+    await pointerClick(page, page.locator('[data-role="picker-cjk"] .kit-hd'));
+    await expect(unselected).toHaveAttribute("aria-pressed", "true");
+    await expect(maple.locator(".kit-chk")).toHaveCount(0);
+    expect(await unchanged.evaluate((row, first) => row === first, original)).toBe(true);
   });
 
   test("picker search filters rows; the popup node survives the re-render", async ({
@@ -666,6 +674,9 @@ test.describe("kit demo page", () => {
     await input.fill("你好世界 fontalloy");
     const doc = page.locator(".kit-sc").nth(2).locator(".kit-doc");
     await expect(doc).toContainText("你好世界 fontalloy");
+    const padded = "  A    中文  ";
+    await input.fill(padded);
+    expect(await doc.textContent()).toBe(padded);
     // Entrance replay gated: the wrap carries no-in after the first render.
     expect(
       await page.locator(".kit-scene-wrap").evaluate((el) =>
@@ -870,11 +881,19 @@ test.describe("kit demo page", () => {
     await goto.fill("永");
     await goto.press("Enter");
     await expect(page.locator(".kit-toolrow")).toContainText("汉字区");
-    await page.waitForTimeout(120);
-    const outlined = await page.evaluate(() => {
-      const cells = [...document.querySelectorAll<HTMLElement>(".kit-cell")];
-      return cells.filter((c) => c.style.outline !== "").length;
-    });
-    expect(outlined).toBe(1);
+    // The demo scrolls and outlines the cell asynchronously. Check the
+    // actual target and visible ink, even if a frame takes longer to paint.
+    const outlined = page.locator(".kit-cell[style*='outline']");
+    await expect(outlined).toHaveCount(1);
+    await expect(outlined).toHaveAttribute("data-ch", "永");
+    await expect(outlined).toHaveCSS("outline-style", "solid");
+    await expect(outlined.locator(".ch")).toBeInViewport();
+    // A deferred row can move after the flash. Verify the resting position
+    // before pointerClick has an opportunity to scroll the cell back.
+    await expect(outlined).toHaveCount(0);
+    const cell = page.locator(".kit-cell[data-ch='永']");
+    await expect(cell).toBeInViewport({ ratio: 0.98 });
+    await pointerClick(page, cell);
+    await expect(page.locator('[data-char-popup] [data-role="char-code"]')).toHaveText("U+6C38");
   });
 });

@@ -1,7 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
-import { mkdtemp, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { resolve } from "node:path";
+import { readFile, writeFile } from "node:fs/promises";
 import { generateFonts, startServeFixture, type ServeFixture } from "./serve";
 import {
   assertNoJsErrors,
@@ -74,18 +72,8 @@ test.describe("scene previews and synthesis settings", () => {
     // Round 4: a successful local load CLOSES the picker (prototype
     // parity — the closed card shows the new pick).
     await expect(popup).toBeHidden();
-    // The load outcome also posts a 已加载本地字体 corner card that
-    // lives for its 6s countdown — and hovers PAUSE that countdown,
-    // so a test driving the bottom-left band (the 合成设置 selects
-    // and their option lists) can keep the cards alive indefinitely
-    // and click a card instead of an option (the CI saw exactly that
-    // at the cjkWidth option). Wait the card out here — the mouse is
-    // still away from the corner at this point, so the countdown
-    // actually runs — and the settings interactions that follow never
-    // race it. (Clicking the × instead fights the card's enter/leave
-    // animation lifecycle: Playwright's stability check can chase the
-    // leaving card's transition forever.)
-    await expect(page.locator(".kit-msg")).toHaveCount(0, { timeout: 8_000 });
+    // Interact immediately. A successful import must leave the settings accessible.
+    await waitForFontsReady(page);
   }
 
   /** Open the page pointed at the fixture serve, with both fonts picked. */
@@ -147,7 +135,7 @@ test.describe("scene previews and synthesis settings", () => {
     return page.evaluate(
       ([sceneId, target]) => {
         const span = document.querySelector(
-          `.kit-sc[data-scene="${sceneId}"] span[data-cp="${target}"]`,
+          `.kit-sc[data-scene="${sceneId}"] span[data-cp~="${target}"]`,
         );
         if (!span) return "";
         return getComputedStyle(span).fontFamily.split(",")[0]!.trim();
@@ -182,14 +170,14 @@ test.describe("scene previews and synthesis settings", () => {
     // Effective rendering: Latin resolves to the base, CJK to the donor.
     expect(
       await page
-        .locator(".kit-sc[data-scene='terminal'] span[data-cp='U+0052']")
+        .locator(".kit-sc[data-scene='terminal'] span[data-cp~='U+0052']")
         .first()
         .getAttribute("data-winner"),
     ).toBe("base");
     expect(await sceneCharFamily(page, "terminal", "U+0052")).toBe("AlloyBase");
     expect(
       await page
-        .locator(".kit-sc[data-scene='terminal'] span[data-cp='U+4E2D']")
+        .locator(".kit-sc[data-scene='terminal'] span[data-cp~='U+4E2D']")
         .first()
         .getAttribute("data-winner"),
     ).toBe("donor-0");
@@ -203,7 +191,7 @@ test.describe("scene previews and synthesis settings", () => {
     expect(codeText).toContain("中文字体补齐汉字与标点");
     expect(
       await page
-        .locator(".kit-sc[data-scene='code'] span[data-cp='U+4E2D']")
+        .locator(".kit-sc[data-scene='code'] span[data-cp~='U+4E2D']")
         .first()
         .getAttribute("data-winner"),
     ).toBe("donor-0");
@@ -216,7 +204,7 @@ test.describe("scene previews and synthesis settings", () => {
     expect(docText).toContain("英文字母、数字和连字符");
     expect(
       await page
-        .locator(".kit-sc[data-scene='document'] span[data-cp='U+0043']")
+        .locator(".kit-sc[data-scene='document'] span[data-cp~='U+0043']")
         .first()
         .getAttribute("data-winner"),
     ).toBe("base");
@@ -239,12 +227,60 @@ test.describe("scene previews and synthesis settings", () => {
     // Type preview text whose codepoints the fixtures cover.
     const preview = page.locator("[data-role='preview-text']");
     await preview.fill("一 A 中");
+    const card = page.locator(".kit-sc[data-scene='document']");
+    await expect(card.locator(".kit-doc")).toBeInViewport();
     await expect(
-      page.locator(".kit-sc[data-scene='document'] span[data-cp='U+4E00']").first(),
+      page.locator(".kit-sc[data-scene='document'] span[data-cp~='U+4E00']").first(),
     ).toHaveAttribute("data-winner", "donor-0");
     await expect(
-      page.locator(".kit-sc[data-scene='document'] span[data-cp='U+0041']").first(),
+      page.locator(".kit-sc[data-scene='document'] span[data-cp~='U+0041']").first(),
     ).toHaveAttribute("data-winner", "base");
+    await preview.fill("AΩ");
+    await expect(card.locator('[data-cp~="U+03A9"]')).toHaveAttribute("data-fallback", "true");
+    await expect(card.locator("[data-fallback-note]")).toBeVisible();
+    await preview.fill("A");
+    await expect(card.locator("[data-fallback-note]")).toHaveCount(0);
+    await preview.clear();
+    await expect(page.locator(".kit-sc[data-scene='terminal']")).toBeInViewport();
+  });
+
+  test("custom text keeps the measured spaces and wraps long words in both views", async ({ page }) => {
+    await openWithFonts(page, makeLocalFixtures());
+    await gotoSceneMode(page);
+    const preview = page.locator("[data-role='preview-text']");
+    const card = page.locator(".kit-sc[data-scene='document']");
+    const spaces = " ".repeat(16);
+    const sample = `A${spaces}B中 ${"C".repeat(320)}`;
+    await preview.fill(sample);
+    await expect(card.locator("[data-cp~='U+4E2D'][data-winner~='donor-0']")).toBeVisible();
+
+    // textContent preserves all spaces even when the browser paints just one.
+    // Measure their actual advance at each surface's own font size.
+    for (const view of [card, page.locator(".kit-zf")]) {
+      if (view !== card) await pointerClick(page, card.locator(".kit-zb"));
+      const line = view.locator(".kit-doc p");
+      await expect(line).toBeVisible();
+      expect(await line.textContent()).toBe(sample);
+      const widths = await line.evaluate(async (p, spaces) => {
+        await document.fonts.ready;
+        const walker = document.createTreeWalker(p, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          const start = node.textContent!.indexOf(spaces);
+          if (start < 0) continue;
+          const range = document.createRange();
+          range.setStart(node, start);
+          const width = (count: number) => {
+            range.setEnd(node, start + count);
+            return range.getBoundingClientRect().width;
+          };
+          return { one: width(1), all: width(spaces.length), overflow: p.scrollWidth - p.clientWidth };
+        }
+        throw new Error("Missing space run");
+      }, spaces);
+      expect(widths.one).toBeGreaterThan(0);
+      expect(widths.all).toBeCloseTo(widths.one * spaces.length, 0);
+      expect(widths.overflow).toBe(0);
+    }
   });
 
   test("scenes work without picks: samples render with a fallback stack", async ({
@@ -277,7 +313,7 @@ test.describe("scene previews and synthesis settings", () => {
     const preview = page.locator("[data-role='preview-text']");
     await preview.fill("A");
     const a = page.locator(
-      ".kit-sc[data-scene='document'] span[data-cp='U+0041']",
+      ".kit-sc[data-scene='document'] span[data-cp~='U+0041']",
     ).first();
     await expect(a).toHaveAttribute("data-winner", "base");
     await expect(a).toHaveAttribute("data-via", "default");
@@ -300,6 +336,85 @@ test.describe("scene previews and synthesis settings", () => {
     expect(await sceneCharFamily(page, "document", "U+0041")).toBe("AlloyDonor");
   });
 
+  test("scene text keeps neighboring glyphs and per-character rules when shaping a run", async ({ page }) => {
+    await openWithFonts(page, makeLocalFixtures());
+    await gotoSceneMode(page);
+    const preview = page.locator("[data-role='preview-text']");
+    const text = "BBABB中一中";
+    await preview.fill(text);
+    const line = page.locator(".kit-doc p").first();
+    const runs = line.locator("span[data-winner]");
+    await expect(runs).toHaveText([text]);
+    await expect(runs).toHaveAttribute("data-winner", "base base base base base donor-0 donor-0 donor-0");
+    await expect(runs).toHaveAttribute("data-via", "default default default default default rule-0 rule-0 rule-0");
+    await pointerClick(page, page.locator(".kit-modebar .kit-mseg button[data-value='charmap']"));
+    await addDonorCpRule(page, "0x41");
+    await addDonorCpRule(page, "0x4E00");
+    await gotoSceneMode(page);
+
+    // A and B are present in both files. Only A may displace the base.
+    // The rule for 一 changes only its provenance. Keep the line intact.
+    await expect(runs).toHaveText([text]);
+    await expect(runs).toHaveAttribute("data-winner", "base base donor-0 base base donor-0 donor-0 donor-0");
+    await expect(runs).toHaveAttribute("data-via", "default default rule-1 default default rule-0 rule-2 rule-0");
+    await expect(runs).toHaveAttribute("data-cp", "U+0042 U+0042 U+0041 U+0042 U+0042 U+4E2D U+4E00 U+4E2D");
+    const selection = await runs.evaluate(async el => {
+      const style = getComputedStyle(el);
+      const [donor, base] = style.fontFamily.split(",").map(name => name.trim());
+      const faces = async (family: string, ch: string) => {
+        const loaded = await document.fonts.load(`${style.fontWeight} 16px ${family}`, ch);
+        return loaded.map(face => face.family.replace(/"/g, ""));
+      };
+      return {
+        a: await faces(donor!, "A"),
+        b: await faces(donor!, "B"),
+        base: await faces(base!, "B"),
+        han: await faces(donor!, "中"),
+      };
+    });
+    expect(selection.a).toEqual([expect.stringMatching(/^AlloyDonor Preview /)]);
+    expect(selection.han).toEqual(selection.a);
+    expect(selection.b).toEqual([]);
+    expect(selection.base).toEqual(["AlloyBase"]);
+
+    await pointerClick(page, page.locator(".kit-modebar button[data-value='charmap']"));
+    await pointerClick(page, page.locator("[data-role='undo']"));
+    await pointerClick(page, page.locator("[data-role='undo']"));
+    await gotoSceneMode(page);
+    await expect(runs).toHaveText([text]);
+    await expect(runs).toHaveAttribute("data-winner", "base base base base base donor-0 donor-0 donor-0");
+    expect(await sceneCharFamily(page, "document", "U+0041")).toBe("AlloyBase");
+    expect(await page.evaluate((alias) => [...document.fonts].some(face =>
+      face.family.replace(/"/g, "") === alias,
+    ), selection.a[0])).toBe(false);
+  });
+
+  test("repeated mode changes release old cards and event handlers", async ({ page }) => {
+    collectJsErrors(page, jsErrors);
+    await page.goto("/");
+    await waitForFontsReady(page);
+    const cdp = await page.context().newCDPSession(page);
+    const roundTrip = async () => {
+      await gotoSceneMode(page);
+      await page.locator("[data-role='preview-text']").fill("AB");
+      await page.locator("[data-role='preview-text']").clear();
+      await pointerClick(page, page.locator(".kit-modebar button[data-value='charmap']"));
+      await expect(page.locator(".kit-cell").first()).toBeVisible();
+    };
+    const counters = async () => {
+      await cdp.send("HeapProfiler.collectGarbage");
+      return cdp.send("Memory.getDOMCounters");
+    };
+    await roundTrip();
+    const start = await counters();
+    for (let i = 0; i < 4; i++) await roundTrip();
+    const end = await counters();
+    await cdp.detach();
+    // A leaked grid alone retains over 1,000 cells and their descendants.
+    expect(end.nodes - start.nodes).toBeLessThan(1500);
+    expect(end.jsEventListeners - start.jsEventListeners).toBeLessThan(40);
+  });
+
   test("mode switches preserve the merge state (no reset)", async ({ page }) => {
     const fonts = await makeLocalFixtures();
     await openWithFonts(page, fonts);
@@ -310,7 +425,7 @@ test.describe("scene previews and synthesis settings", () => {
     // Scene and back: rules, picks, and the grid's effective result survive.
     await gotoSceneMode(page);
     await expect(
-      page.locator(".kit-sc[data-scene='terminal'] span[data-cp='U+0041']").first(),
+      page.locator(".kit-sc[data-scene='terminal'] span[data-cp~='U+0041']").first(),
     ).toHaveAttribute("data-via", "rule-1");
     await pointerClick(
       page,
@@ -331,7 +446,7 @@ test.describe("scene previews and synthesis settings", () => {
     await gotoSceneMode(page);
     await expect(page.locator(".kit-sc[data-scene='code']")).toBeVisible();
     await expect(
-      page.locator(".kit-sc[data-scene='terminal'] span[data-cp='U+0041']").first(),
+      page.locator(".kit-sc[data-scene='terminal'] span[data-cp~='U+0041']").first(),
     ).toHaveAttribute("data-via", "rule-1");
   });
 
@@ -394,10 +509,10 @@ test.describe("scene previews and synthesis settings", () => {
     const zoomSelect = fullscreen.locator("[data-role='fullscreen-theme']");
     await expect(zoomSelect).toBeVisible();
     await pointerClick(page, zoomSelect.locator(".kit-csel"));
-    await pointerClick(page, zoomSelect.locator(".kit-cso", { hasText: "Dracula" }));
+    await pointerClick(page, zoomSelect.locator('.kit-cso[data-value="nord"]'));
     await expect(fullscreen.locator(".kit-term")).toHaveAttribute(
       "data-t",
-      "dracula",
+      "nord",
     );
 
     // Prev/next swap content IN PLACE: the SAME overlay node stays
@@ -415,6 +530,7 @@ test.describe("scene previews and synthesis settings", () => {
 
     await pointerClick(page, fullscreen.locator("[data-role='fullscreen-close']"));
     await expect(fullscreen).toHaveCount(0);
+    await expect(page.locator(".kit-sc .kit-term")).toHaveAttribute("data-t", "nord");
   });
 
   /* --------------------------------------------------------------- */
@@ -476,8 +592,8 @@ test.describe("scene previews and synthesis settings", () => {
     expect(await baseline.locator(".kit-cso").allTextContents()).toEqual([
       "直接组合，不调整 默认",
       "自动对齐",
-      "中文字和英文底边一样高",
-      "中文字缩小一点更匀称",
+      "按英文字符宽度缩放",
+      "按中英文字形高度缩放",
     ]);
     await page.keyboard.press("Escape");
     await pointerClick(page, width.locator(".kit-csel"));
@@ -541,7 +657,7 @@ test.describe("scene previews and synthesis settings", () => {
     await expect(baselinePop.locator("table")).toContainText(
       "直接组合 · 默认",
     );
-    await expect(baselinePop.locator("table")).toContainText("底边一样高");
+    await expect(baselinePop.locator("table")).toContainText("按英文字符宽度缩放");
     await expect(baselinePop).toContainText(
       "选“直接组合”时，“中文字符宽度”设置不生效——宽度完全跟随中文字体本身。",
     );
@@ -605,20 +721,21 @@ test.describe("scene previews and synthesis settings", () => {
     });
     const submissions: Array<Record<string, unknown>> = [];
     const saved: string[] = [];
+    let saveNumber = 0;
     try {
       // The save stand-in (the synthesize flow saves through it).
-      const saveDir = await mkdtemp(resolve(tmpdir(), "fontalloy-save-"));
       await page.exposeFunction("__fontalloyTestSave", async (name: string, b64: string) => {
-        const target = resolve(saveDir, name);
+        const target = test.info().outputPath(`${++saveNumber}-${name}`);
         await writeFile(target, Buffer.from(b64, "base64"));
         saved.push(target);
         return target;
       });
-      await page.addInitScript(() => {
+      await page.addInitScript((url: string) => {
         const config = window as unknown as {
           __FONTALLOY_CONFIG__: Record<string, unknown>;
         };
         config.__FONTALLOY_CONFIG__ = {
+          serveUrl: url,
           saveArtifact: async (
             _name: string,
             _bytes: Uint8Array,
@@ -632,20 +749,12 @@ test.describe("scene previews and synthesis settings", () => {
               : { saved: true, path };
           },
         };
-      });
-      await page.addInitScript((url: string) => {
-        const config = window as unknown as {
-          __FONTALLOY_CONFIG__: Record<string, unknown>;
-        };
-        config.__FONTALLOY_CONFIG__ ??= {};
-        config.__FONTALLOY_CONFIG__.serveUrl = url;
       }, service.url);
-      // Capture every recipe the page POSTs (the wire the app speaks).
-      await page.route("**/builds", async (route) => {
-        if (route.request().method() === "POST") {
-          submissions.push(route.request().postDataJSON());
+
+      page.on("request", (request) => {
+        if (request.url() === service.url + "/builds" && request.method() === "POST") {
+          submissions.push(request.postDataJSON());
         }
-        await route.continue();
       });
 
       collectJsErrors(page, jsErrors);
@@ -656,59 +765,50 @@ test.describe("scene previews and synthesis settings", () => {
       const synthesize = page.locator(".topbar [data-role='synthesize']");
       await expect(synthesize).toHaveAttribute("aria-disabled", "false");
 
+      // A queued row appears before path resolution and the save probe.
+      // Wait for the real POST as well before inspecting each recipe.
+      const submit = async (count: number) => {
+        await pointerClick(page, synthesize);
+        await expect(page.locator(".build-row").nth(count - 1)).toBeVisible({ timeout: 30_000 });
+        await expect.poll(() => submissions.length, { timeout: 30_000 }).toBe(count);
+      };
+
       // Default settings: nothing but base/donors/rules — the core
       // defaults block is simply not sent.
-      await pointerClick(page, synthesize);
-      await expect(page.locator(".build-row").first()).toBeVisible({
-        timeout: 30_000,
-      });
-      expect(submissions.length).toBe(1);
+      await submit(1);
       expect(submissions[0]!).not.toHaveProperty("normalization");
       expect(submissions[0]!).not.toHaveProperty("weights");
 
       // Optical baseline + the 1.8x width factor: the normalization
       // block (the prototype's compacter width setting as a real knob).
-      await pickSetting(page, "baseline", "中文字缩小一点更匀称");
+      await pickSetting(page, "baseline", "按中英文字形高度缩放");
       await pickSetting(page, "cjkWidth", "1.8 倍英文宽");
-      await pointerClick(page, synthesize);
-      await expect(page.locator(".build-row").nth(1)).toBeVisible({
-        timeout: 30_000,
-      });
-      expect(submissions.length).toBe(2);
+      await submit(2);
       expect(submissions[1]!.normalization).toEqual({
         mode: "optical",
         width_factor: 1.8,
       });
 
-      // Weight mode "base only": an explicit slot per base-file face
-      // (the fixtures are single 400 faces, shared by both files).
       await pickSetting(page, "weightMode", "仅保留英文字体提供的字重");
-      await pointerClick(page, synthesize);
-      await expect(page.locator(".build-row").nth(2)).toBeVisible({
-        timeout: 30_000,
-      });
-      expect(submissions.length).toBe(3);
+      await submit(3);
       expect(submissions[2]!.normalization).toEqual({
         mode: "optical",
         width_factor: 1.8,
       });
-      expect(submissions[2]!.weights).toEqual([{ weight: 400 }]);
+      expect(submissions[2]!.weight_mode).toBe("base");
 
-      // Weight mode "donor only": the shared weights only — with these
-      // fixtures the same single 400 slot.
       await pickSetting(page, "weightMode", "仅保留中文字体提供的字重");
-      await pointerClick(page, synthesize);
-      await expect(page.locator(".build-row").nth(3)).toBeVisible({
-        timeout: 30_000,
-      });
-      expect(submissions.length).toBe(4);
-      expect(submissions[3]!.weights).toEqual([{ weight: 400 }]);
+      await submit(4);
+      expect(submissions[3]!.weight_mode).toBe("donor");
 
       // And the builds themselves settle done with the non-default
       // settings (the pipeline accepted the mapped recipe).
       await expect(
         page.locator(".build-row", { hasText: "已保存" }).nth(3),
       ).toBeVisible({ timeout: 60_000 });
+      expect(submissions).toHaveLength(4);
+      expect(saved).toHaveLength(4);
+      for (const path of saved) expect((await readFile(path)).readUInt32BE(0)).toBe(0x00010000);
     } finally {
       await service.dispose();
     }

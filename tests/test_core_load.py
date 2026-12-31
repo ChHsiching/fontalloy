@@ -192,6 +192,60 @@ class TestVariableInput:
         # The donor's coverage is grafted on top of the instantiated base.
         assert set(font.getBestCmap()) == {*self.VAR_CODEPOINTS, 0x56FD}
 
+    @pytest.mark.parametrize(("weight", "first_kern"), [(400, -20), (900, -35)])
+    def test_dangling_position_deltas_keep_base_kerning_and_valid_deltas(
+        self, tmp_path, weight, first_kern
+    ):
+        from fontTools.feaLib.builder import addOpenTypeFeaturesFromString
+        from fontTools.ttLib import newTable
+        from fontTools.ttLib.tables import otTables
+        from fontTools.varLib.builder import (
+            buildVarData,
+            buildVarDevTable,
+            buildVarRegionList,
+            buildVarStore,
+        )
+
+        path = synth_variable_font(
+            tmp_path / "kern.ttf", family="Kern", codepoints=(65, 66, 67)
+        )
+        with TTFont(path) as font:
+            addOpenTypeFeaturesFromString(
+                font,
+                "feature kern { pos uni0041 uni0041 -20; pos uni0041 uni0042 -50;"
+                " pos uni0041 uni0043 -80; } kern;",
+            )
+            font["GDEF"] = newTable("GDEF")
+            gdef = font["GDEF"].table = otTables.GDEF()
+            gdef.Version = 0x00010003
+            gdef.VarStore = buildVarStore(
+                buildVarRegionList([{"wght": (0, 1, 1)}], ["wght"]),
+                [buildVarData([0], [[-15]])],
+            )
+            pairs = font["GPOS"].table.LookupList.Lookup[0].SubTable[0]
+            pairs.ValueFormat1 |= 0x40  # XAdvDevice
+            # One real variation, one invalid inner index and one absent outer
+            # index. Dropping the whole GPOS table would lose all three pairs.
+            for record, index in zip(
+                pairs.PairSet[0].PairValueRecord, [0, 31, 0x22001F], strict=True
+            ):
+                record.Value1.XAdvDevice = buildVarDevTable(index)
+            font.save(path)
+
+        recipe = tmp_path / "recipe.yaml"
+        recipe.write_text(
+            f"base:\n  path: kern.ttf\n  instance: {{wght: {weight}}}\ndonors: []\n",
+            encoding="utf-8",
+        )
+        result = build(recipe, tmp_path / "out.ttf")
+        with TTFont(result.font_path) as output:
+            assert "fvar" not in output
+            assert output["OS/2"].usWeightClass == weight
+            static = output["GPOS"].table.LookupList.Lookup[0].SubTable[0]
+            values = [row.Value1 for row in static.PairSet[0].PairValueRecord]
+            assert [v.XAdvance for v in values] == [first_kern, -50, -80]
+            assert not any(getattr(v, "XAdvDevice", None) for v in values)
+
     def test_recipe_pinned_instance_values_are_applied(
         self, tmp_path, variable_font
     ):

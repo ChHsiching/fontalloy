@@ -18,7 +18,6 @@ Everything is asserted the way the frontends see it: the real
 from __future__ import annotations
 
 import io
-import json
 import threading
 import time
 import urllib.parse
@@ -60,6 +59,8 @@ CUT_KEYS = {
     "upstream_url",
     "display_name",
     "representative",
+    "representative_index",
+    "representative_path",
     "faces",
 }
 
@@ -279,6 +280,7 @@ class TestTTCExpansion:
         assert len(document["families"]) == 1
         family = document["families"][0]
         assert family["family"] == "LocalTTC"
+        assert family["cuts"][0]["representative_index"] == 1
         faces = family["cuts"][0]["faces"]
         assert len(faces) == 4
         by_slot = {(face["weight"], face["italic"]): face for face in faces}
@@ -287,6 +289,47 @@ class TestTTCExpansion:
             assert face["file"] == "Collect.ttc"
             assert face["face_index"] == index
             assert face["path"] == str((fonts / "Collect.ttc").resolve())
+
+    def test_no_regular_uses_the_previews_upright_slot(self, service, tmp_path):
+        path = tmp_path / "NoRegular.ttc"
+        synth_ttc(
+            path,
+            faces=[
+                {"family": "Mixed", "weight": 100, "subfamily": "Thin", "codepoints": (0x41,)},
+                {"family": "Mixed", "weight": 500, "subfamily": "Medium", "codepoints": (0x4E2D,)},
+                {"family": "Mixed", "weight": 400, "subfamily": "Italic", "italic": True, "codepoints": (0x42,)},
+            ],
+        )
+        cut = scan(service, [path]).json()["families"][0]["cuts"][0]
+        assert cut["representative"] == path.name
+        assert cut["representative_path"] == str(path.resolve())
+        assert cut["representative_index"] == 1
+        rep = next(f for f in cut["faces"] if f["face_index"] == cut["representative_index"])
+        assert rep["weight"] == 500 and not rep["italic"]
+        assert rep["coverage"]["intervals"] == [[0x4E2D, 0x4E2D]]
+
+    def test_replacing_a_collection_refreshes_every_slot(self, service, tmp_path):
+        path = tmp_path / "Rebuilt.ttc"
+
+        def save_and_scan(cps):
+            synth_ttc(path, faces=[
+                {"family": "Rebuilt", "codepoints": _LATIN, "weight": 400},
+                {"family": "Rebuilt", "codepoints": cps, "weight": 700, "subfamily": "Bold"},
+            ])
+            faces = scan(service, [path]).json()["families"][0]["cuts"][0]["faces"]
+            return {face["weight"]: face_url(face) for face in faces}
+
+        before = save_and_scan(_LATIN)
+        after = save_and_scan(_LATIN + (0x4E2D,))
+        assert before.keys() == after.keys() == {400, 700}
+        assert set(before.values()).isdisjoint(after.values())
+        for weight in before:
+            assert service.get(before[weight]).status == 404
+            result = service.get(after[weight])
+            assert result.status == 200
+            with TTFont(io.BytesIO(result.data)) as font:
+                assert font["OS/2"].usWeightClass == weight
+                assert (0x4E2D in font.getBestCmap()) == (weight == 700)
 
     def test_each_ttc_face_serves_as_a_standalone_font(self, service, tmp_path):
         """The face URL returns the extracted standalone sfnt — the
@@ -533,7 +576,7 @@ class TestMtimeCache:
     ):
         """The byte source serves the scanned identity only — a file
         that changed since the scan no longer serves under the old URL
-        truth (the picker re-scans, getting new identity headers)."""
+        truth, including after the picker has re-scanned the file."""
         import os
 
         fonts = tmp_path / "fonts"
@@ -549,6 +592,11 @@ class TestMtimeCache:
         )
         os.utime(font_path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
         assert service.get(face_url(face)).status == 404
+
+        current = scan(service, [font_path]).json()["families"][0]["cuts"][0]["faces"][0]
+        assert face_url(current) != face_url(face)
+        assert service.get(face_url(face)).status == 404
+        assert service.get(face_url(current)).data == font_path.read_bytes()
 
 
 class TestFaceBytes:

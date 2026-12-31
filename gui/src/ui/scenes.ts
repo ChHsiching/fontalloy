@@ -1,7 +1,11 @@
 import { store } from "../state";
 import { inIntervals } from "../unicode/intervalMath";
+import { isCjkRegionCodepoint } from "../unicode/universe";
 import {
   liveDocument,
+  glyphStyle,
+  mixedTextStyle,
+  previewPicks,
   lookupEntry,
   precedenceStore,
   precedenceVersion,
@@ -16,6 +20,7 @@ import {
   type SceneKind,
 } from "../kit/sceneCard";
 import type { SceneContentProps } from "../kit/sceneContent";
+import type { PrecedenceDocument } from "../service/client";
 import { formatCp } from "./charmap";
 
 /**
@@ -76,14 +81,17 @@ function fullscreenProps(kind: SceneKind): Parameters<FullscreenScene["render"]>
     kind,
     caption: CAPTIONS[kind],
     themeId: kind === "document" ? "" : themeState[kind],
-    content: contentProps(),
+    content: contentProps(kind),
     onThemeChange: (id: string): void => {
       if (kind !== "document") themeState[kind] = id;
       renderCards?.();
     },
     onPrev: (): void => step(-1),
     onNext: (): void => step(1),
-    onClose: (): void => undefined,
+    onClose: (): void => {
+      fullscreen = null;
+      fullscreenKind = null;
+    },
   };
 }
 
@@ -112,48 +120,59 @@ function isCjkChar(ch: string): boolean {
 
 /** The content props resolving every character through the landed
  *  precedence document (the same one the grid reads). */
-function contentProps(): SceneContentProps {
-  const picks = pickRefs();
+function contentProps(kind: SceneKind): SceneContentProps {
+  const picks = previewPicks();
   const doc = liveDocument();
+  const { error, previewFallback } = precedenceStore.get();
+  let previewState: SceneContentProps["previewState"];
+  if (!doc && picks.refs.length) previewState = error ? "failed" : "resolving";
+  else if (previewFallback) previewState = "fallback";
   return {
-    customText: store.get().customPreview || undefined,
-    resolveFont: (ch) => {
+    ...textProps(doc, picks, kind),
+    previewState,
+    emphasis: Object.fromEntries(Object.entries(doc?.samples ?? {}).map(
+      ([weight, sample]) => [weight, textProps(sample, picks, kind)],
+    )),
+  };
+}
+
+function textProps(
+  doc: PrecedenceDocument | null, picks: ReturnType<typeof previewPicks>, kind: SceneKind,
+): SceneContentProps {
+  const customText = store.get().customPreview || undefined;
+  const plainText = kind === "document" && !!customText;
+  return {
+    customText,
+    mixedStyle: plainText && doc ? mixedTextStyle(doc, picks) : undefined,
+    resolveGlyph: (ch) => {
       const cp = ch.codePointAt(0)!;
-      const entry = doc !== null ? lookupEntry(doc, cp) : null;
+      const entry = doc ? lookupEntry(doc, cp) : null;
+      const cjk = isCjkRegionCodepoint(cp);
+      const tail = cjk || isCjkChar(ch) ? SANS_TAIL : MONO_TAIL;
+      const code = formatCp(cp);
       if (entry) {
         const font = refFont(entry.winner, picks);
-        if (font) return `${cssFamily(font.cssFamily)},sans-serif`;
+        const style = glyphStyle(doc, entry, cp, kind);
+        return {
+          cp: code, cjk: !plainText && cjk, source: entry, style,
+          family: font ? cssFamily(font.cssFamily) : tail,
+        };
       }
-      // The fallback stack: the picked pair (whichever holds), then the
-      // system tail — the same ordering the plain grid preview uses.
-      const candidates = isCjkChar(ch)
-        ? [picks.donor, picks.base]
-        : [picks.base, picks.donor];
-      for (const font of candidates) {
-        if (font && inIntervals(font.intervals, cp)) {
-          return `${cssFamily(font.cssFamily)},${isCjkChar(ch) ? SANS_TAIL : MONO_TAIL}`;
-        }
-      }
-      return isCjkChar(ch) ? SANS_TAIL : MONO_TAIL;
-    },
-    spanAttrs: (ch): Record<string, string> | undefined => {
-      // Every span carries its codepoint (walkable like the grid); the
-      // winner/via/kind provenance marks the covered ones — an uncovered
-      // character is a span with data-cp and no data-winner.
-      const cp = ch.codePointAt(0)!;
-      const entry = doc !== null ? lookupEntry(doc, cp) : null;
-      if (!entry) return { cp: formatCp(cp) };
+      // While the document is pending, use a pick only where it covers
+      // the character. After resolution an absent entry is a real miss.
+      const candidate = doc ? null : [picks.base, picks.donor].find(
+        font => font && inIntervals(font.intervals, cp),
+      );
       return {
-        cp: formatCp(cp),
-        winner: entry.winner,
-        via: entry.via,
-        kind: entry.kind,
+        cp: code, cjk,
+        family: candidate ? `${cssFamily(candidate.cssFamily)},${tail}` : tail,
+        fallback: doc !== null && !/[\s\p{Default_Ignorable_Code_Point}]/u.test(ch),
       };
     },
   };
 }
 
-export function mountScenes(root: HTMLElement, fullscreenHost: HTMLElement): void {
+export function mountScenes(root: HTMLElement, fullscreenHost: HTMLElement): HTMLElement {
   zoomHost = fullscreenHost;
   root.innerHTML = `<div class="kit-scene-wrap"></div>`;
   const wrap = root.querySelector<HTMLElement>(".kit-scene-wrap")!;
@@ -166,7 +185,7 @@ export function mountScenes(root: HTMLElement, fullscreenHost: HTMLElement): voi
       if (kind !== "document") themeState[kind] = id;
     },
     onExpand: (k: SceneKind): void => openFullscreen(k),
-    content: contentProps(),
+    content: contentProps(kind),
   });
 
   const cards = new Map<SceneKind, SceneCard>();
@@ -175,27 +194,41 @@ export function mountScenes(root: HTMLElement, fullscreenHost: HTMLElement): voi
   }
 
   let lastSignature: string | null = null;
+  let lastText = "";
 
   const render = (): void => {
+    if (!root.isConnected) return;
     const { rules, customPreview } = store.get();
     const picks = pickRefs();
     // The document's version rides in the signature: a landed resolve
     // re-renders the characters even when the store itself stood still.
     const signature = `${rules.length}:${rules
       .map((r) => `${r.id}:${JSON.stringify(r.target)}:${r.fonts.join(",")}`)
-      .join("|")}:${picks.base?.cssFamily ?? ""}:${picks.donor?.cssFamily ?? ""}:${customPreview}:${precedenceVersion()}`;
-    if (signature === lastSignature) return;
+      .join("|")}:${picks.base?.cssFamily ?? ""}:${picks.donor?.cssFamily ?? ""}:${precedenceVersion()}`;
+    const textChanged = customPreview !== lastText;
+    const cardsChanged = signature !== lastSignature;
+    if (!cardsChanged && !textChanged) return;
     lastSignature = signature;
+    if (textChanged) {
+      const card = cards.get("document")!.el;
+      if (customPreview && wrap.firstElementChild !== card) wrap.prepend(card);
+      else if (!customPreview) wrap.append(card);
+      wrap.scrollTop = 0;
+      lastText = customPreview;
+    }
     for (const [kind, card] of cards) {
-      card.render(cardProps(kind));
+      if (cardsChanged || kind === "document") card.render(cardProps(kind));
     }
     // An open fullscreen overlay follows the same state in place.
     if (fullscreen !== null && fullscreenKind !== null) {
       fullscreen.render(fullscreenProps(fullscreenKind));
     }
   };
-  renderCards = render;
+  renderCards = () => {
+    if (fullscreenKind) cards.get(fullscreenKind)?.render(cardProps(fullscreenKind));
+  };
   store.subscribe(render);
   precedenceStore.subscribe(render);
   render();
+  return wrap;
 }

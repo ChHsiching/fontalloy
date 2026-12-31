@@ -6,7 +6,7 @@ import {
   pointerClick,
   waitForFontsReady,
 } from "./helpers";
-import { browseUniverseSize, ICON_UNIVERSE } from "../src/unicode/universe";
+import { BROWSE_UNIVERSE, browseUniverseSize, ICON_UNIVERSE } from "../src/unicode/universe";
 
 /**
  * Round 5 — the missing-glyph scope made AUTOMATIC (owner item 4): the
@@ -220,9 +220,158 @@ test.describe("missing glyph scope", () => {
     expect(pageSize).toBeGreaterThan(0);
     expect(pageSize).toBeLessThanOrEqual(1024);
     await expect(page.locator(".kit-grid .kit-cell.miss")).toHaveCount(pageSize);
-    await expect(page.locator("[data-pager-label]")).toContainText(
-      `/${Math.ceil(missing / pageSize)} 页`,
-    );
+    const pages = Math.ceil(missing / pageSize);
+    const label = page.locator("[data-pager-label]");
+    await expect(label).toHaveText(`第 1/${pages} 页`);
+    await pointerClick(page, label);
+    const editor = page.locator("[data-pager-input]");
+    await editor.fill(String(pages));
+    await editor.press("Enter");
+    await expect(label).toHaveText(`第 ${pages}/${pages} 页`);
+    const tail = page.locator(".kit-grid .kit-cell.miss");
+    await expect(tail).toHaveCount(missing - (pages - 1) * pageSize);
+    const last = BROWSE_UNIVERSE.at(-1)![1];
+    await expect(tail.last()).toHaveAttribute("data-cp", "U+" + last.toString(16).toUpperCase());
+  });
+
+  test("unloading the last pick leaves the missing view and its review selection", async ({ page }) => {
+    await openWithOneFont(page, "en", makeLocalFixtures().base);
+    const chip = page.locator(".kit-cat-g[data-group='missing']");
+    await pointerClick(page, chip);
+    await pointerClick(page, page.locator("[data-role='toggle-multi']"));
+    await pointerClick(page, page.locator(".charmap-grid .kit-cell").first());
+    await expect(page.locator(".charmap-grid .kit-cell.sel")).toHaveCount(1);
+    await pointerClick(page, page.locator('[data-role="picker-en"] .kit-hd'));
+    await pointerClick(page, page.locator("[data-picker-popup='en'] .kit-fp[aria-pressed='true']"));
+    await expect(chip).toHaveCount(0);
+    await expect(page.locator(".kit-toolrow")).not.toContainText("缺失字符无法指定来源");
+    await expect(page.locator(".charmap-grid .kit-cell").first()).toHaveAttribute("data-cp", "U+0021");
+    await expect(page.locator(".charmap-grid .kit-cell.sel")).toHaveCount(0);
+    await expect(page.locator("[data-role='batch-count']")).toHaveCount(0);
+  });
+
+  test("missing review cells cannot become a batch assignment after navigating away", async ({ page }) => {
+    await openWithOneFont(page, "en", makeLocalFixtures().base);
+    await pointerClick(page, page.locator(".kit-cat-g[data-group='missing']"));
+    await pointerClick(page, page.locator("[data-role='toggle-multi']"));
+    await pointerClick(page, page.locator(".charmap-grid .kit-cell").first());
+    await expect(page.locator(".charmap-grid .kit-cell.sel")).toHaveCount(1);
+    await pointerClick(page, page.locator(".kit-cat-g[data-group='all']"));
+    await expect(page.locator(".charmap-grid .kit-cell.sel")).toHaveCount(0);
+    await expect(page.locator("[data-role='batch-count']")).toHaveCount(0);
+  });
+
+  test("Shift selects only the intervening missing cells across a covered run", async ({ page }) => {
+    await openWithOneFont(page, "en", makeLocalFixtures().base);
+    await pointerClick(page, page.locator(".kit-cat-g[data-group='missing']"));
+    await pointerClick(page, page.locator("[data-role='toggle-multi']"));
+    const cells = page.locator(".charmap-grid .kit-cell");
+    // The fixture covers A–Z. The missing view jumps from @ to [.
+    await pointerClick(page, cells.filter({ hasText: "003F" }));
+    await page.keyboard.down("Shift");
+    try {
+      await pointerClick(page, cells.filter({ hasText: "005B" }));
+    } finally {
+      await page.keyboard.up("Shift");
+    }
+    const selected = page.locator(".charmap-grid .kit-cell.sel");
+    await expect(selected).toHaveCount(3);
+    expect(await selected.evaluateAll(list => list.map(el => el.getAttribute("data-cp"))))
+      .toEqual(["U+003F", "U+0040", "U+005B"]);
+    await expect(page.locator("[data-role='batch-count']")).toHaveCount(0);
+  });
+
+  test("a pending resolution does not tell the user a covered A is missing", async ({ page }) => {
+    let unblock!: () => void;
+    let reference = "";
+    const held = new Promise<void>((resolve) => { unblock = resolve; });
+    await page.route("**/precedence-resolve", async (route) => {
+      await held;
+      await route.continue();
+    });
+    try {
+      await openWithOneFont(page, "en", makeLocalFixtures().base);
+      // The aggregate includes U+02B0 even though it is outside the
+      // category counters. Only A–Z can use this font while we wait.
+      const family = (cp: string) => page.locator(`.kit-cell[data-cp='${cp}']`)
+        .evaluate((cell) => getComputedStyle(cell).fontFamily);
+      reference = await family("U+0021");
+      expect(await family("U+0041")).not.toBe(reference);
+      expect(await family("U+02B0")).toBe(reference);
+      await pointerClick(page, page.locator(".kit-cell[data-cp='U+0041']"));
+      const popup = page.locator("[data-char-popup]");
+      await expect(popup).toBeVisible();
+      await expect(popup).not.toContainText("不含该字形");
+      await expect(popup).toContainText("正在");
+      await expect(popup.locator("[data-role='char-glyph']")).toHaveCSS(
+        "font-family", await family("U+0041"),
+      );
+    } finally {
+      unblock();
+    }
+    await expect(page.locator("[data-char-popup]")).toContainText("来自");
+    const missing = page.locator(".kit-cell[data-cp='U+0021']");
+    await expect(missing).toHaveClass(/miss/);
+    await expect(missing).toHaveCSS("font-family", reference);
+  });
+
+  for (const side of ["en", "cjk"] as const) {
+    test(`a single file in ${side} shows the resolver failure until the retry succeeds`, async ({ page }) => {
+      // Local uploads do not depend on the startup /fonts listing.
+      // Let it land after the first error, while the retry is pending.
+      const target = service!.url + "/fonts";
+      let release!: () => void;
+      const hold = new Promise<void>((resolve) => { release = resolve; });
+      await page.route(target, async (route) => {
+        await hold;
+        await route.continue();
+      });
+      const starts: number[] = [];
+      await page.route("**/precedence-resolve", async (route) => {
+        starts.push(performance.now());
+        if (starts.length <= 2) {
+          await route.fulfill({ status: 400, json: { error: "Cold scan " + starts.length } });
+        } else {
+          await route.continue();
+        }
+      });
+      const alert = page.locator(".statsbar [role='alert']");
+      try {
+        await openWithOneFont(page, side, makeLocalFixtures().base);
+        await expect(alert).toContainText("Cold scan 1");
+        await expect(alert).toBeVisible();
+      } finally {
+        const index = page.waitForResponse(target);
+        release();
+        await index;
+      }
+      // A failed retry must remain visible. Rendering the error must
+      // not itself start another resolve or clear the failure.
+      await expect(alert).toContainText("Cold scan 2", { timeout: 6_000 });
+      await expect(alert).toBeVisible();
+      const cell = page.locator(".kit-cell[data-cp='U+0041']");
+      await pointerClick(page, cell);
+      await expect(page.locator("[data-char-popup]")).toContainText("无法读取字形");
+      expect(starts.length).toBe(2);
+      // Allow for timer precision around the three-second heartbeat.
+      expect(starts[1]! - starts[0]!).toBeGreaterThanOrEqual(2_900);
+      await expect(cell).toHaveAttribute(
+        "data-winner", side === "en" ? "base" : "donor-0", { timeout: 6_000 },
+      );
+      await expect(alert).toBeHidden();
+      await expect(page.locator("[data-char-popup]")).toContainText("来自");
+      expect(starts.length).toBe(3);
+    });
+  }
+
+  test("a file opened alone on the Chinese side previews its own glyphs", async ({ page }) => {
+    await openWithOneFont(page, "cjk", makeLocalFixtures().base);
+    const cell = page.locator(".kit-cell[data-cp='U+0041']");
+    await pointerClick(page, cell);
+    const popup = page.locator("[data-char-popup]");
+    await expect(popup).toContainText("来自");
+    await expect(cell).toHaveAttribute("data-winner", "donor-0");
+    await expect(popup).not.toContainText("不含该字形");
   });
 
   test("a lone EN pick judges the universe: missing = universe − its cmap", async ({
@@ -320,6 +469,35 @@ test.describe("missing glyph scope", () => {
     await expect(
       page.locator(".charmap-grid .kit-cell[data-cp='U+6C38']"),
     ).toHaveClass(/cur/);
+  });
+
+  test("missing icon details follow the curated ranges without inventing a glyph", async ({ page }) => {
+    await openWithOneFont(page, "en", makeLocalFixtures().base);
+    const input = page.locator(".kit-modebar [data-role='goto']");
+    const popup = page.locator("[data-char-popup]");
+    const glyph = popup.locator("[data-role='char-glyph']");
+    for (const code of ["F0001", "E0A0", "E500", "2603"]) {
+      const cp = "U+" + code;
+      await input.fill(cp);
+      await input.press("Enter");
+      const cell = page.locator(`.kit-cell.cur[data-cp='${cp}']`);
+      await expect(cell).toHaveClass(/miss/);
+      await pointerClick(page, cell);
+      await expect(popup.locator("[data-role='char-code']")).toHaveText(cp);
+      if (code === "E0A0" || code === "F0001") {
+        await expect(popup.locator("[data-role='char-from']")).toContainText("Nerd Font");
+        await expect(glyph).toHaveText("");
+        await expect(glyph).toBeHidden();
+      } else {
+        await expect(popup.locator("[data-role='char-from']")).toHaveText("此字体不含该字形");
+        await expect(glyph).toBeVisible();
+        await expect(glyph).toHaveCSS("font-family", await cell.evaluate(
+          (el) => getComputedStyle(el).fontFamily,
+        ));
+        await expect(glyph).toHaveText(String.fromCodePoint(parseInt(code, 16)));
+      }
+      await page.keyboard.press("Escape");
+    }
   });
 
   test("unmapped icon cells count as missing: no fallback tofu in the 图标 ranges", async ({

@@ -24,7 +24,6 @@ import json
 import os
 import time
 import zipfile
-from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -337,6 +336,37 @@ def manifest(tmp_path: Path, site: PickerSite) -> Path:
 class TestFamiliesDocument:
     """GET /catalog/families — the successor of the variant/face-set model."""
 
+    def test_preview_reuses_verified_catalog_faces_but_checks_each_file(
+        self, site, catalog_dir, work_dir, manifest, tmp_path, monkeypatch
+    ):
+        from fontalloy_core.errors import BuildError
+        from fontalloy_core.serve import ServeOptions, ServeState
+
+        state = ServeState(ServeOptions(
+            catalog_dir=catalog_dir, catalog_release_origin=site.release_origin,
+            manifest=manifest, work_dir=work_dir,
+        ), 0, tmp_path)
+        state.catalog_sync._run_pass()
+        state.family_docs._pass()
+        doc = state.family_docs.documents()["families"][0]
+        cut = next(c for c in doc["cuts"] if c["variant"] == "Nerd Font")
+        faces = [{"path": f["path"], "face": f["face_index"]} for f in cut["faces"]]
+        assert len(faces) == 2
+
+        def fail(*args, **kwargs):
+            raise AssertionError("catalog coverage was already scanned in a worker")
+
+        monkeypatch.setattr("fontalloy_core.quota.run_worker", fail)
+        request = {"picks": {"base": {"faces": faces}}, "preview": {}}
+        result = state.precedence_resolve(request)
+        assert result["preview"]["slots"] == 2
+        assert result["preview"]["weight"] == 400
+        assert result["runs"]
+        monkeypatch.setattr(state.catalog_sync, "request_family_fetch", lambda *_a, **_kw: 202)
+        Path(faces[0]["path"]).write_bytes(b"changed")
+        with pytest.raises(BuildError, match="needs repair"):
+            state.precedence_resolve(request)
+
     def test_an_empty_serve_lists_no_families(self, fontalloy_exe, work_dir, tmp_path):
         with running_service(
             fontalloy_exe, ["--port", "0", "--work-dir", str(work_dir)], cwd=tmp_path
@@ -368,6 +398,49 @@ class TestFamiliesDocument:
             assert set(cuts) == {"Nerd Font", ""}
             assert cuts["Nerd Font"]["faces"] == []
             assert cuts[""]["faces"] == []
+
+    def test_newly_distinct_cuts_rescan_only_incomplete_metadata(
+        self, fontalloy_exe, catalog_dir, work_dir, tmp_path,
+    ):
+        plus = CutSpec("Plus", [FaceSpec("TestKaiPlus.ttf", "Test Kai Plus")],
+                       {"charset": "full"})
+        regular = CutSpec("Regular", [FaceSpec("TestKai.ttf", "Test Kai")])
+        site = build_picker_site(tmp_path, [FamilySpec("TestKai", [plus, regular])])
+        manifest = write_site_manifest(tmp_path / "metadata", site)
+        args = picker_args(site.release_origin, catalog_dir, work_dir, manifest)
+        with running_service(fontalloy_exe, args, cwd=tmp_path) as (client, _):
+            assert wait_for_terminal(client)["state"] == "ready"
+            old = wait_for_scanned(client, "TestKai")
+            assert [cut["variant"] for cut in old["cuts"]] == ["Plus"]
+        saved = catalog_dir / "TestKai" / "TestKai.ttf"
+        stamp = saved.stat().st_mtime_ns
+        regular.axes = {"charset": "standard"}
+        write_site_manifest(tmp_path / "metadata", site)
+        with running_service(fontalloy_exe, args, cwd=tmp_path) as (client, _):
+            assert wait_for_terminal(client)["state"] == "ready"
+            new = wait_for_scanned(client, "TestKai")
+            assert saved.stat().st_mtime_ns == stamp
+            assert [cut["display_name"] for cut in new["cuts"]] == ["Test Kai Plus", "Test Kai"]
+            for cut in new["cuts"]:
+                assert [f["file"] for f in cut["faces"]] == [cut["representative"]]
+
+    def test_missing_cut_does_not_select_its_siblings_faces(
+        self, fontalloy_exe, catalog_dir, work_dir, tmp_path,
+    ):
+        partial = build_picker_site(tmp_path, [FamilySpec("TestMono", [
+            CutSpec("NF", [FaceSpec("TestMono-NF-Regular.ttf", "Test Mono NF")],
+                    {"icons": "nf"}),
+            CutSpec("NF-CN", [], {"icons": "nf", "region": "SC", "cjk_width": "mono"}),
+        ])])
+        manifest = write_site_manifest(tmp_path / "metadata", partial)
+        args = picker_args(partial.release_origin, catalog_dir, work_dir, manifest)
+        with running_service(fontalloy_exe, args, cwd=tmp_path) as (client, _):
+            assert wait_for_terminal(client)["state"] == "ready"
+            doc = wait_for_scanned(client, "TestMono")
+            assert cut_of(doc, "NF")["faces"][0]["selected"]
+            missing = cut_of(doc, "NF-CN")
+            assert missing["faces"] == []
+            assert missing["representative"] is None and missing["display_name"] is None
 
     def test_cut_model_ports_the_variant_axes_semantics(
         self, fontalloy_exe, catalog_dir, work_dir, tmp_path
@@ -466,7 +539,10 @@ class TestFamiliesDocument:
             assert family["readiness"] == "done"
             assert family["display_name"] == "FakeCode"  # the default cut's own name
             assert family["display_names"] == ["FakeCode", "FakeCode Nerd Font"]
-            assert family["preview"] == "/catalog/families/FakeCode/preview"
+            preview = client.get(family["preview"])
+            preview_id = preview.headers["ETag"].strip('"')
+            assert family["preview"] == f"/catalog/families/FakeCode/preview?v={preview_id}"
+            assert client.get("/catalog/families/FakeCode/preview?v=old").status == 404
 
             nf = cut_of(family, "Nerd Font")
             assert nf["display_name"] == "FakeCode Nerd Font"
@@ -498,8 +574,12 @@ class TestFamiliesDocument:
                 site.faces["FakeCode"]["FakeCodeNerdFont-Regular.ttf"]
             )
             assert regular["href"] == (
-                "/catalog/faces/FakeCode/FakeCodeNerdFont-Regular.ttf"
+                f"/catalog/faces/FakeCode/FakeCodeNerdFont-Regular.ttf?v={regular['sha256']}"
             )
+            assert client.get(regular["href"]).data == site.faces["FakeCode"][regular["file"]]
+            stale = regular["href"].split("?")[0] + "?v=old"
+            assert client.get(stale).status == 404
+            assert client.get(stale + "&graft=invalid").status == 404
             # The plain cut keeps ONLY the plain faces (the token
             # partition, in both directions).
             plain = cut_of(family, "")
@@ -614,8 +694,155 @@ class TestFamiliesDocument:
             os.environ.pop(DOCS_DELAY_ENV, None)
 
 
+def test_renamed_mono_family_wins_over_sans_and_serif_in_a_shared_archive(tmp_path):
+    from fontalloy_core.family_docs import _served_document, build_family_document
+
+    family = "LiberationMono"
+    names = ["LiterationSans", "LiterationSerif", "LiterationMono"]
+    site = build_picker_site(tmp_path, [FamilySpec(family, [CutSpec("Nerd Font", [
+        FaceSpec(f"{name}NerdFont-{style}.ttf", f"{name} Nerd Font", weight=weight)
+        for name in names for style, weight in (("Regular", 400), ("Bold", 700))
+    ])])])
+    manifest = write_site_manifest(tmp_path / "metadata", site)
+    directory = tmp_path / family
+    directory.mkdir()
+    files = []
+    for name, data in site.faces[family].items():
+        (directory / name).write_bytes(data)
+        files.append((name, _sha256_bytes(data)))
+    key = {"faces": files, "zip": f"{family}.zip", "sha256": "b" * 64}
+    cached = build_family_document(
+        spec={**key, "key": key, "family": family, "files": files, "faces_dir": directory},
+        tag="test", manifest_path=str(manifest), preview_dir=None,
+    )
+    assert cached["document"]["display_name"] == "LiterationMono Nerd Font"
+    cut = _served_document(cached["document"], key, tmp_path, [])["cuts"][0]
+    assert cut["representative"] == "LiterationMonoNerdFont-Regular.ttf"
+    assert {face["file"] for face in cut["faces"] if face["selected"]} == {
+        "LiterationMonoNerdFont-Regular.ttf", "LiterationMonoNerdFont-Bold.ttf",
+    }
+
+
+@pytest.mark.parametrize("source", ["worker", "pack"])
+def test_collection_name_preview_uses_the_text_slot_instead_of_member_zero(tmp_path, source):
+    from conftest import synth_ttc
+    from fontalloy_core.catalog import load_manifest
+    from fontalloy_core.family_docs import build_family_document
+    from fontalloy_core.preview import ensure_preview
+    from fontalloy_core.preview_pack import PreviewPack, build_preview_pack
+
+    path = tmp_path / "Han.ttc"
+    synth_ttc(path, faces=[
+        {"family": "Han", "weight": 250, "codepoints": (ord("H"),)},
+        {"family": "Han", "weight": 400, "codepoints": tuple(map(ord, "Han"))},
+    ])
+    pin = _sha256_bytes(path.read_bytes())
+    if source == "pack":
+        licenses = tmp_path / "licenses"
+        licenses.mkdir()
+        (licenses / "OFL-1.1.txt").write_text(FAKE_OFL, encoding="utf-8")
+        manifest = write_manifest(tmp_path / "catalog.json", [
+            entry(family="Han", variant="Regular", file=path.name, url=path.as_uri(), sha256=pin),
+        ])
+        pack = tmp_path / "preview.zip"
+        build_preview_pack(load_manifest(manifest), tmp_path, pack, TAG)
+        blob, _ = PreviewPack(manifest, pack).subset("Han")
+    else:
+        files = [(path.name, pin)]
+        key = {"faces": files, "zip": "Han.zip", "sha256": "b" * 64}
+        previews = tmp_path / "previews"
+        old, etag = ensure_preview(path, pin, ["Han"], previews)
+        cached = build_family_document(
+            spec={**key, "key": key, "family": "Han", "files": files, "faces_dir": tmp_path},
+            tag="test", manifest_path=None, preview_dir=str(previews),
+        )
+        updated = Path(cached["preview"]["path"])
+        assert updated != old
+        blob = updated.read_bytes()
+
+        # A prior release's metadata can still point at member zero
+        # under the identical TTC checksum and display name.
+        from fontalloy_core.family_docs import DOCS_DIR_NAME, FamilyDocuments, docs_cache_path
+
+        record = docs_cache_path(tmp_path / DOCS_DIR_NAME, "Han")
+        record.parent.mkdir()
+        index = FamilyDocuments(None, None, tmp_path)
+        stale = {**cached, "preview": {"path": str(old), "etag": etag}}
+        record.write_text(json.dumps(stale), encoding="utf-8")
+        disk_key = json.loads(json.dumps(key))
+        assert not index._load_cached("Han", disk_key)
+        record.write_text(json.dumps(cached), encoding="utf-8")
+        assert index._load_cached("Han", disk_key)
+    with TTFont(io.BytesIO(blob)) as font:
+        assert font["OS/2"].usWeightClass == 400
+        assert set(font.getBestCmap()) == set(map(ord, "Han"))
+
+
+def test_cached_collection_identifies_the_representative_face_within_the_file(tmp_path):
+    from conftest import synth_ttc
+    from fontalloy_core.family_docs import _served_document, build_family_document
+
+    directory = tmp_path / "Han"
+    directory.mkdir()
+    path = directory / "Han.ttc"
+    synth_ttc(path, faces=[
+        {"family": "Han", "weight": 250, "codepoints": (0x41,)},
+        # Family scans are alphabetical. Archive order owns the
+        # identity even when another family sorts before the first.
+        {"family": "Alternate", "weight": 400, "codepoints": (0x42,)},
+        {"family": "Han", "weight": 400, "codepoints": (0x41, 0x4E2D)},
+    ])
+    files = [(path.name, _sha256_bytes(path.read_bytes()))]
+    key = {"faces": files, "zip": "Han.zip", "sha256": "b" * 64}
+    cached = build_family_document(
+        spec={**key, "key": key, "family": "Han", "files": files, "faces_dir": directory},
+        tag="test", manifest_path=None, preview_dir=None,
+    )
+    # Rebinding a previous release's warm document never needs the file.
+    path.unlink()
+    cut = _served_document(cached["document"], key, tmp_path, [])["cuts"][0]
+    assert cut["representative"] == "Han.ttc"
+    assert cut["display_name"] == "Han"
+    assert cut["representative_index"] == 2
+    face = next(f for f in cut["faces"] if f["face_index"] == cut["representative_index"])
+    assert face["selected"] and face["weight"] == 400 and face["coverage"]["cjk"]
+
+
 class TestFaceBytes:
     """GET /catalog/faces/{family}/{file} — streamed bytes + cache truth."""
+
+    def test_catalog_webfont_retains_source_tables_and_has_a_separate_cache_key(
+        self, fontalloy_exe, site, manifest, catalog_dir, work_dir, tmp_path
+    ):
+        with running_service(
+            fontalloy_exe,
+            picker_args(site.release_origin, catalog_dir, work_dir, manifest),
+            cwd=tmp_path,
+        ) as (client, _):
+            assert wait_for_terminal(client)["state"] == "ready"
+            wait_for_scanned(client, "FakeCode")
+            url = "/catalog/faces/FakeCode/FakeCodeNerdFont-Regular.ttf"
+            raw = client.get(url)
+            packed = client.get(url + "?webfont=woff")
+            assert packed.status == 200
+            assert packed.headers["Content-Type"] == "font/woff"
+            assert packed.data[:4] == b"wOFF"
+            assert len(packed.data) < len(raw.data)
+            assert packed.headers["ETag"] != raw.headers["ETag"]
+            headers = {"If-None-Match": packed.headers["ETag"]}
+            assert client.get(url + "?webfont=woff", headers=headers).status == 304
+            assert client.get(url, headers=headers).data == raw.data
+            assert client.get(url + "?v=outdated&webfont=woff").status == 404
+            with TTFont(io.BytesIO(raw.data)) as source, TTFont(io.BytesIO(packed.data)) as decoded:
+                assert sorted(source.reader.keys()) == sorted(decoded.reader.keys())
+                for tag in source.reader.keys():
+                    original = source.getTableData(tag)
+                    restored = decoded.getTableData(tag)
+                    if tag == "head":
+                        # A new container recomputes the global checksum.
+                        assert original[:8] + original[12:] == restored[:8] + restored[12:]
+                    else:
+                        assert original == restored, tag
 
     def test_serves_the_exact_face_bytes_with_cache_headers(
         self, fontalloy_exe, site, manifest, catalog_dir, work_dir, tmp_path
@@ -716,6 +943,47 @@ class TestFaceBytes:
 class TestPreviewSubset:
     """GET /catalog/families/{family}/preview — self-rendering picker rows."""
 
+    def test_bundled_previews_are_available_before_any_download(
+        self, fontalloy_exe, site, manifest, catalog_dir, work_dir, tmp_path
+    ):
+        from fontalloy_core.catalog import load_manifest
+        from fontalloy_core.preview_pack import PACK_NAME, PreviewPack, build_preview_pack
+
+        catalog = load_manifest(manifest)
+        fetched = tmp_path / "fetched"
+        fetched.mkdir()
+        for item in catalog.entries:
+            archive = fetched / item.file
+            archive.write_bytes((site.origin_dir / f"{item.family}.zip").read_bytes())
+            members = fetched / archive.stem
+            members.mkdir()
+            for name, data in site.faces[item.family].items():
+                (members / name).write_bytes(data)
+        pack = manifest.with_name(PACK_NAME)
+        build_preview_pack(catalog, fetched, pack, TAG)
+        first = pack.read_bytes()
+        build_preview_pack(catalog, fetched, pack, TAG)
+        assert first == pack.read_bytes()
+        assert PreviewPack(manifest).tag == TAG
+        with running_service(
+            fontalloy_exe,
+            picker_args(site.release_origin, catalog_dir, work_dir, manifest)
+            + ["--catalog-scope", "choose"],
+            cwd=tmp_path,
+        ) as (client, _):
+            doc = client.get("/catalog/families").json()["families"][0]
+            assert doc["display_names"] == ["FakeCode", "FakeCode Nerd Font"]
+            assert all(not cut["faces"] for cut in doc["cuts"])
+            packed = client.get(doc["preview"])
+            assert doc["preview"].endswith("?v=" + packed.headers["ETag"].strip('"'))
+            with TTFont(io.BytesIO(packed.data)) as font:
+                assert set(map(ord, "FakeCode")) <= set(font.getBestCmap())
+            assert not (catalog_dir / "catalog-release.json").exists()
+            client.post("/catalog/scope", {"mode": "on-demand"})
+            assert wait_for_terminal(client)["state"] == "ready"
+            assert not list(catalog_dir.glob("*.zip"))
+            assert client.get(doc["preview"]).status == 200
+
     def test_the_subset_loads_and_carries_the_name_codepoints(
         self, fontalloy_exe, site, manifest, catalog_dir, work_dir, tmp_path
     ):
@@ -769,6 +1037,27 @@ class TestPreviewSubset:
             cached.write_bytes(b"poisoned cache bytes")
             second = client.get("/catalog/families/FakeCode/preview")
             assert second.data == b"poisoned cache bytes"
+
+    def test_a_deleted_preview_is_regenerated_from_verified_faces(
+        self, fontalloy_exe, site, manifest, catalog_dir, work_dir, tmp_path
+    ):
+        with running_service(
+            fontalloy_exe,
+            picker_args(site.release_origin, catalog_dir, work_dir, manifest),
+            cwd=tmp_path,
+        ) as (client, _):
+            assert wait_for_terminal(client)["state"] == "ready"
+            wait_for_scanned(client, "FakeCode")
+            url = "/catalog/families/FakeCode/preview"
+            assert client.get(url).status == 200
+            for path in (catalog_dir / "previews").glob("*.ttf"):
+                path.unlink()
+            deadline = time.monotonic() + 15
+            while (response := client.get(url)).status == 404:
+                assert time.monotonic() < deadline
+                time.sleep(0.1)
+            assert response.status == 200
+            assert response.data.startswith(b"\x00\x01\x00\x00")
 
     def test_families_without_synced_faces_have_no_preview(
         self, fontalloy_exe, manifest, work_dir, tmp_path
@@ -912,6 +1201,7 @@ class TestWorstFixtureTiming:
             doc = client.get("/catalog/families").json()
             elapsed = time.monotonic() - started
             assert elapsed < 1.0, f"/catalog/families took {elapsed:.2f}s cached"
+            assert any(row["family"] == "Worst" and row["scanned"] for row in doc["families"])
             started = time.monotonic()
             preview = client.get("/catalog/families/Worst/preview")
             elapsed = time.monotonic() - started

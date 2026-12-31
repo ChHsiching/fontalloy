@@ -1,0 +1,76 @@
+name: Packaged desktop (WebKitGTK)
+
+# ADR-0009. Run the binary extracted from the shipping bundle, including
+# its own frozen service. Keep WebdriverIO out of the frontend dependency tree.
+on:
+  push:
+    branches: [main, fix/pick-pattern]
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - "gui/**"
+      - "core/**"
+      - "cli/**"
+      - "assets/fonts.manifest.json"
+      - "assets/catalog-index.json"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/desktop-smoke.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: Build and reopen a TTF (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            gui/package-lock.json
+            gui/desktop-smoke/package-lock.json
+      - name: Install Tauri and WebDriver prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev webkit2gtk-driver libayatana-appindicator3-dev \
+            librsvg2-dev libxdo-dev libssl-dev patchelf xvfb xauth dbus-x11 fonts-noto-cjk
+          cargo install tauri-driver --version 2.0.5 --locked
+          npm ci --prefix gui
+          npm ci --prefix gui/desktop-smoke --ignore-scripts
+          uv sync --locked
+      - name: Stage verified source faces
+        run: uv run python gui/scripts/stage-real-fonts.py "$RUNNER_TEMP/realfonts"
+      - name: Build and unpack the Debian bundle
+        run: |
+          uv run --with pyinstaller python gui/scripts/build-sidecar.py --triple x86_64-unknown-linux-gnu
+          npm --prefix gui run tauri build -- --bundles deb
+          dpkg-deb -x gui/src-tauri/target/release/bundle/deb/*.deb "$RUNNER_TEMP/stage"
+          cmp gui/src-tauri/binaries/fontalloy-x86_64-unknown-linux-gnu "$RUNNER_TEMP/stage/usr/bin/fontalloy"
+      - name: Compare the pair to the saved font in a fresh desktop profile
+        env:
+          GDK_BACKEND: x11
+          WEBKIT_DISABLE_DMABUF_RENDERER: "1"
+          WDIO_LOG_LEVEL: error
+        run: |
+          results="$RUNNER_TEMP/desktop-results"
+          xvfb-run -a -s "-screen 0 1600x1000x24 -nolisten tcp" dbus-run-session -- \
+            npm --prefix gui/desktop-smoke test -- \
+            "$RUNNER_TEMP/stage/usr/bin/fontalloy-gui" "$RUNNER_TEMP/realfonts" "$results"
+          uv run python gui/scripts/check_journey_font.py --regular "$(cat "$results/target.txt")" "$RUNNER_TEMP/realfonts"
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: desktop-screenshots
+          path: ${{ runner.temp }}/desktop-results/*.png
+          if-no-files-found: ignore
+          retention-days: 7

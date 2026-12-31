@@ -17,14 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import (
-    base_font,  # noqa: F401
-    donor_font,  # noqa: F401
-    fontalloy_exe,
-    run_cli,
-    synth_font,
-    synth_variable_font,
-)
+from conftest import run_cli, synth_font, synth_variable_font
 
 MANIFEST_SCHEMA = "fontalloy/font-catalog@v1"
 FAKE_OFL = (

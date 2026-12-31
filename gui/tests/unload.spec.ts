@@ -233,6 +233,172 @@ test.describe("repeat-click unload (round 18, owner item 3)", () => {
     assertNoJsErrors(jsErrors);
   });
 
+  test("unloading a family releases the resolver documents in either view", async ({ page }) => {
+    test.setTimeout(60_000);
+    await bootWorkspace(page);
+    // Observe the actual decoded responses without retaining their payload.
+    const documents = await page.evaluateHandle(() => {
+      const json = Response.prototype.json;
+      const refs: WeakRef<object>[] = [];
+      Response.prototype.json = async function () {
+        const value = await json.call(this);
+        if (this.url.endsWith("/precedence-resolve") && value.runs) {
+          refs.push(new WeakRef(value));
+        }
+        return value;
+      };
+      return refs;
+    });
+    const switchTo = async (mode: "scene" | "charmap") => {
+      await pointerClick(page, page.locator(`.kit-modebar button[data-value='${mode}']`));
+      await expect(page.locator(`.content-stage[data-mode='${mode}']`)).toBeVisible();
+    };
+    let seen = 0;
+    for (const mode of ["charmap", "scene", "round trip"]) {
+      if (mode === "round trip") await switchTo("charmap");
+      await pickAlloySans(page);
+      await expect(page.locator(".kit-cell[data-cp='U+0041']")).toHaveAttribute("data-winner", "base");
+      if (mode !== "charmap") await switchTo("scene");
+      if (mode === "round trip") await switchTo("charmap");
+      await pickAlloySans(page);
+      await expect(pairTag(page, "base")).toBeHidden();
+      seen++;
+      await expect.poll(async () => {
+        await page.requestGC();
+        return documents.evaluate((refs) => ({
+          seen: refs.length,
+          retained: refs.filter((ref) => ref.deref() !== undefined).length,
+        }));
+      }, { message: mode }).toEqual({ seen, retained: 0 });
+    }
+    await documents.dispose();
+  });
+
+  test("a late English pick keeps the open Chinese row under the pointer", async ({ page }) => {
+    test.setTimeout(60_000);
+    const { nameA, nameB } = await bootWorkspace(page);
+    const baseFace = (url: URL) => url.pathname === "/catalog/faces/AlloySans/AlloySans-Regular.ttf";
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => { release = resolve; });
+    await page.route(baseFace, async route => {
+      await hold;
+      await route.continue();
+    });
+    const started = page.waitForRequest(req => baseFace(new URL(req.url())));
+    try {
+      await pickAlloySans(page);
+      await started;
+      await openPicker(page, "cjk");
+      const label = wenkaiRow(page).locator(".kit-nm");
+      await expect(label).toBeVisible();
+      const popup = popupOf(page, "cjk");
+      await popup.evaluate(async el => {
+        await Promise.all(el.getAnimations().map(animation => animation.finished));
+      });
+      const box = await label.boundingBox();
+      if (!box) throw new Error("No Chinese family under the pointer");
+      const x = box.x + box.width / 2;
+      const y = box.y + box.height / 2;
+      await page.mouse.move(x, y);
+      await expect(pairTag(page, "base")).toBeHidden();
+      release();
+      await expect(cardName(page, "en")).toHaveText(nameA);
+      await expect(label).toBeVisible();
+      expect((await label.boundingBox())?.y).toBeCloseTo(box.y, 1);
+      await page.mouse.click(x, y);
+      await expect(popup).toBeHidden();
+      await expect(cardName(page, "cjk")).toHaveText(nameB);
+    } finally {
+      release();
+    }
+  });
+
+  async function basicLatinPair(page: Page) {
+    await bootWorkspace(page);
+    await pickAlloySans(page);
+    await pickWenkaiRow(page);
+    // The row closes before its font finishes loading. A can already
+    // resolve to the base while the donor is still missing.
+    await expect(pairTag(page, "donor")).toBeVisible();
+    await pointerClick(page, page.locator(".kit-cat-g[data-group='latin-europe']"));
+    await pointerClick(page, page.locator(".kit-cat-s[data-block='basic-latin']"));
+    const cell = page.locator(".kit-cell[data-cp='U+0041']");
+    await expect(cell).toHaveAttribute("data-winner", "base");
+    return cell;
+  }
+
+  for (const change of ["unload", "undo"]) {
+    test(`a late block count cannot reappear after ${change}`, async ({ page }) => {
+      test.setTimeout(60_000);
+      const cell = await basicLatinPair(page);
+      // The block count and the grid share one real response. Let it
+      // finish only after the assignment is no longer active.
+      let release!: () => void;
+      const hold = new Promise<void>((resolve) => { release = resolve; });
+      const url = "**/precedence-resolve";
+      await page.route(url, async (route) => {
+        await hold;
+        await route.continue();
+      }, { times: 1 });
+      const request = page.waitForRequest(url);
+      try {
+        await pointerClick(page, page.locator(".kit-toolrow .kit-mseg button", { hasText: /^用中文$/ }));
+        // Hold the assignment itself, never the initial pair resolution.
+        expect((await request).postDataJSON().rules).toContainEqual(
+          expect.objectContaining({ range: expect.any(String), fonts: ["donor-0", "base"] }),
+        );
+        if (change === "unload") {
+          await pickWenkaiRow(page);
+          await expect(pairTag(page, "donor")).toBeHidden();
+        } else {
+          await pointerClick(page, page.locator("[data-role=undo]"));
+        }
+        await expect(cell).toHaveAttribute("data-winner", "base");
+      } finally {
+        release();
+      }
+      const response = await (await request).response();
+      expect(response?.ok()).toBe(true);
+      await response!.finished();
+      await page.evaluate(() => new Promise<void>((done) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+      expect(await page.locator(".kit-msgs").textContent()).not.toContain("基本拉丁用中文字体");
+      await expect(cell).toHaveAttribute("data-winner", "base");
+    });
+  }
+
+  test("undo retires only the corresponding block message and changing fonts clears it", async ({ page }) => {
+    test.setTimeout(60_000);
+    const cell = await basicLatinPair(page);
+    const button = page.locator(".kit-toolrow .kit-mseg button", { hasText: /^用中文$/ });
+    const messages = page.locator("[data-role=message-title]");
+    const assigned = messages.filter({ hasText: "基本拉丁用中文字体" });
+    const restored = messages.filter({ hasText: "基本拉丁恢复默认" });
+
+    await pointerClick(page, button);
+    await expect(cell).toHaveAttribute("data-winner", "donor-0");
+    await expect(assigned).toBeVisible();
+    await pointerClick(page, button);
+    await expect(cell).toHaveAttribute("data-winner", "base");
+    await expect(restored).toBeVisible();
+    await expect(assigned).toBeVisible();
+
+    // Return to the first assignment. Its own undo hint remains valid.
+    await page.keyboard.press("Control+z");
+    await expect(cell).toHaveAttribute("data-winner", "donor-0");
+    await expect(restored).toHaveCount(0, { timeout: 1_500 });
+    await expect(assigned).toBeVisible();
+    await pointerClick(page, page.locator("[data-role=undo]"));
+    await expect(cell).toHaveAttribute("data-winner", "base");
+    await expect(assigned).toHaveCount(0, { timeout: 1_500 });
+
+    await pointerClick(page, button);
+    await expect(assigned).toBeVisible();
+    await pickWenkaiRow(page);
+    await expect(pairTag(page, "donor")).toBeHidden();
+    await expect(assigned).toHaveCount(0, { timeout: 1_500 });
+  });
+
   test("re-clicking the picked row unloads that slot; the other side and the initial-state rules hold", async ({
     page,
   }) => {
@@ -297,15 +463,11 @@ test.describe("repeat-click unload (round 18, owner item 3)", () => {
     // The CJK slot is untouched.
     await expect(pairTag(page, "donor")).toHaveText(fx.nameB);
     await expect(cardName(page, "cjk")).toHaveText(fx.nameB);
-    // The grid stays judged under the lone pick (round 20): the covered
-    // cells render through the remaining pick — its own face leads the
-    // stack. A lone DONOR has no resolve request at all (ticket #35:
-    // picks.base is required), so the page is the PLAIN PREVIEW by the
-    // serve's own rule — no winner facts exist; the cmap-driven
-    // counters and the stack semantics are exactly what the unload
-    // rules need.
+    // The remaining family is resolved on its own. The winner must
+    // point to the CJK slot, including when it supplies Latin letters.
     const cell = page.locator(".charmap-grid .kit-cell[data-cp='U+0041']");
-    await expect(cell).not.toHaveAttribute("data-winner");
+    await expect(cell).toHaveAttribute("data-winner", "donor-0");
+    await expect(cell).toHaveAttribute("data-via", "default");
     expect(await cell.evaluate((el) => getComputedStyle(el).fontFamily)).toContain(
       fx.cssB,
     );
@@ -332,18 +494,22 @@ test.describe("repeat-click unload (round 18, owner item 3)", () => {
   test("re-clicking the CJK row's ACTIVE chip clears the family pick — the fully initial state", async ({
     page,
   }) => {
-    await bootWorkspace(page);
+    const { nameA, nameB } = await bootWorkspace(page);
 
     await pickAlloySans(page);
     await pickWenkaiRow(page);
+    // A closed popup only means a pick started. Clicking an unchecked
+    // row requests the font again, so wait for both picks to land.
+    await expect(pairTag(page, "base")).toHaveText(nameA);
+    await expect(pairTag(page, "donor")).toHaveText(nameB);
     // Unload the EN slot first (the row toggle, pinned above): the
     // chip toggle then lands the FULLY initial state.
     await openPicker(page, "en");
-    await pointerClick(
-      page,
-      popupOf(page, "en").locator(".kit-fp").first(),
-    );
+    const english = popupOf(page, "en").locator(".kit-fp").first();
+    await expect(english.locator(".kit-chk")).toHaveCount(1);
+    await pointerClick(page, english);
     await expect(popupOf(page, "en")).toBeHidden();
+    await expect(pairTag(page, "base")).toBeHidden();
 
     // The WenKai row is the CJK pick; its default cut 标准 is the
     // ACTIVE chip (plain — only an EXPLICIT pick carries the accent).
@@ -416,5 +582,42 @@ test.describe("repeat-click unload (round 18, owner item 3)", () => {
     await expect(pairTag(page, "donor")).toHaveText(fx.nameB);
     expect(await facesOf(page, fx.cssB)).toEqual(["400/normal"]);
     await expect(synthesize(page)).toHaveAttribute("aria-disabled", "false");
+  });
+
+  test("the build notice clears when the missing font is picked and leaves the locator usable", async ({
+    page,
+  }) => {
+    const { nameA } = await bootWorkspace(page);
+    await pickAlloySans(page);
+    await expect(pairTag(page, "base")).toHaveText(nameA);
+    const action = synthesize(page);
+    const background = () => action.evaluate((el) => getComputedStyle(el).backgroundColor);
+    const notice = page.locator(".synthesize-notice");
+
+    await expect(action).toHaveAttribute("aria-disabled", "true");
+    const blocked = await background();
+    await pointerClick(page, action);
+    await expect(notice).toBeVisible();
+    await expect(notice).toContainText("中文字体");
+
+    // Fix the missing pick without closing the notice manually.
+    await pickWenkaiRow(page);
+    await expect(action).toHaveAttribute("aria-disabled", "false");
+    await expect(notice).toBeHidden();
+    await expect.poll(background).not.toBe(blocked);
+    const locate = page.locator(".kit-modebar [data-role='goto']");
+    await pointerClick(page, locate);
+    await expect(locate).toBeFocused();
+    await page.keyboard.type("A");
+    await page.keyboard.press("Enter");
+    const selected = page.locator(".charmap-grid .cur[data-cp='U+0041']");
+    await expect(selected).toHaveAttribute("data-winner", "base");
+
+    // Removing a font changes the button back without reviving old advice.
+    await pickAlloySans(page);
+    await expect(action).toHaveAttribute("aria-disabled", "true");
+    await expect.poll(background).toBe(blocked);
+    await expect(notice).toBeHidden();
+    await expectDisabledNotice(page, "中文字体");
   });
 });

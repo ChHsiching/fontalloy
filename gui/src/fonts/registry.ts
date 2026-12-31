@@ -1,6 +1,8 @@
 import { store, type LoadedFont } from "../state";
 import { readConfig } from "../platform/config";
 import { cssFamily } from "../kit/pickerPopup";
+import type { SceneKind } from "../kit/sceneCard";
+import type { PrecedenceRun, PreviewFace } from "../service/client";
 
 /**
  * The user-facing name of a registered font (round 9, owner item 2):
@@ -13,13 +15,68 @@ export function fontDisplayName(font: LoadedFont): string {
   return font.names?.display ?? font.family;
 }
 
+/** Family names identify typography, not files. Keep two picks with the
+ * same name independent, including a replacement still being loaded. */
+export function availableCssFamily(name: string): string {
+  const taken = new Set([
+    ...store.get().fonts.map((font) => font.cssFamily.toLowerCase()),
+    ...[...document.fonts].map((face) => reportedFamily(face).toLowerCase()),
+  ]);
+  let key = name;
+  for (let n = 2; taken.has(key.toLowerCase()); n++) key = `${name} FA${n}`;
+  return key;
+}
+
 /** One catalog/local/system face to register by URL: href + its slot. */
 export interface CatalogFaceUrl {
   /** The serve's absolute face URL (streamed bytes, cache headers). */
   url: string;
+  /** Allow a losslessly compressed transfer of the same catalog face. */
+  preferWoff?: boolean;
   /** The face's OS/2 weight, as the family document reports it. */
   weight: number;
   style: "normal" | "italic";
+}
+
+// WebKitGTK can return a new JS wrapper for a face that is still in
+// document.fonts. Track its URL by the unique CSS family and slot. No
+// FontFace or font bytes need to stay reachable through this registry.
+type Source = CatalogFaceUrl & { failed?: boolean };
+const sources = new Map<string, Source[]>();
+
+function urlFace(family: string, source: CatalogFaceUrl): FontFace {
+  // Browsers can retain the encoded resource alongside the decoded face.
+  // Keep the original as a CSS fallback if conversion or decoding fails.
+  // A graft has its own raster settings and must never fall back to raw ink.
+  const url = new URL(source.url);
+  const packed = source.preferWoff && !url.searchParams.has("graft");
+  if (packed) url.searchParams.set("webfont", "woff");
+  const fallback = packed ? `, url(${JSON.stringify(source.url)})` : "";
+  return new FontFace(family, `url(${JSON.stringify(url.href)})${fallback}`, {
+    weight: String(source.weight),
+    style: source.style,
+  });
+}
+
+function attachSource(family: string, source: Source, retry = true): void {
+  const entry = urlFace(family, source);
+  document.fonts.add(entry);
+  // The default face is validated before selection. Other weights can
+  // fail much later, for example when a heading first requests Bold.
+  // Replacing the failed object lets CSS request it once more on demand.
+  void entry.loaded.catch(() => {
+    if (!document.fonts.has(entry)) return;
+    if (retry && Object.values(store.get().selected).includes(family)) {
+      document.fonts.delete(entry);
+      attachSource(family, source, false);
+    } else {
+      source.failed = true;
+    }
+  });
+}
+
+export function failedSource(family: string): CatalogFaceUrl | undefined {
+  return sources.get(family)?.find(source => source.failed);
 }
 
 /**
@@ -39,27 +96,180 @@ export function registerCatalogUrlFaces(
   cssFamily: string,
   faces: readonly CatalogFaceUrl[],
 ): void {
+  // A local file group registers one slot at a time.
+  const slots = sources.get(cssFamily) ?? [];
   for (const face of faces) {
-    document.fonts.add(
-      new FontFace(cssFamily, `url(${JSON.stringify(face.url)})`, {
-        weight: String(face.weight),
-        style: face.style,
-      }),
-    );
+    const source = { ...face };
+    slots.push(source);
+    attachSource(cssFamily, source);
   }
+  sources.set(cssFamily, slots);
+}
+
+export type PreviewSurface = "grid" | SceneKind;
+
+export interface PreviewBinding {
+  family: string;
+  /** A single selected face limited to its winning codepoints. */
+  priorityFamily?: string;
+  include?: (cp: number, surface: PreviewSurface) => void;
+  dispose(): void;
+}
+
+// The picker and a font opened alone always use the original face. The
+// paired view can fall back to it while the derived URL is loading.
+function bindPreview(
+  owner: string, source: CatalogFaceUrl, subset: boolean, onFailure: () => void,
+  scope?: PrecedenceRun[],
+): PreviewBinding {
+  const name = availableCssFamily(`${owner} Preview ${++previewId}`);
+  const family = `${cssFamily(name)},${cssFamily(owner)}`;
+  const priorityFamily = scope ? cssFamily(name) : undefined;
+  const register = (entry: FontFace) => {
+    entry.display = "swap";
+    document.fonts.add(entry);
+    // A disposed face can reject after a new pick or page has landed.
+    void entry.loaded.catch(() => {
+      if (document.fonts.has(entry)) onFailure();
+    });
+  };
+  if (!subset) {
+    const entry = urlFace(name, source);
+    // Full faces also need a scope mask when they precede the base.
+    if (scope) {
+      entry.unicodeRange = scope.map(({ start, end }) =>
+        `U+${start.toString(16)}-${end.toString(16)}`,
+      ).join(",");
+    }
+    register(entry);
+    return { family, priorityFamily, dispose: () => document.fonts.delete(entry) };
+  }
+
+  // A page and the scene cards update independently. Cards using the
+  // same face share one worker request, capped at 2048 codepoints.
+  type Group = "grid" | "scenes";
+  interface Part {
+    entries: FontFace[];
+    chars: Set<number>;
+    latest?: Set<number>;
+  }
+  const parts = new Map<Group, Part>();
+  const cards = new Map<PreviewSurface, Set<number>>();
+  const pending = new Map<PreviewSurface, Set<number>>();
+  const flush = async (group: Group, chars: Set<number>) => {
+    const prior = parts.get(group);
+    if (prior) {
+      prior.latest = chars;
+      if ([...chars].every(cp => prior.chars.has(cp))) return;
+      // Coalesce rapid typing or paging while a conversion is running.
+      const loading = prior.entries.filter(entry => entry.status === "loading");
+      if (loading.length) {
+        await Promise.allSettled(loading.map(entry => entry.loaded));
+        if (parts.get(group) !== prior || prior.latest !== chars) return;
+      }
+      for (const entry of prior.entries) document.fonts.delete(entry);
+    }
+    const sorted = [...chars].sort((a, b) => a - b);
+    const entries = [];
+    for (let i = 0; i < sorted.length; i += 2048) {
+      const codes = sorted.slice(i, i + 2048).map(cp => cp.toString(16).toUpperCase());
+      const url = new URL(source.url);
+      url.searchParams.set("chars", codes.join("."));
+      // The rasterizer needs reference glyphs even on a short page.
+      // Only the requested characters may participate in font selection.
+      url.searchParams.set("context", "autohint");
+      const entry = urlFace(name, { ...source, url: url.href });
+      entry.unicodeRange = codes.map(code => `U+${code}`).join(",");
+      register(entry);
+      entries.push(entry);
+    }
+    parts.set(group, { entries, chars });
+  };
+  const collect = () => {
+    const grid = pending.get("grid");
+    if (grid) {
+      pending.delete("grid");
+      void flush("grid", grid);
+    }
+    if (!pending.size) return;
+    // Typing can repaint the document alone. Keep code and terminal
+    // characters available when replacing its previous subset.
+    for (const [kind, chars] of pending) cards.set(kind, chars);
+    pending.clear();
+    const union = new Set<number>();
+    for (const chars of cards.values()) for (const cp of chars) union.add(cp);
+    void flush("scenes", union);
+  };
+  return {
+    family, priorityFamily,
+    include(cp, surface) {
+      if (!pending.size) queueMicrotask(collect);
+      let batch = pending.get(surface);
+      if (!batch) {
+        batch = new Set();
+        pending.set(surface, batch);
+      }
+      batch.add(cp);
+    },
+    dispose() {
+      pending.clear();
+      cards.clear();
+      for (const { entries } of parts.values()) {
+        for (const entry of entries) document.fonts.delete(entry);
+      }
+      parts.clear();
+    },
+  };
+}
+
+let previewId = 0;
+
+export function bindPreviewFaces(
+  selections: Array<{ family: string; face: PreviewFace; scope?: PrecedenceRun[] }>,
+  onFailure: (binding: PreviewBinding) => void,
+): Map<PreviewFace, PreviewBinding> {
+  const bindings = new Map<PreviewFace, PreviewBinding>();
+  const active = new Map<string, PreviewBinding>();
+  for (const { family, face, scope } of selections) {
+    const style = face.italic ? "italic" : "normal";
+    const source = sources.get(family)?.find(entry =>
+      entry.weight === face.weight && entry.style === style,
+    );
+    if (!source) continue;
+    const url = new URL(source.url);
+    if (face.graft) url.searchParams.set("graft", face.graft);
+    if (face.target_em !== undefined) {
+      url.searchParams.set("em", String(face.target_em));
+      url.searchParams.set("scale", String(face.scale));
+      if (face.grid) url.searchParams.set("grid", face.grid);
+    }
+    // Headings can reuse a donor URL with a different set of winners.
+    // Never mix their character ranges into a scoped paragraph face.
+    let binding = scope ? undefined : active.get(url.href);
+    if (!binding) {
+      const created = bindPreview(
+        family, { ...source, url: url.href }, !!face.subset, () => onFailure(created), scope,
+      );
+      if (!face.graft) created.family = cssFamily(family);
+      binding = created;
+      if (!scope) active.set(url.href, binding);
+    }
+    bindings.set(face, binding);
+  }
+  return bindings;
 }
 
 /**
  * The css family name as the FontFace API reports it. A URL-source
  * FontFace's ``family`` is re-serialized through the CSS grammar — a
  * spaced family like ``Alloy Wide`` reads back as ``"Alloy Wide"``
- * WITH quotes, so every family-keyed comparison normalizes the quotes
- * away first.
+ * WITH quotes. Undo the escapes on literal quotes and backslashes
+ * inside that string as well, or the face survives a repeat-click.
  */
 function reportedFamily(face: FontFace): string {
   const name = face.family;
   return name.length > 1 && name.startsWith('"') && name.endsWith('"')
-    ? name.slice(1, -1)
+    ? name.slice(1, -1).replace(/\\(["\\])/g, "$1")
     : name;
 }
 
@@ -70,12 +280,11 @@ function reportedFamily(face: FontFace): string {
  * so a re-pick re-registers from scratch. Repeat-click unload keeps
  * working across the whole cycle.
  *
- * Scoped to one css family key; a catalog family's key is its manifest
- * id, so a same-named LOCAL load colliding with it (a family whose
- * manifest id equals its name-table family) is evicted with it — the
- * acceptable edge, re-loadable from either side.
+ * Evict only this registration. Two selected files with the same
+ * name-table family can have different CSS keys.
  */
 export function evictCssFamily(cssFamily: string): void {
+  sources.delete(cssFamily);
   for (const face of [...document.fonts]) {
     if (reportedFamily(face) === cssFamily) document.fonts.delete(face);
   }
@@ -252,19 +461,14 @@ export function describeFontFileFailure(
  * the family's faces are evicted and the rejection carries the
  * timeout, so the caller's existing error handling (the picker's error
  * line, the outcome card) states it — the flow fails loudly instead of
- * hanging. A genuine load REJECTION (corrupt bytes, a 404) passes
- * through — only the never-settling fetch warrants eviction — with
- * one repair: a rejection whose message is the BROWSER's own runtime
- * English network wording rides {@link localizedFontLoadError}, so
- * the failure surfaces never show the untranslated original. The
- * config seam `testFontLoadBudgetMs` overrides the budget for the
- * e2e regression specs only.
+ * hanging. A rejected FontFace also has a permanent error state.
+ * Discard that registration so another pick can retry from the URL.
  */
 export async function loadDefaultSlotWithBudget(cssKey: string): Promise<void> {
   const budgetMs = readConfig().testFontLoadBudgetMs ?? FONT_LOAD_BUDGET_MS;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    await Promise.race([
+    const loaded = await Promise.race([
       document.fonts.load(`16px ${cssFamily(cssKey)}`),
       new Promise<never>((_, reject) => {
         timer = setTimeout(
@@ -278,17 +482,9 @@ export async function loadDefaultSlotWithBudget(cssKey: string): Promise<void> {
         );
       }),
     ]);
+    if (loaded.length === 0) throw new Error("未找到可预览的字体。");
   } catch (err) {
-    if (err instanceof FontLoadBudgetError) {
-      // The stuck face must leave the set: a loading FontFace parked
-      // on document.fonts keeps the set's ready promise pending
-      // forever — the very wedge this budget exists to end.
-      evictCssFamily(cssKey);
-      throw err;
-    }
-    // A genuine rejection keeps its identity — but a message the
-    // browser itself worded (a NetworkError's runtime English) must
-    // not reach an error surface untranslated.
+    evictCssFamily(cssKey);
     throw localizedFontLoadError(err);
   } finally {
     if (timer !== undefined) clearTimeout(timer);

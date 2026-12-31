@@ -13,6 +13,7 @@ Request (all bodies JSON)::
     {
       "picks":   {"base": "<font ref>", "donors": ["<font ref>", ...]},
       "rules":   [ ...the recipe rule schema, declaration order... ],
+      "preview": {"weight_mode": "union", "normalization": {"mode": "plain"}},
       "sets":    { "name": ["0x4E00-0x9FFF", ...] },
       "universe": {"intervals": ["0x41", "0x4E00-0x9FFF"]}
     }
@@ -22,6 +23,12 @@ Request (all bodies JSON)::
   forms: path strings (resolved against the serve process's working
   directory), path#face pins, or catalog ``{family, variant, pattern}``
   mappings resolved against the serve's manifest.
+- ``preview`` optionally selects the regular output slot for a live workspace.
+  Its optional ``samples`` maps heading weights (600 and 700) to the text to
+  resolve at those weights. Only slots distinct from the default return a
+  separate document, restricted to the requested characters.
+  Its weight and normalization options follow the recipe. Without it the
+  document reports the union of each family's coverage as before.
 - ``rules``/``sets`` are the recipe schema, parsed by the recipe's own
   code — one validation path, never duplicated. Codepoint targets are
   integers in JSON (YAML's ``0x4E2D`` literal has no JSON spelling).
@@ -80,12 +87,16 @@ from pathlib import Path
 from typing import Any
 
 from fontalloy_core.errors import RecipeError
-from fontalloy_core.load import load_faces
-from fontalloy_core.placeholder import face_coverage
+from fontalloy_core.family_docs import FaceScan, FamilyDocuments
+from fontalloy_core.local_fonts import LocalFonts
+from fontalloy_core.normalize import apply_quote_dash_policy
+from fontalloy_core.preview_matrix import Preview, pick_scans, plan_preview
+from fontalloy_core.preview_raster import PreviewBases
 from fontalloy_core.precedence import (
     BUILTIN_NAMED_SETS,
     SET,
     VIA_DEFAULT,
+    VIA_POLICY,
     Interval,
     compress_intervals,
     default_font_order,
@@ -94,10 +105,10 @@ from fontalloy_core.precedence import (
     resolve_precedence,
     winner_selection_order,
 )
-from fontalloy_core.recipe import _parse_interval, parse_recipe
+from fontalloy_core.recipe import Recipe, _parse_interval, parse_recipe
 
 #: The request's top-level fields (mirrors the recipe field discipline).
-REQUEST_FIELDS = ("picks", "rules", "sets", "universe")
+REQUEST_FIELDS = ("picks", "rules", "sets", "universe", "preview")
 
 #: The picks object's fields.
 _PICKS_FIELDS = ("base", "donors")
@@ -109,6 +120,9 @@ def resolve_document(
     root: Path | str,
     manifest: Path | str | None = None,
     fonts_dir: Path | str | None = None,
+    scans: LocalFonts | None = None,
+    catalog: FamilyDocuments | None = None,
+    preview_bases: PreviewBases | None = None,
 ) -> dict[str, Any]:
     """Resolve one precedence request to its response document.
 
@@ -118,7 +132,9 @@ def resolve_document(
     raises for unresolvable font references — the serve maps both to a
     400 response.
     """
-    picks, rules_raw, sets_raw, universe = _parse_request(body)
+    picks, rules_raw, sets_raw, universe, options = _parse_request(body)
+    settings = dict(options or {})
+    samples = settings.pop("samples", {})
 
     # The same validation a build submission goes through — picks,
     # rules, and sets ARE the recipe's fields, parsed by its code.
@@ -128,6 +144,7 @@ def resolve_document(
             "donors": picks.get("donors", []),
             "rules": rules_raw,
             "sets": sets_raw,
+            **settings,
         },
         root,
     )
@@ -138,18 +155,41 @@ def resolve_document(
 
         recipe = _resolve_catalog(recipe, manifest, fonts_dir)
 
-    # Coverage per pick: the honest supply every absence-never-overrides
-    # decision draws on — placeholder-aware, unioned over the pick's
-    # faces (a collection pick supplies what any of its faces supply).
-    coverages: dict[str, set[int]] = {
-        "base": _pick_coverage(recipe.base, "base font")
-    }
-    for index, ref in enumerate(recipe.donors):
-        coverages[f"donor-{index}"] = _pick_coverage(ref, f"donor font {index}")
+    groups = pick_scans(recipe, scans or LocalFonts(), catalog)
+    preview = plan_preview(recipe, groups, bases=preview_bases) if options is not None else None
+    doc = _resolve_slot(recipe, groups, universe, preview)
+    if preview and preview.slots > 1:
+        for weight, text in samples.items():
+            variant = plan_preview(recipe, groups, requested=int(weight), bases=preview_bases)
+            if (variant.weight, variant.italic) == (preview.weight, preview.italic):
+                continue
+            doc.setdefault("samples", {})[weight] = _resolve_slot(
+                recipe, groups, universe, variant, set(map(ord, text)),
+            )
+    return doc
 
+
+def _resolve_slot(
+    recipe: Recipe, groups: dict[str, list[FaceScan]], universe: tuple[Interval, ...] | None,
+    preview: Preview | None, sample: set[int] | None = None,
+) -> dict[str, Any]:
+    if preview is not None:
+        groups = {key: [face] for key, face in preview.faces.items()}
+    coverages = {
+        key: {
+            cp for face in faces
+            for start, end in face.intervals for cp in range(start, end + 1)
+        }
+        for key, faces in groups.items()
+    }
+    if sample is not None:
+        for covered in coverages.values():
+            covered.intersection_update(sample)
     named_sets = {**BUILTIN_NAMED_SETS, **recipe.named_sets}
-    resolution = resolve_precedence(
-        recipe.rules, coverages=coverages, named_sets=named_sets
+    resolution = apply_quote_dash_policy(
+        resolve_precedence(recipe.rules, coverages=coverages, named_sets=named_sets),
+        coverages,
+        recipe.normalization,
     )
 
     table = resolution.effective_table
@@ -162,7 +202,7 @@ def resolve_document(
         )
 
     return _document(
-        recipe.rules, coverages, named_sets, universe, table, resolution.conflicts
+        recipe.rules, coverages, named_sets, universe, table, resolution.conflicts, preview
     )
 
 
@@ -171,7 +211,7 @@ def resolve_document(
 
 def _parse_request(
     body: object,
-) -> tuple[dict, object, object, tuple[Interval, ...] | None]:
+) -> tuple[dict, object, object, tuple[Interval, ...] | None, dict | None]:
     """Split the request into picks/rules/sets/universe, strictly."""
     if not isinstance(body, dict):
         raise RecipeError(
@@ -184,7 +224,7 @@ def _parse_request(
             f"unknown precedence field {unknown[0]!r} "
             f"(the request accepts: {', '.join(REQUEST_FIELDS)})"
         )
-    picks = body["picks"]
+    picks = body.get("picks")
     if not isinstance(picks, dict):
         raise RecipeError(
             "precedence field 'picks' must be a mapping with 'base' (a font "
@@ -205,11 +245,22 @@ def _parse_request(
         raise RecipeError(
             "precedence field 'picks.donors' must be a list of font references"
         )
+    options = body.get("preview")
+    if options is not None and (
+        not isinstance(options, dict) or set(options) - {"weight_mode", "normalization", "samples"}
+    ):
+        raise RecipeError("preview accepts only 'weight_mode', 'normalization' and 'samples'")
+    samples = (options or {}).get("samples", {})
+    if not isinstance(samples, dict) or set(samples) - {"600", "700"} or any(
+        not isinstance(text, str) for text in samples.values()
+    ):
+        raise RecipeError("preview.samples must map heading weights ('600' or '700') to text")
     return (
         picks,
         body.get("rules"),
         body.get("sets"),
         _parse_universe(body.get("universe")),
+        options,
     )
 
 
@@ -275,18 +326,6 @@ def _interval_covers(
     return codepoint <= intervals[index][1]
 
 
-def _pick_coverage(ref, role: str) -> set[int]:
-    """One pick's honest coverage: the placeholder-aware union over the
-    faces its reference selects (the same loading a build performs)."""
-    union: set[int] = set()
-    for face in load_faces(ref, role=role):
-        union |= set(face_coverage(face.font).codepoints)
-    return union
-
-
-# --- response assembly -----------------------------------------------------
-
-
 def _document(
     rules,
     coverages: dict[str, set[int]],
@@ -294,6 +333,7 @@ def _document(
     universe: tuple[Interval, ...] | None,
     table,
     conflicts,
+    preview: Preview | None,
 ) -> dict[str, Any]:
     """The response document: runs, counts, conflicts — deterministic."""
     ordered = winner_selection_order(rules)
@@ -306,7 +346,10 @@ def _document(
     for entry in table:
         declared = _declared_document(entry, by_index, ordered, named_sets)
         adjusted = _is_adjusted(entry, declared, default_list, coverages)
-        key = (entry.winner, entry.via, entry.kind, repr(declared), adjusted)
+        advance = None
+        if preview is not None and preview.grid is not None and entry.winner != "base":
+            advance = preview.grid.advance_for(entry.codepoint) / preview.upem
+        key = (entry.winner, entry.via, entry.kind, repr(declared), adjusted, advance)
         if (
             current is not None
             and current_key == key
@@ -324,9 +367,12 @@ def _document(
                 "adjusted": adjusted,
             }
             current_key = key
+            if advance is not None:
+                current["advance_em"] = advance
             runs.append(current)
         counts[entry.kind] += 1
     return {
+        **({"preview": preview.document()} if preview is not None else {}),
         "fonts": default_list,
         "rules": len(rules),
         "codepoints": len(table),
@@ -360,7 +406,7 @@ def _declared_document(
     only default-decided codepoints need the covering walk, through the
     module's own winner-selection order and ``covers`` predicate.
     """
-    if entry.via != VIA_DEFAULT:
+    if entry.via not in (VIA_DEFAULT, VIA_POLICY):
         index = int(entry.via.split("-", 1)[1])
     else:
         index = next(

@@ -18,9 +18,8 @@ face for its base side (stated in the borrow table) — resolve the
 precedence rules — layered rules at every
 granularity, absence never overrides — into the effective table, plan
 the normalization per slot (ADR-0003, issue #8: upem unified by
-s0 = U/u, the auto school's scale k by default — the grid term capped
-by the optical ratio — with the bare schools as the recipe's knobs,
-UAX #11 advances), graft the donor glyphs into each slot's base
+s0 = U/u, native donor advances by default, optional auto, grid and
+optical schools with UAX #11 advances), graft the donor glyphs into each slot's base
 container per the effective table with a rebuilt cmap (the base is the
 container, ADR-0001), each donor glyph normalized onto that base
 face's metrics, rewrite each slot's output identity — the name record
@@ -52,6 +51,7 @@ from __future__ import annotations
 import os
 import time
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -59,6 +59,7 @@ from typing import Any, NamedTuple
 from fontTools.ttLib import TTFont
 
 from fontalloy_core.assets import resolve_recipe_fonts
+from fontalloy_core.atomic import atomic_target
 from fontalloy_core.errors import BuildCancelled, BuildError
 
 #: Ticket #41: a deterministic per-stage delay (milliseconds) for the
@@ -85,6 +86,7 @@ from fontalloy_core.matrix import DonorPool, MatrixSlot, plan_matrix
 from fontalloy_core.normalize import (
     HAN_COMMON_FIRST,
     HAN_COMMON_LAST,
+    DonorMetrics,
     NormalizationPlan,
     apply_quote_dash_policy,
     latin_advance,
@@ -92,7 +94,9 @@ from fontalloy_core.normalize import (
 )
 from fontalloy_core.output import (
     OUTPUT_FORMATS,
+    compact_collection_face,
     output_timestamp,
+    release_font,
     save_output,
 )
 from fontalloy_core.placeholder import face_coverage
@@ -126,6 +130,7 @@ from fontalloy_core.rewrite import (
     OutputNaming,
     apply_os2_corrections,
     apply_output_identity,
+    apply_weight_identity,
 )
 
 
@@ -201,6 +206,7 @@ def build(
     return build_recipe(
         recipe,
         output_path,
+        _recipe_path=Path(recipe_path),
         report_path=report_path,
         output_format=output_format,
         manifest=manifest,
@@ -219,6 +225,7 @@ def build_recipe(
     recipe: Recipe,
     output_path: Path | str | None = None,
     *,
+    _recipe_path: Path | None = None,
     report_path: Path | str | None = None,
     output_format: str | None = None,
     manifest: Path | str | None = None,
@@ -238,6 +245,88 @@ def build_recipe(
     catalog; see :func:`build`).
     """
 
+    if recipe.base.is_catalog_ref or any(
+        ref.is_catalog_ref for ref in recipe.donors
+    ):
+        recipe = _resolve_catalog(recipe, manifest, fonts_dir)
+
+    fmt = output_format if output_format is not None else recipe.output.format
+    if fmt not in OUTPUT_FORMATS:
+        raise BuildError(
+            f"unknown output format {fmt!r} "
+            f"(the build accepts: {', '.join(OUTPUT_FORMATS)})"
+        )
+    output = (
+        Path(output_path)
+        if output_path is not None
+        else Path(f"fontalloy.{fmt}")
+    )
+
+    report = Path(report_path) if report_path is not None else output.with_suffix(".report.json")
+    html = report.with_suffix(".html")
+    inputs = set(_source_files(recipe))
+    for ref in (recipe.base, *recipe.donors):
+        inputs.update(ref.paths)
+        if ref.path is not None:
+            inputs.add(ref.path)
+    if _recipe_path is not None:
+        inputs.add(_recipe_path)
+    if manifest is not None or DEFAULT_MANIFEST.is_file():
+        inputs.add(Path(manifest) if manifest is not None else DEFAULT_MANIFEST)
+    _check_destinations((output, report, html), inputs)
+
+    # Stage all three siblings. Failure or cancellation, including during
+    # readback and report generation, must leave previous results intact.
+    try:
+        with ExitStack() as files:
+            staged_font = files.enter_context(atomic_target(output))
+            staged_report = files.enter_context(atomic_target(report))
+            staged_html = files.enter_context(atomic_target(html))
+            with ExitStack() as fonts:
+                verification = _build_staged(
+                    recipe, fmt, output, staged_font, fonts, progress, cancelled
+                )
+            verification.write(staged_report)
+            staged_html.write_text(render_html(verification), encoding="utf-8")
+            if cancelled is not None and cancelled():
+                raise BuildCancelled()
+    except OSError as exc:
+        raise BuildError(f"cannot write the output font or verification report: {exc}") from None
+
+    return BuildOutput(
+        font_path=output,
+        report_path=report,
+        report=verification,
+        format=fmt,
+        report_html_path=html,
+    )
+
+
+def _check_destinations(outputs: tuple[Path, ...], inputs: set[Path]) -> None:
+    """Reject aliases, including symlinks, hard links and implicit report names."""
+    def overlaps(left: Path, right: Path) -> bool:
+        if left.resolve() == right.resolve():
+            return True
+        return left.exists() and right.exists() and left.samefile(right)
+
+    for index, path in enumerate(outputs):
+        if any(overlaps(path, source) for source in inputs):
+            raise BuildError(f"output would overwrite an input file: {path}")
+        if any(overlaps(path, other) for other in outputs[:index]):
+            raise BuildError(f"output and report destinations overlap: {path}")
+        if path.is_dir():
+            raise BuildError(f"output or report destination is a directory: {path}")
+
+
+def _build_staged(
+    recipe: Recipe,
+    fmt: str,
+    output: Path,
+    staged: Path,
+    fonts: ExitStack,
+    progress: Callable[[str, dict[str, Any] | None], None] | None,
+    cancelled: Callable[[], bool] | None,
+) -> VerificationReport:
     # Round 13 (owner item 5): the stage callback carries the facts the
     # pipeline already knows alongside the stage name — the live
     # quantitative readout the build panel shows beside the elapsed
@@ -270,30 +359,11 @@ def build_recipe(
         if progress is not None and stage_now is not None:
             progress(stage_now, facts)
 
-    if recipe.base.is_catalog_ref or any(
-        ref.is_catalog_ref for ref in recipe.donors
-    ):
-        recipe = _resolve_catalog(recipe, manifest, fonts_dir)
-
-    fmt = output_format if output_format is not None else recipe.output.format
-    if fmt not in OUTPUT_FORMATS:
-        raise BuildError(
-            f"unknown output format {fmt!r} "
-            f"(the build accepts: {', '.join(OUTPUT_FORMATS)})"
-        )
-    output = (
-        Path(output_path)
-        if output_path is not None
-        else Path(f"fontalloy.{fmt}")
-    )
-
-    # The base faces the matrix draws from: a pinned face contributes
-    # one, an unpinned file all of them. The one-face rule for the
-    # single-file formats moves to the slot-count check below, so a
-    # weights selection of one slot can stand in for a face pin.
     _stage("loading", _source_facts(recipe))
     _verify_pinned_sources(recipe)
     bases = load_faces(recipe.base, role="base font")
+    for base in bases:
+        fonts.callback(release_font, base.font)
     # A base pattern that over-matches (two name-table families in one
     # directory — a cut prefix that also prefixes another family's
     # files) would silently mix families into one output: every face is
@@ -311,10 +381,10 @@ def build_recipe(
     # report, never silent.
     bases, skipped_base_faces = resolve_base_faces(bases)
     pools: dict[str, DonorPool] = {}
-    loaded_donors: list[LoadedFace] = []
     for index, ref in enumerate(recipe.donors):
         faces = load_faces(ref, role=f"donor font {index}")
-        loaded_donors.extend(faces)
+        for face in faces:
+            fonts.callback(release_font, face.font)
         pools[f"donor-{index}"] = _donor_pool(f"donor-{index}", faces, ref, index)
 
     _stage("planning")
@@ -322,7 +392,9 @@ def build_recipe(
     # — an explicit selection the union must not expand; an unpinned
     # base with no weights selection gets the weight union (issue #27).
     slots = plan_matrix(
-        bases, pools, recipe.weights, union=recipe.base.face is None
+        bases, pools, recipe.weights,
+        union=recipe.base.face is None and recipe.weight_mode != "base",
+        donor_only=recipe.weight_mode == "donor",
     )
     # Round 26 (owner report): the output collection's FACE ORDER is
     # weight-ascending, upright before italic — the glob's alphabetical
@@ -333,6 +405,9 @@ def build_recipe(
     slots = tuple(
         sorted(slots, key=lambda slot: (slot.base.info.weight, slot.base.info.italic))
     )
+    for slot in slots:
+        if slot.borrowed_base is not None:
+            fonts.callback(release_font, slot.base.font)
     if fmt != "ttc" and len(slots) > 1:
         if recipe.weights:
             raise BuildError(
@@ -354,6 +429,16 @@ def build_recipe(
         )
     _facts({"slots": len(slots)})
 
+    # Some families label several weights "Regular" even in the
+    # typographic name. Such faces would have identical PostScript
+    # names and be indistinguishable after installation. Use the actual
+    # matrix identities for the entire set when source names collide.
+    styles = {slot.base.info.subfamily.replace(" ", "").casefold() for slot in slots}
+    if len(styles) != len(slots):
+        for slot in slots:
+            info = slot.base.info
+            apply_weight_identity(slot.base.font, info.weight, info.italic)
+
     try:
         timestamp = output_timestamp([slot.base.font for slot in slots])
         # The source records' coverage counts, read while the faces are
@@ -371,6 +456,17 @@ def build_recipe(
             donor_id: _pool_placeholders(pool)
             for donor_id, pool in pools.items()
         }
+        # Coverage includes the entire donor pool. After this point only
+        # the chosen faces are needed, some by more than one output slot.
+        last_use = {
+            match.face.font: index
+            for index, slot in enumerate(slots, start=1)
+            for match in slot.donors
+        }
+        for pool in pools.values():
+            for face in pool.faces:
+                if face.font not in last_use:
+                    release_font(face.font)
         # Stage: resolve the precedence rules into the effective table —
         # per slot, since each slot's container is its own output face —
         # then apply the quote/dash width policy (ADR-0003's locale
@@ -419,10 +515,9 @@ def build_recipe(
         # Stage: graft the donor glyphs into each slot's base container
         # and rebuild the cmap (ADR-0001), each glyph normalized onto
         # that slot's base face metrics (ADR-0003, issue #8: upem
-        # unified by s0 = U/u, the auto school's scale k by default —
-        # the grid term capped by the optical ratio — with the bare
-        # schools as the recipe's knobs, UAX #11 advances, usWin grown
-        # only to prevent clipping). A donor face may serve several
+        # unified by s0 = U/u, original advances by default, optional
+        # harmonization and UAX #11 advances, usWin grown only to
+        # prevent clipping). A donor face may serve several
         # slots; grafting takes private glyph copies, so each slot's
         # graft and normalization plan are independent.
         #
@@ -431,32 +526,38 @@ def build_recipe(
         # started from (a variable base's instance, not the file's
         # default) — and the plans' k/s0 per donor are kept for the
         # report's normalization records.
-        _stage(
-            "grafting",
-            {
-                "slots": len(slots),
-                "codepoints": sum(
-                    len(resolution.effective_table) for resolution in resolutions
-                ),
-            },
-        )
+        graft_facts = {
+            "slots": len(slots),
+            "codepoints": sum(len(r.effective_table) for r in resolutions),
+        }
+        _stage("grafting", {**graft_facts, "slot": 1} if len(slots) > 1 else graft_facts)
         base_snapshots = [_face_snapshot(slot.base.font) for slot in slots]
+        completed: list[TTFont] = []
         slot_normalization: list[tuple[DonorNormalizationRecord, ...]] = []
-        for slot, resolution in zip(slots, resolutions):
+        omitted_features: list[tuple[str, ...]] = []
+        measured_donors: dict[TTFont, DonorMetrics] = {}
+        for index, (slot, resolution) in enumerate(zip(slots, resolutions), start=1):
+            if index > 1:
+                _check_cancelled()
+                _facts({**graft_facts, "slot": index})
             donor_fonts = {
                 match.donor_id: match.face.font for match in slot.donors
             }
             plan = plan_normalization(
-                slot.base.font, donor_fonts, recipe.normalization
+                slot.base.font, donor_fonts, recipe.normalization, measured=measured_donors
             )
             slot_normalization.append(_normalization_records(plan, donor_fonts))
-            graft_effective_glyphs(
+            omitted = graft_effective_glyphs(
                 slot.base.font,
                 donor_fonts,
                 resolution.effective_table,
                 plan,
                 cancelled=cancelled,
             )
+            omitted_features.append(omitted)
+            for donor in donor_fonts.values():
+                if last_use[donor] == index:
+                    release_font(donor)
             # Stage: rewrite the output identity — the full name record
             # set (both platform encodings, nameID 16/17 consistent with
             # 1/2) and the OS/2 corrections (xAvgCharWidth, PANOSE mono)
@@ -464,11 +565,21 @@ def build_recipe(
             # rewritten font. Each slot's container carries its own
             # subfamily, so the slots become the output family's
             # weight/style variants.
-            _stage("rewriting", {"faces": len(slots)})
+            # Compact completed faces as we go. The collection is still
+            # grafting until the final slot reaches its identity rewrite.
+            _check_cancelled()
+            if index == len(slots):
+                _stage("rewriting", {"faces": len(slots)})
             apply_output_identity(
                 slot.base.font, OutputNaming(recipe.output.family)
             )
             apply_os2_corrections(slot.base.font)
+            if fmt == "ttc" and len(slots) > 1:
+                compact = compact_collection_face(slot.base.font, timestamp)
+                fonts.callback(release_font, compact)
+                completed.append(compact)
+            else:
+                completed.append(slot.base.font)
 
         # Stage: write the output at the single reproducible boundary —
         # pinned head timestamps, no recalculation, TTC dedup on. The
@@ -479,17 +590,12 @@ def build_recipe(
             "saving",
             {
                 "format": fmt,
-                "bytes_est": _estimated_output_bytes(recipe, fmt, len(slots)),
+                "bytes_est": _estimated_output_bytes(recipe, completed),
             },
         )
-        save_output(
-            [slot.base.font for slot in slots], output, fmt, timestamp=timestamp
-        )
+        save_output(completed, staged, fmt, timestamp=timestamp)
     finally:
-        for base in bases:
-            base.font.close()
-        for donor in loaded_donors:
-            donor.font.close()
+        fonts.close()
 
     # Read the built font back: the report's in_output flags record what
     # the output cmap actually covers, not what the pipeline intended —
@@ -499,13 +605,16 @@ def build_recipe(
     _stage(
         "reporting", {"checks": 2 * len(slots) + len(recipe.rules)}
     )
-    readback = _read_back(output, fmt, len(slots))
-    try:
-        output_cmaps = [set(font.getBestCmap()) for font in readback]
-        output_snapshots = [_face_snapshot(font) for font in readback]
-    finally:
-        for font in readback:
-            font.close()
+    output_cmaps = []
+    output_snapshots = []
+    for index in range(len(slots)):
+        _check_cancelled()
+        font = TTFont(staged, fontNumber=index if fmt == "ttc" else -1, lazy=True)
+        try:
+            output_cmaps.append(set(font.getBestCmap()))
+            output_snapshots.append(_face_snapshot(font))
+        finally:
+            release_font(font)
     per_slot_provenance = [
         _provenance(resolution, output_cmap)
         for resolution, output_cmap in zip(resolutions, output_cmaps)
@@ -533,7 +642,7 @@ def build_recipe(
         sources=sources,
         provenance=per_slot_provenance[0],
         output_path=output,
-        output_sha256=file_sha256(output),
+        output_sha256=file_sha256(staged),
         rules=tuple(
             RuleRecord(
                 id=rule_id(index),
@@ -585,6 +694,7 @@ def build_recipe(
                 italic=slot.base.info.italic,
                 base_face=slot.base.info.face_index,
                 base_borrow=slot.borrowed_base,
+                omitted_features=omitted_features[index],
                 borrows=tuple(
                     BorrowRecord(
                         donor=match.donor_id,
@@ -620,34 +730,7 @@ def build_recipe(
         ),
     )
 
-    if report_path is None:
-        report_path = output.with_name(f"{output.stem}.report.json")
-    report_path = Path(report_path)
-    try:
-        report.write(report_path)
-    except OSError as exc:
-        raise BuildError(
-            f"cannot write the verification report: {report_path} ({exc})"
-        ) from None
-
-    # The human-readable form, rendered beside the machine form (issue
-    # #12): the same deterministic content as the JSON.
-    report_html_path = report_path.with_suffix(".html")
-    try:
-        report_html_path.write_text(render_html(report), encoding="utf-8")
-    except OSError as exc:
-        raise BuildError(
-            f"cannot write the rendered verification report: "
-            f"{report_html_path} ({exc})"
-        ) from None
-
-    return BuildOutput(
-        font_path=output,
-        report_path=report_path,
-        report=report,
-        format=fmt,
-        report_html_path=report_html_path,
-    )
+    return report
 
 
 def _source_files(recipe: Recipe) -> list[Path]:
@@ -659,9 +742,10 @@ def _source_files(recipe: Recipe) -> list[Path]:
     """
     files: dict[str, Path] = {}
     for ref in [recipe.base, *recipe.donors]:
-        path = ref.artifact if ref.artifact is not None else ref.path
-        if path is not None:
-            files.setdefault(str(path), Path(path))
+        paths = (ref.artifact,) if ref.artifact else ref.paths or (ref.path,)
+        for path in paths:
+            if path is not None:
+                files.setdefault(str(path), Path(path))
     return list(files.values())
 
 
@@ -681,17 +765,11 @@ def _source_facts(recipe: Recipe) -> dict[str, Any]:
     return {"files": len(files), "bytes": total}
 
 
-def _estimated_output_bytes(
-    recipe: Recipe, fmt: str, slots: int
-) -> int:
-    """The saving stage's rough size estimate from the source bytes.
-
-    One grafted copy per slot for a collection, the plain source total
-    otherwise — a scale reference while the write runs, never a promise
-    (the exact size lands on the done document).
-    """
-    total = _source_facts(recipe)["bytes"]
-    return total * (slots if fmt == "ttc" else 1)
+def _estimated_output_bytes(recipe: Recipe, completed: list[TTFont]) -> int:
+    """Use the actual encoded tables for collections, before TTC sharing."""
+    if len(completed) == 1:
+        return _source_facts(recipe)["bytes"]
+    return sum(table.length for font in completed for table in font.reader.tables.values())
 
 
 def _resolve_catalog(
@@ -835,15 +913,6 @@ def _pool_placeholders(pool: DonorPool) -> int:
     return len(union)
 
 
-def _read_back(output: Path, fmt: str, face_count: int) -> list[TTFont]:
-    """The built font's own faces, opened for the honest readback.
-
-    A woff2 output decodes on load like any other flavor; the report
-    always measures what is on disk.
-    """
-    if fmt == "ttc":
-        return [TTFont(output, fontNumber=index) for index in range(face_count)]
-    return [TTFont(output)]
 
 
 class _FaceSnapshot(NamedTuple):

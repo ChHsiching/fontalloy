@@ -28,6 +28,7 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+import ssl
 import time
 import urllib.error
 import urllib.request
@@ -35,6 +36,7 @@ import zipfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
+from http.client import HTTPException, IncompleteRead
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -144,6 +146,20 @@ def _download_verified(entry: CatalogEntry, target: Path) -> None:
     )
 
 
+class InterruptedDownload(AssetsError):
+    """A transport interruption that can be retried against the same pin."""
+
+
+def _interrupted(exc: OSError | HTTPException) -> bool:
+    if isinstance(exc, urllib.error.HTTPError):
+        # Leave server-directed waits and rate limits to an explicit retry.
+        return exc.code in (408, 500, 502, 503, 504) and not (
+            exc.headers and exc.headers.get("Retry-After")
+        )
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    return isinstance(reason, (ConnectionError, TimeoutError, ssl.SSLEOFError, IncompleteRead))
+
+
 def download_verified(
     url: str,
     target: Path,
@@ -151,6 +167,7 @@ def download_verified(
     *,
     describe: str,
     on_chunk: Callable[[int, int | None], None] | None = None,
+    timeout: float = _TIMEOUT_SECONDS,
 ) -> None:
     """Download ``url`` to a temp file, verify sha256, then move into place.
 
@@ -161,7 +178,8 @@ def download_verified(
     ``on_chunk`` (optional) receives ``(downloaded, total)`` after every
     chunk — the per-family byte progress the status feed streams; ``total``
     is the Content-Length when the origin sends one, else None (the UI
-    then shows downloaded MiB instead of a percent). The test seam
+    then shows downloaded MiB instead of a percent). The timeout bounds a
+    single blocking operation, even for a long-running transfer. The test seam
     :data:`DOWNLOAD_CHUNK_DELAY_ENV` sleeps per chunk so a progress UI is
     observably exercisable (a local download is otherwise instant).
     """
@@ -170,7 +188,7 @@ def download_verified(
         digest = hashlib.sha256()
         chunk_delay = os.environ.get(DOWNLOAD_CHUNK_DELAY_ENV)
         chunk_delay_s = float(chunk_delay) if chunk_delay else 0.0
-        with urllib.request.urlopen(url, timeout=_TIMEOUT_SECONDS) as response:  # noqa: S310
+        with urllib.request.urlopen(url, timeout=timeout) as response:  # noqa: S310
             # file:// responses carry no HTTP status; only http(s) is checked
             if response.status not in (None, 200):
                 raise AssetsError(
@@ -181,8 +199,12 @@ def download_verified(
             if length is not None and length.isdigit():
                 total = int(length)
             downloaded = 0
+            # An HTTP read(n) can wait for n bytes while a slow peer keeps
+            # sending small packets. Report each available block so the
+            # catalog can observe cancellation even on a trickle of data.
+            read = getattr(response, "read1", response.read) if on_chunk else response.read
             with temp.open("wb") as out:
-                while chunk := response.read(_CHUNK):
+                while chunk := read(_CHUNK):
                     digest.update(chunk)
                     out.write(chunk)
                     downloaded += len(chunk)
@@ -190,6 +212,8 @@ def download_verified(
                         on_chunk(downloaded, total)
                     if chunk_delay_s > 0:
                         time.sleep(chunk_delay_s)
+            if response.status == 200 and total is not None and downloaded < total:
+                raise InterruptedDownload(f"{describe}: incomplete download from {url}")
         actual = digest.hexdigest()
         if actual != expected:
             raise AssetsError(
@@ -198,14 +222,12 @@ def download_verified(
                 "assets directory"
             )
         temp.replace(target)
-    except AssetsError:
+    except (OSError, HTTPException) as exc:
+        error = InterruptedDownload if _interrupted(exc) else AssetsError
+        raise error(f"{describe}: download failed from {url}: {exc}") from None
+    finally:
+        # The progress callback can also interrupt a cancelled download.
         temp.unlink(missing_ok=True)
-        raise
-    except (urllib.error.URLError, OSError) as exc:
-        temp.unlink(missing_ok=True)
-        raise AssetsError(
-            f"{describe}: download failed from {url}: {exc}"
-        ) from None
 
 
 def _archive_kind(artifact: Path) -> str | None:

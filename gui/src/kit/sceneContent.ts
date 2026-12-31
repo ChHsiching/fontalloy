@@ -6,9 +6,8 @@
  * design contract. Rendering rules carried from the validated
  * prototype:
  *
- * - every character renders as its own span with the EFFECTIVE font
- *   for that codepoint (`resolveFont`), so the preview shows the merge
- *   result itself;
+ * - resolve every character to its effective font. Shape adjacent text
+ *   with the same face in a single run when the script is unchanged.
  * - spaces inside the MONOSPACE cards' styled spans are NBSP — raw
  *   text-node spaces inherit the UI font (narrower) and collapse across
  *   span boundaries, both of which misalign monospace columns (docker
@@ -17,26 +16,31 @@
  *   comments for the editor theme classes (k / s / n / t / cm);
  * - the WHOLE document renders on the effective fonts (round 9, owner
  *   item 4): headings, body, list items, and table cells resolve per
- *   character through the same `resolveFont` the terminal and code
+ *   character through the same `resolveGlyph` the terminal and code
  *   cards use — no UI-font text remains in the sample. The document's
  *   STRUCTURE (sizes, weights, table lines) stays the consumer's CSS.
  */
 
-/** CSS font stack for one character (the effective merge preview). */
-export type FontResolver = (ch: string) => string;
+import { columns, headings, questions, title } from "./documentText";
 
-/** Extra data attributes for one character span (winner/via/kind...). */
-export type SpanAttrs = (ch: string) => Record<string, string> | undefined;
+/** One character's actual rendering and its per-codepoint resolution. */
+interface SceneGlyph {
+  family: string;
+  style?: Partial<CSSStyleDeclaration>;
+  cp?: string;
+  cjk?: boolean;
+  source?: { winner: string; via: string; kind: string };
+  fallback?: boolean;
+}
 
 export interface SceneContentProps {
-  /** Resolve the font for each character; default: CJK vs base split. */
-  resolveFont?: FontResolver;
-  /**
-   * Data attributes for each character span (e.g. the effective
-   * resolution provenance), so consumers' scenes walk the DOM exactly
-   * like their grids. Absent keys leave the attribute unset.
-   */
-  spanAttrs?: SpanAttrs;
+  /** The fullscreen view covers the workspace's preview status. */
+  previewState?: "resolving" | "failed" | "fallback";
+  emphasis?: Partial<Record<600 | 700, SceneContentProps>>;
+  /** Stack for mixed, unformatted text, restricted to the selected faces. */
+  mixedStyle?: Partial<CSSStyleDeclaration>;
+  /** The workspace resolves the font and provenance in one lookup. */
+  resolveGlyph?: (ch: string) => SceneGlyph;
   /** Full variant (fullscreen view) adds the extra sections. */
   full?: boolean;
   /** The document scene's custom preview text (自定义预览文字). */
@@ -90,42 +94,83 @@ export const TERMINAL_LINES_FULL: readonly TerminalLine[] = [
   { text: "❯ fontalloy --help", className: "t-p" },
   { text: "  Usage: fontalloy [command] [options]", className: "t-d" },
   { text: "  build     合成字体", className: "t-w" },
-  { text: "  preview   预览合成效果", className: "t-w" },
-  { text: "  export    导出配方文件", className: "t-w" },
-  { text: "  list      列出可用的字体", className: "t-w" },
+  { text: "  serve     启动本地服务", className: "t-w" },
+  { text: "  assets    管理字体目录", className: "t-w" },
+  { text: "  recipes   管理配方文件", className: "t-w" },
 ];
 
 export function buildTerminal(props: SceneContentProps = {}): HTMLElement {
-  const resolve = props.resolveFont ?? defaultResolveFont;
   const term = document.createElement("div");
   term.className = "kit-term";
   const lines = props.full ? TERMINAL_LINES_FULL : TERMINAL_LINES;
   for (const line of lines) {
-    for (const ch of line.text) {
-      const span = document.createElement("span");
-      if (line.className) span.className = line.className;
-      span.textContent = ch === " " ? "\u00A0" : ch;
-      span.style.fontFamily = resolve(ch);
-      applySpanAttrs(span, ch, props.spanAttrs);
-      term.appendChild(span);
-    }
+    appendText(term, line.text, props, line.className);
     term.appendChild(document.createElement("br"));
   }
   return term;
 }
 
-/** Dataset attributes from the consumer's spanAttrs (dataset = safe keys). */
-function applySpanAttrs(
-  span: HTMLElement,
-  ch: string,
-  spanAttrs: SpanAttrs | undefined,
+// Chromium rounds each text node's advance to a layout unit. At 13.5 px,
+// 60 separate 1.2 em boxes can overflow a 972 px line by 0.1875 px.
+// Keep script boundaries stable when the two fonts become a single file.
+// A fallback with an explicit advance box must still occupy just one cell.
+function sameRun(a: SceneGlyph, b: SceneGlyph, mixed: boolean): boolean {
+  if (a.style?.width || b.style?.width) return false;
+  if (mixed && a.source && b.source) return true;
+  return a.family === b.family && a.style === b.style &&
+    a.cjk === b.cjk && a.fallback === b.fallback && a.source?.winner === b.source?.winner;
+}
+
+// A change of rule alone should never interrupt shaping. A uniform run
+// needs one value. Otherwise the values follow data-cp in text order.
+function provenance(values: string[]): string {
+  return values.every(value => value === values[0]) ? values[0]! : values.join(" ");
+}
+
+function appendText(
+  node: HTMLElement,
+  text: string,
+  props: SceneContentProps,
+  monoClass?: string,
 ): void {
-  if (!spanAttrs) return;
-  const attrs = spanAttrs(ch);
-  if (!attrs) return;
-  for (const [key, value] of Object.entries(attrs)) {
-    span.dataset[key] = value;
+  const glyphs: SceneGlyph[] = [];
+  let content = "";
+  const flush = (): void => {
+    const first = glyphs[0];
+    if (!first) return;
+    const span = document.createElement("span");
+    if (monoClass) span.className = monoClass;
+    span.textContent = content;
+    span.style.fontFamily = first.family;
+    if (first.style) Object.assign(span.style, first.style);
+    if (first.cp) span.dataset.cp = glyphs.map(g => g.cp).join(" ");
+    if (first.source) {
+      // Only a mixed run needs the shared stack. A single source keeps
+      // its own weight and style, including a borrowed face.
+      if (props.mixedStyle && glyphs.some(g => g.source!.winner !== first.source!.winner)) {
+        Object.assign(span.style, props.mixedStyle);
+      }
+      span.dataset.winner = provenance(glyphs.map(g => g.source!.winner));
+      span.dataset.via = provenance(glyphs.map(g => g.source!.via));
+      span.dataset.kind = provenance(glyphs.map(g => g.source!.kind));
+    }
+    if (first.fallback) span.dataset.fallback = "true";
+    node.appendChild(span);
+    glyphs.length = 0;
+    content = "";
+  };
+  for (const ch of text) {
+    if (ch === "\n") {
+      flush();
+      node.appendChild(document.createTextNode(ch));
+      continue;
+    }
+    const glyph = props.resolveGlyph?.(ch) ?? { family: defaultResolveFont(ch) };
+    if (glyphs[0] && !sameRun(glyphs[0], glyph, !!props.mixedStyle)) flush();
+    glyphs.push(glyph);
+    content += monoClass !== undefined && ch === " " ? "\u00A0" : ch;
   }
+  flush();
 }
 
 /* ---------- code editor ---------- */
@@ -215,7 +260,6 @@ function tokenClass(token: string): string {
 }
 
 export function buildCode(props: SceneContentProps = {}): HTMLElement {
-  const resolve = props.resolveFont ?? defaultResolveFont;
   const code = document.createElement("div");
   code.className = "kit-code";
   const lines = props.full ? CODE_LINES : CODE_LINES.slice(0, 16);
@@ -230,15 +274,7 @@ export function buildCode(props: SceneContentProps = {}): HTMLElement {
       TOKEN_RE.lastIndex = 0;
       let match: RegExpExecArray | null;
       while ((match = TOKEN_RE.exec(text)) !== null) {
-        const cls = tokenClass(match[0]);
-        for (const ch of match[0]) {
-          const span = document.createElement("span");
-          if (cls) span.className = cls;
-          span.textContent = ch === " " ? "\u00A0" : ch;
-          span.style.fontFamily = resolve(ch);
-          applySpanAttrs(span, ch, props.spanAttrs);
-          content.appendChild(span);
-        }
+        appendText(content, match[0], props, tokenClass(match[0]));
       }
     } else {
       content.innerHTML = "&nbsp;";
@@ -252,7 +288,7 @@ export function buildCode(props: SceneContentProps = {}): HTMLElement {
 /* ---------- document ---------- */
 
 /**
- * Per-character spans for ANY document node (round 9, owner item 4):
+ * Per-character resolution for ANY document node (round 9, owner item 4):
  * every character of the sample — headings, body, list items, table
  * cells — renders in its WINNER font per codepoint, exactly like the
  * terminal and code cards. The document's STRUCTURE (sizes, weights,
@@ -269,30 +305,22 @@ function spanned(
   text: string,
   props: SceneContentProps,
 ): HTMLElement {
-  for (const ch of text) {
-    if (ch === "\n") {
-      node.appendChild(document.createTextNode("\n"));
-      continue;
-    }
-    const span = document.createElement("span");
-    span.textContent = ch;
-    span.style.fontFamily = (props.resolveFont ?? defaultResolveFont)(ch);
-    applySpanAttrs(span, ch, props.spanAttrs);
-    node.appendChild(span);
-  }
+  appendText(node, text, props);
   return node;
 }
 
 export function buildDocument(props: SceneContentProps = {}): HTMLElement {
   const doc = document.createElement("div");
   doc.className = "kit-doc";
+  const semibold = props.emphasis?.[600] ?? props;
+  const bold = props.emphasis?.[700] ?? props;
 
   const richText = (text: string): HTMLElement =>
     spanned(document.createElement("p"), text, props);
 
   /**
    * Inline code (round 8, owner item 5): the `<pre><code>` bodies
-   * resolve PER CHARACTER through the same `resolveFont` the prose
+   * resolve PER CHARACTER through the same `resolveGlyph` the prose
    * uses — the commands render in the EFFECTIVE English font, never
    * the browser's monospace fallback (the spans carry their families;
    * tokens.css resets the UA's pre/code monospace default).
@@ -307,7 +335,7 @@ export function buildDocument(props: SceneContentProps = {}): HTMLElement {
 
   // A heading (or any single-run block) on the effective fonts.
   const heading = (tag: string, text: string): HTMLElement =>
-    spanned(document.createElement(tag), text, props);
+    spanned(document.createElement(tag), text, tag === "h2" ? bold : semibold);
 
   // A list whose items render per character; an item's optional bold
   // lead keeps its weight while its characters still resolve.
@@ -319,7 +347,7 @@ export function buildDocument(props: SceneContentProps = {}): HTMLElement {
       const li = document.createElement("li");
       if (item.lead !== undefined) {
         li.appendChild(
-          spanned(document.createElement("strong"), item.lead, props),
+          spanned(document.createElement("strong"), item.lead, bold),
         );
       }
       spanned(li, item.text, props);
@@ -328,8 +356,7 @@ export function buildDocument(props: SceneContentProps = {}): HTMLElement {
     return ul;
   };
 
-  // The table: real rows/cells (borders come from CSS) whose text
-  // spans per character.
+  // The table uses real rows and cells. Borders come from CSS.
   const table = (
     head: readonly string[],
     rows: ReadonlyArray<readonly string[]>,
@@ -338,7 +365,7 @@ export function buildDocument(props: SceneContentProps = {}): HTMLElement {
     const thead = document.createElement("thead");
     const headRow = document.createElement("tr");
     for (const cell of head) {
-      headRow.appendChild(spanned(document.createElement("th"), cell, props));
+      headRow.appendChild(spanned(document.createElement("th"), cell, semibold));
     }
     thead.appendChild(headRow);
     tableEl.appendChild(thead);
@@ -359,31 +386,31 @@ export function buildDocument(props: SceneContentProps = {}): HTMLElement {
     return doc;
   }
 
-  doc.appendChild(heading("h2", "FontAlloy 使用指南"));
+  doc.appendChild(heading("h2", title));
   doc.appendChild(
     richText(
       "把英文编程字体和优秀的中文字体合成为一个字体，让终端和编辑器里的中文不再依赖字体回退。",
     ),
   );
-  doc.appendChild(heading("h3", "快速开始"));
+  doc.appendChild(heading("h3", headings.start));
   doc.appendChild(
     list([
       { text: "在左侧选择英文字体和中文字体" },
       { text: "勾选需要补充的文字范围" },
       { text: "在字符表中微调单个字符的来源" },
-      { text: "点击「合成字体」生成并安装" },
+      { text: "点击「合成字体」，保存后打开文件检查效果" },
     ]),
   );
-  doc.appendChild(heading("h3", "命令行"));
+  doc.appendChild(heading("h3", headings.cli));
   doc.appendChild(
     codeBlock(
-      "fontalloy build --base JetBrainsMono --cjk MapleMonoCN\nfontalloy export recipe.yaml",
+      "fontalloy build --help\nfontalloy build recipe.yaml",
     ),
   );
-  doc.appendChild(heading("h3", "支持的语言"));
+  doc.appendChild(heading("h3", headings.languages));
   doc.appendChild(
     table(
-      ["语言", "字符数", "来源"],
+      columns,
       [
         ["简体中文", "6,765", "fc-lang zh_cn.orth"],
         ["繁体中文", "13,063", "fc-lang zh_tw.orth"],
@@ -398,21 +425,15 @@ export function buildDocument(props: SceneContentProps = {}): HTMLElement {
   );
   doc.appendChild(quote);
   if (props.full) {
-    doc.appendChild(heading("h3", "Nerd Font 图标"));
+    doc.appendChild(heading("h3", headings.icons));
     doc.appendChild(
-      richText("合成后的字体包含 Nerd Font 的图标字符，可在终端提示符和状态栏中使用："),
+      richText("如果源字体含有 Nerd Font 图标，成品可将它们用于终端提示符和状态栏。"),
     );
     doc.appendChild(
       codeBlock("❯ git:(main) ✔  docker: running  ⚡ 99.97%"),
     );
-    doc.appendChild(heading("h3", "常见问题"));
-    doc.appendChild(
-      list([
-        { lead: "中英文宽度不对齐？", text: " 中文默认采用 2:1 宽度比，可在设置中调整。" },
-        { lead: "某些字缺失？", text: " 两个字体都不包含这些字符，合成时会跳过并在报告中列出。" },
-        { lead: "支持 WOFF2 吗？", text: " 支持，输出格式可选 TTF 或 WOFF2。" },
-      ]),
-    );
+    doc.appendChild(heading("h3", headings.faq));
+    doc.appendChild(list(questions));
   }
   return doc;
 }

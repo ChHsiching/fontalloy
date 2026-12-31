@@ -5,14 +5,13 @@
 /// 1. **The core sidecar** (issue #16; ticket #30 adds the catalog
 ///    flags): the bundled `fontalloy` binary is spawned as `fontalloy
 ///    serve --port 0` with the app's catalog directory
-///    (`appDataDir/catalog`) as BOTH `--font-dir` and `--catalog-dir`,
-///    plus `--catalog-release-origin` (the dev `/dev-catalog` origin
-///    under `tauri dev`, the production GitHub Releases tag in release
-///    builds) — the serve owns the catalog lifecycle and serves the
+///    (`appDataDir/catalog`) as `--catalog-dir`,
+///    the bundled manifest and the first-run scope choice. The serve
+///    downloads directly from upstream GitHub sources and serves the
 ///    synced faces by URL; the webview never downloads anything. The
 ///    bound URL is read from the sidecar's stdout startup line and
 ///    handed to the frontend through the `serve_url` command (and a
-///    `serve-ready` event); the child is killed on app exit so no
+///    `serve-ready` event); the service stops at stdin EOF so no
 ///    orphaned service survives.
 /// 2. **Local font files with real paths** (ticket #34: paths only,
 ///    never bytes over IPC): the native open dialog (`pick_font_files`)
@@ -25,11 +24,11 @@
 ///    files submitted together pool into their family server-side.
 /// 3. **The artifact save** (round 12): synthesis writes each built
 ///    font straight into the configured output directory — `park_save_path`
-///    joins and parks `<output dir>/<name>` (no dialog), and
-///    `save_artifact` then receives the font bytes as a raw IPC body (no
-///    JSON serialization of a multi-MB font) and writes them there.
+///    joins and parks `<output dir>/<name>` (no dialog). The shell
+///    streams the artifact from the sidecar and verifies its digest
+///    before publishing it. Only the build identity crosses IPC.
 ///    `default_output_dir` resolves the directory (`<OS Downloads>/fontalloy`,
-///    the app-data fonts dir as the fallback when no download dir
+///    the documents directory as the fallback when no download dir
 ///    exists), and `pick_output_dir` backs the 设置 entry 输出目录.
 ///    The native save dialog survives as the EXPLICIT export:
 ///    `prepare_save` runs it and parks the chosen path for
@@ -38,6 +37,8 @@
 ///    built in `run` with `enable_clipboard_access`, so the kit context
 ///    menu's 粘贴 can read `navigator.clipboard` (denied on WebView2
 ///    without it).
+
+mod saves;
 
 use std::path::PathBuf;
 use std::sync::{Condvar, Mutex};
@@ -62,40 +63,16 @@ const ALLOWED_ORIGINS: [&str; 3] = [
     "http://localhost:5173",
 ];
 
-/// The catalog release-document origin handed to the sidecar's serve
-/// (`--catalog-release-origin`, ticket #30): dev builds point at the
-/// vite dev server's own /dev-catalog (the real dev catalog the classic
-/// page-side bootstrap fetched); release builds at the production
-/// GitHub Releases tag. Duplicated verbatim from gui/src/platform/
-/// config.ts (`devCatalogOrigin` / `CATALOG_RELEASE_ORIGIN`) — the
-/// shell spawns the sidecar before any webview code can run.
-#[cfg(debug_assertions)]
-const CATALOG_RELEASE_ORIGIN: &str = "http://localhost:5173/dev-catalog";
-
-/// The per-entry fetched-layout origin (ticket #43): the same release
-/// tag the sync downloads family archives from, serving manifest.json,
-/// entry/<file>, and licenses/<name> (the vite dev-catalog in dev
-/// builds, the GitHub release in production).
-#[cfg(debug_assertions)]
-const CATALOG_MANIFEST_ORIGIN: &str = "http://localhost:5173/dev-catalog";
-#[cfg(not(debug_assertions))]
-const CATALOG_RELEASE_ORIGIN: &str =
-    "https://github.com/ChHsiching/fontalloy/releases/download/font-catalog-v1";
-#[cfg(not(debug_assertions))]
-const CATALOG_MANIFEST_ORIGIN: &str =
-    "https://github.com/ChHsiching/fontalloy/releases/download/font-catalog-v1";
-
 /// Shared state between the spawn thread, the commands, and shutdown.
 #[derive(Default)]
 struct ShellState {
     /// The bound service URL, set once the startup line arrives.
     serve_url: Mutex<Option<String>>,
     serve_url_changed: Condvar,
-    /// The live sidecar child, killed on app exit.
+    /// Keep the stdin writer alive until the app closes.
     sidecar: Mutex<Option<CommandChild>>,
-    /// The path chosen by the last `prepare_save`, consumed by
-    /// `save_artifact`.
-    pending_save: Mutex<Option<PathBuf>>,
+    /// One-shot destinations for completed builds, keyed by save ticket.
+    saves: saves::Saves,
 }
 
 /// The startup-line contract (ticket #11): exactly one stdout line,
@@ -235,7 +212,8 @@ async fn prepare_save(
     app: AppHandle,
     state: State<'_, ShellState>,
     default_name: String,
-) -> Result<Option<String>, String> {
+    sources: Vec<PathBuf>,
+) -> Result<Option<saves::Ticket>, String> {
     let extension = default_name.rsplit_once('.').map(|(_, ext)| ext.to_string());
     let dialog = app.dialog().file().set_file_name(&default_name);
     let dialog = match extension.as_deref() {
@@ -245,16 +223,11 @@ async fn prepare_save(
     let Some(chosen) = dialog.blocking_save_file() else {
         return Ok(None);
     };
-    let path = chosen
-        .into_path()
-        .map_err(|err| err.to_string())?
-        .to_string_lossy()
-        .into_owned();
-    *state
-        .pending_save
-        .lock()
-        .map_err(|_| "shell state poisoned")? = Some(PathBuf::from(&path));
-    Ok(Some(path))
+    let path = chosen.into_path().map_err(|err| err.to_string())?;
+    // Native dialogs confirm existing files. A new destination must
+    // still use no-clobber publication in case it appears later.
+    let overwrite = path.exists();
+    state.saves.park(path, overwrite, sources).map(Some)
 }
 
 /// The default output directory (round 12): `<OS Downloads>/fontalloy`,
@@ -297,42 +270,43 @@ async fn pick_output_dir(app: AppHandle) -> Result<Option<String>, String> {
     ))
 }
 
-/// Join and park the DEFAULT-path save target (`<dir>/<name>`, no
-/// dialog); returns the joined path for the completion line.
+/// Reserve a one-shot save for the output directory chosen at submission.
 #[tauri::command]
 fn park_save_path(
     state: State<'_, ShellState>,
     dir: String,
     name: String,
-) -> Result<String, String> {
-    let path = PathBuf::from(&dir).join(&name);
-    *state
-        .pending_save
-        .lock()
-        .map_err(|_| "shell state poisoned")? = Some(path.clone());
-    Ok(path.to_string_lossy().into_owned())
+    overwrite: bool,
+    sources: Vec<PathBuf>,
+) -> Result<saves::Ticket, String> {
+    let path = saves::output_path(&dir, &name)?;
+    state.saves.park(path, overwrite, sources)
 }
 
-/// Write the built font (raw IPC body) to the parked path — chosen by
-/// the 另存为 dialog (`prepare_save`) or joined by the default-path
-/// save (`park_save_path`); whichever parked last wins.
+/// Keep both the HTTP transfer and the disk write off the window thread.
 #[tauri::command]
-fn save_artifact(state: State<'_, ShellState>, request: tauri::ipc::Request) -> Result<(), String> {
-    let bytes = match request.body() {
-        tauri::ipc::InvokeBody::Raw(bytes) => bytes.clone(),
-        _ => {
-            return Err("save_artifact expects the font bytes as a raw body".to_string());
-        }
-    };
-    let mut pending = state
-        .pending_save
+async fn save_artifact(
+    state: State<'_, ShellState>,
+    token: String,
+    build_id: String,
+    face_index: Option<u16>,
+    sha256: String,
+) -> Result<bool, String> {
+    let target = state.saves.take(&token)?;
+    let url = state
+        .serve_url
         .lock()
-        .map_err(|_| "shell state poisoned")?;
-    let Some(path) = pending.take() else {
-        return Err("没有待保存的路径（请先选择保存位置）".to_string());
-    };
-    drop(pending);
-    std::fs::write(&path, bytes).map_err(|err| format!("无法写入 {}: {err}", path.display()))
+        .map_err(|_| "无法读取本地合成服务地址")?
+        .clone()
+        .ok_or("本地合成服务未启动")?;
+    tauri::async_runtime::spawn_blocking(move || target.save(&url, &build_id, face_index, &sha256))
+        .await
+        .map_err(|_| "保存中断，请重试".to_string())?
+}
+
+#[tauri::command]
+fn discard_save(state: State<'_, ShellState>, token: String) {
+    state.saves.discard(&token);
 }
 
 /// The same-name collision pre-flight (round 17, owner item 3): does
@@ -364,71 +338,40 @@ async fn open_external(app: AppHandle, url: String) -> Result<(), String> {
 
 /// Spawn the `fontalloy serve` sidecar and watch its stdout.
 fn spawn_sidecar(handle: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
-    let app_data = handle.path().app_data_dir()?;
-    // Ticket #30: the serve owns the catalog. It syncs the release
-    // document's families into the catalog cache directory (--catalog-dir,
-    // --catalog-release-origin) and serves the extracted faces from the
-    // SAME directory as --font-dir, so recipes resolve picked catalog
-    // faces by path against the /fonts listing exactly as before.
+    let app_data = match isolated_data_dir() {
+        Some(dir) => dir,
+        None => handle.path().app_data_dir()?,
+    };
+    // The family documents already carry the exact verified file paths.
+    // An independent directory scan would reopen the entire catalog and
+    // could also encounter unrelated fonts from a previous release.
     let catalog_dir = app_data.join("catalog");
     std::fs::create_dir_all(&catalog_dir)?;
-    // Round 25: the system-font scan caches its result here — a
-    // steady-state launch stat-walks the system directories instead
-    // of re-parsing every installed font. Spec #25 review P1-1: the
-    // /fonts scan (over the FULL catalog directory below) caches the
-    // same way, so reconnecting to the synced catalog never re-parses
-    // every face.
     let system_cache = app_data.join("system-fonts");
     std::fs::create_dir_all(&system_cache)?;
-    let fonts_cache = app_data.join("fonts-scan");
-    std::fs::create_dir_all(&fonts_cache)?;
 
     let mut command = handle.shell().sidecar("fontalloy")?;
-    #[allow(unused_mut)]
-    let mut serve_args: Vec<String> = vec![
-        "serve".into(),
-        "--port".into(),
-        "0".into(),
-        "--font-dir".into(),
-        catalog_dir.to_string_lossy().into_owned(),
-        "--catalog-dir".into(),
-        catalog_dir.to_string_lossy().into_owned(),
-        "--catalog-release-origin".into(),
-        CATALOG_RELEASE_ORIGIN.into(),
-        "--system-cache-dir".into(),
-        system_cache.to_string_lossy().into_owned(),
-        "--fonts-cache-dir".into(),
-        fonts_cache.to_string_lossy().into_owned(),
+    let serve_args = [
+        "serve",
+        "--port",
+        "0",
+        "--catalog-dir",
+        &catalog_dir.to_string_lossy(),
+        "--upstream-catalog",
+        "--system-cache-dir",
+        &system_cache.to_string_lossy(),
+        "--bundled-catalog",
+        "--catalog-scope",
+        "choose",
     ];
-    // Ticket #43: the catalog manifest lives IN the catalog directory —
-    // the serve's materializer thread (post-bind) downloads the
-    // per-entry artifacts + a self-consistent manifest from the same
-    // release tag the sync uses, so the resolver's fetched-layout
-    // verification holds for the client's split layout. Until it lands
-    // on a first run the /catalog document is empty and fills in live
-    // (the serve hot-reloads the manifest by mtime).
-    serve_args.extend([
-        "--manifest".into(),
-        catalog_dir
-            .join("fonts.manifest.json")
-            .to_string_lossy()
-            .into_owned(),
-        "--catalog-manifest-origin".into(),
-        CATALOG_MANIFEST_ORIGIN.into(),
-        // ADR-0010: the desktop client shows the first-run scope choice
-        // — nothing downloads until the user picks full or on-demand.
-        "--catalog-scope".into(),
-        "choose".into(),
-    ]);
-    command = command.args(&serve_args);
+    command = command.args(serve_args);
     for origin in ALLOWED_ORIGINS {
         command = command.args(["--allow-origin", origin]);
     }
 
     let (mut rx, child) = command
-        // The sidecar lifecycle watchdog: if the app dies without a
-        // chance to kill the process tree, the stdin pipe closes and
-        // the service stops itself gracefully (serve's STDIN_WATCH_ENV).
+        // Both a normal close and a shell crash close the stdin pipe.
+        // The service then stops its workers and cleans up its scratch files.
         .env("FONTALLOY_SERVE_STDIN_WATCH", "1")
         .spawn()?;
     let state = handle.state::<ShellState>();
@@ -485,6 +428,7 @@ pub fn run() {
             default_output_dir,
             pick_output_dir,
             park_save_path,
+            discard_save,
             artifact_exists,
             open_external
         ])
@@ -499,7 +443,7 @@ pub fn run() {
             // Every other property replicates the config window this
             // replaces: same "main" label (the capabilities' window
             // selector), title, size, minimums, and frameless mode.
-            tauri::WebviewWindowBuilder::new(
+            let window = tauri::WebviewWindowBuilder::new(
                 app,
                 "main",
                 tauri::WebviewUrl::default(),
@@ -508,9 +452,12 @@ pub fn run() {
             .inner_size(1280.0, 800.0)
             .min_inner_size(960.0, 600.0)
             .decorations(false)
-            .enable_clipboard_access()
-            .build()
-            .expect("failed to create the main window");
+            .enable_clipboard_access();
+            let window = match isolated_data_dir() {
+                Some(dir) => window.data_directory(dir.join("webview")),
+                None => window,
+            };
+            window.build().expect("failed to create the main window");
 
             let handle = app.handle().clone();
             // The sidecar is spawn-critical for merging, not for the app:
@@ -524,12 +471,20 @@ pub fn run() {
         .expect("error while running tauri application")
         .run(|app, event| {
             if let RunEvent::Exit = event {
-                // Kill the sidecar so no orphaned service survives the app.
+                // Close the supervising pipe. Killing the PyInstaller launcher
+                // here would leave its extraction directory on disk and skip
+                // cleanup of the service's outstanding font jobs.
                 if let Ok(mut guard) = app.state::<ShellState>().sidecar.lock() {
-                    if let Some(child) = guard.take() {
-                        let _ = child.kill();
-                    }
+                    drop(guard.take());
                 }
             }
         });
+}
+
+/// Run packaged acceptance against an isolated cache and webview profile.
+/// Never interpret a relative path against the shell's working directory.
+fn isolated_data_dir() -> Option<PathBuf> {
+    std::env::var_os("FONTALLOY_DATA_DIR")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
 }

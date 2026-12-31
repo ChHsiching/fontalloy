@@ -149,6 +149,18 @@ def test_wenkai_family_variants_carry_weights(committed) -> None:
     assert weights == {"Light", "Regular", "Medium"}
 
 
+def test_plus_and_regular_pin_their_own_files(committed) -> None:
+    from fontalloy_core.family_docs import stub_document
+
+    for family in ("LxgwNeoXiHei", "LxgwNeoZhiSong"):
+        entries = list(by_family(committed, family))
+        files = {item.variant: item.file for item in entries}
+        doc = stub_document(family, entries, "", None, list(files.values()))
+        assert [(cut["variant"], cut["representative"]) for cut in doc["cuts"]] == [
+            ("Plus", files["Plus"]), ("Regular", files["Regular"]),
+        ]
+
+
 def test_ipa_families_carry_the_rename_rule(committed) -> None:
     """The IPA license's clause 3(4) is an RFN-like rename rule: the
     manifest records the reserved names so the notices can state it."""

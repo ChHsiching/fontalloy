@@ -100,8 +100,37 @@ def main() -> int:
         default=REPO_ROOT / "gui" / "src-tauri" / "binaries",
         help="output directory (default: gui/src-tauri/binaries)",
     )
+    parser.add_argument(
+        "--preview-pack", type=Path,
+        help="Path to the release catalog-previews.zip (default: dist/catalog-previews.zip).",
+    )
     args = parser.parse_args()
     _check_pyinstaller_floor()
+
+    from fontalloy_core.catalog import load_manifest
+    from fontalloy_core.preview_pack import PACK_NAME, PreviewPack
+    from fontalloy_core.upstream import upstream_catalog
+
+    manifest = REPO_ROOT / "assets" / "fonts.manifest.json"
+    pack_path = args.preview_pack or REPO_ROOT / "dist" / PACK_NAME
+    desktop = "fontalloy_core/desktop"
+    catalog = load_manifest(manifest)
+    index = upstream_catalog(catalog)
+    resources = [
+        "--add-data", f"{manifest}:{desktop}",
+        "--add-data", f"{index.path}:{desktop}",
+        "--add-data", f"{manifest.parent / 'licenses'}:{desktop}/licenses",
+    ]
+    if args.preview_pack or pack_path.is_file():
+        pack = PreviewPack(manifest, pack_path)
+        expected = {entry.family for entry in catalog.entries}
+        if pack_path.name != PACK_NAME or set(pack.families) != expected:
+            parser.error(f"{PACK_NAME} must cover the complete bundled manifest")
+        for family in expected:
+            pack.subset(family)
+        resources.extend(["--add-data", f"{pack_path.resolve()}:{desktop}"])
+    else:
+        print(f"No {PACK_NAME} in dist. Building a metadata-only development sidecar.")
 
     with tempfile.TemporaryDirectory(prefix="fontalloy-sidecar-") as tmp:
         dist = Path(tmp) / "dist"
@@ -138,6 +167,7 @@ def main() -> int:
             # P0. The core now also refuses to import without it.
             "--collect-data",
             "fontalloy_core",
+            *resources,
             str(ENTRY),
         ]
         print(" ".join(command), flush=True)

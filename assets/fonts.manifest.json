@@ -1084,7 +1084,8 @@
    "checksum_source": "self-computed",
    "axes": {
     "style": "sans",
-    "region": "SC"
+    "region": "SC",
+    "charset": "standard"
    }
   },
   {
@@ -1149,7 +1150,8 @@
    "checksum_source": "self-computed",
    "axes": {
     "style": "serif",
-    "region": "SC"
+    "region": "SC",
+    "charset": "standard"
    }
   },
   {

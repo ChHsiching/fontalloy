@@ -59,6 +59,8 @@ export interface FontSlot {
    * font files (a local family pick's whole weight matrix).
    */
   pattern?: string;
+  /** A scan's exact selection, including TTC members and uploaded files. */
+  faces?: Array<{ path: string; face: number }>;
 }
 
 export type RuleTarget =
@@ -125,6 +127,7 @@ export interface RecipeDraft {
   sets: Record<string, string[]>;
   normalization: NormalizationDraft;
   weights: WeightSlotDraft[];
+  weightMode?: "base" | "donor";
   output: { family: string; format: OutputFormat | "auto" };
 }
 
@@ -141,6 +144,7 @@ export const DEFAULT_WIDTH_FACTOR = 2;
  * siblings. All three are the exact schema `fontalloy_core` accepts.
  */
 export function fontRef(slot: FontSlot): string | Record<string, unknown> {
+  if (slot.faces) return { faces: slot.faces };
   if (slot.catalog !== null) {
     const ref: Record<string, unknown> = { family: slot.catalog.family };
     if (slot.catalog.variant !== null) ref.variant = slot.catalog.variant;

@@ -236,6 +236,7 @@ select {
 /* ---------- scene chrome: code editor ---------- */
 
 .kit-code {
+  font-synthesis: none;
   font-size: 13px;
   line-height: 1.8;
   border-radius: 9px;
@@ -366,6 +367,9 @@ select {
 
 .kit-doc p {
   margin: 0 0 10px;
+  /* Keep each typed space at its font advance, including at line edges. */
+  white-space: break-spaces;
+  overflow-wrap: anywhere;
 }
 
 .kit-doc ul {

@@ -19,8 +19,8 @@ The model is a faithful port, not a redesign:
   semantics — nf/cn/hw/mono/vf/gb/tc/screen/plus ride the file's own
   words after the family-name strip, weight words stay one-directional,
   and a variant naming no axis matches only the faces carrying no
-  discriminator. A cut whose token matches nothing falls back to every
-  face of the family (a one-cut family serves all its faces).
+  discriminator. Only single-cut families may fall back to the full
+  file set when no name matches.
 - **Representative** (:func:`pick_variant_representative`): the cut's
   plainest Regular-named face (shortest name among the Regulars), the
   identity every surface reads.
@@ -53,6 +53,8 @@ import re
 import threading
 import time
 import urllib.parse
+import uuid
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -62,9 +64,11 @@ from fontTools.ttLib import TTFont
 from fontalloy_core.catalog import Catalog, CatalogEntry
 from fontalloy_core.catalog_release import CatalogRelease, load_catalog_release
 from fontalloy_core.errors import FontAlloyError
-from fontalloy_core.load import FaceInfo, scan_families
+from fontalloy_core.load import FaceInfo, resolve_slot_faces, scan_families
+from fontalloy_core.matrix import preview_slot_index
 from fontalloy_core.placeholder import face_coverage
 from fontalloy_core.preview import ensure_preview, preview_cache_dir
+from fontalloy_core.preview_pack import PreviewPack
 from fontalloy_core.quota import classify, run_worker
 from fontalloy_core.release import METADATA_NAME
 from fontalloy_core.systemfonts import _CJK_MARKERS, _LATIN_MARKERS
@@ -164,26 +168,38 @@ def face_matches_variant(file: str, variant: str, family: str = "") -> bool:
 
 
 def variant_face_files(
-    files: list[str] | tuple[str, ...], variant: str | None, family: str = ""
+    files: list[str] | tuple[str, ...], variant: str | None, family: str = "",
+    *, only_cut: bool,
 ) -> list[str]:
-    """Every face file of a family+variant, with the fallback: no
-    matching file means the cut serves the family's whole file set
-    (a one-cut family serves all its faces whatever its variant word
-    happens to contain)."""
-    if variant is None or len(files) <= 1:
+    """An absent edition must never borrow another edition's faces.
+
+    Single-cut releases can use names unrelated to the variant token.
+    A single *file* in a multi-cut release does not imply a single cut.
+    """
+    if variant is None:
         return list(files)
     matches = [f for f in files if face_matches_variant(f, variant, family)]
-    return matches if matches else list(files)
+    if only_cut and not matches:
+        return list(files)
+    if variant.casefold() == "nerd font" and family.casefold().endswith("mono"):
+        # A renamed Mono family can share its archive with Sans and Serif.
+        # In LiterationMonoNerdFont, Mono belongs to the family name.
+        # The compact icon edition instead has Mono AFTER NerdFont.
+        mono = [f for f in files if re.search(r"mononerdfont[-_.]", f, re.I)]
+        if mono and set(mono).isdisjoint(matches):
+            return mono
+    return matches
 
 
 def pick_variant_representative(
-    files: list[str] | tuple[str, ...], variant: str | None, family: str = ""
+    files: list[str] | tuple[str, ...], variant: str | None, family: str = "",
+    *, only_cut: bool,
 ) -> str | None:
     """The cut's plainest Regular-named face — among the Regulars, the
     SHORTEST file name, so an artifact's sub-face suffixes never outrank
     the cut's own plain Regular. With no Regular-named face the set's
     plainest face is the pick."""
-    chosen = variant_face_files(files, variant, family)
+    chosen = variant_face_files(files, variant, family, only_cut=only_cut)
     if not chosen:
         return None
     regulars = [f for f in chosen if re.search(r"regular", f, re.IGNORECASE)]
@@ -341,6 +357,12 @@ class FaceScan:
     #: The suspected-placeholder codepoints, same run shape (the
     #: grid's placeholder-styled cells — usually one run).
     placeholder_intervals: tuple[tuple[int, int], ...] = ()
+    # None identifies a cached document from before raster metadata.
+    raster_profile: str | None = None
+    hinted: bool = False
+    cubic: bool = False
+    upem: int | None = None
+    has_layout: bool | None = None
 
     @property
     def placeholder(self) -> bool:
@@ -405,8 +427,29 @@ def scan_file_faces(path: Path) -> list[FaceScan]:
         del hold  # released with the scan (pyright: the seam's scope)
 
 
+def _text_and_slots(candidates: list[FaceInfo]) -> tuple[FaceInfo, list[FaceInfo]]:
+    winners, _ = resolve_slot_faces(candidates)
+    text = winners[preview_slot_index([(face.weight, face.italic) for face in winners])]
+    return text, winners
+
+
+def text_scan(scans: list[FaceScan]) -> FaceScan:
+    """Use the text slot of the representative file's first family."""
+    if len(scans) == 1:
+        return scans[0]
+    family = min(scans, key=lambda scan: scan.info.face_index).info.family
+    candidates = [
+        scan.info for scan in sorted(scans, key=lambda scan: scan.placeholder)
+        if scan.info.family == family
+    ]
+    text, _ = _text_and_slots(candidates)
+    return next(scan for scan in scans if scan.info == text)
+
+
 def _coverage_summary(path: Path, face_index: int) -> dict[str, Any]:
     """The honest coverage numbers of one face of ``path``."""
+    from fontalloy_core.preview_raster import raster_settings
+
     font = TTFont(path, fontNumber=face_index)
     try:
         coverage = face_coverage(font)
@@ -417,6 +460,7 @@ def _coverage_summary(path: Path, face_index: int) -> dict[str, Any]:
             "latin": any(marker in coverage.codepoints for marker in _LATIN_MARKERS),
             "cjk": any(marker in coverage.codepoints for marker in _CJK_MARKERS),
             "glyphs": int(maxp.numGlyphs) if maxp is not None else 0,
+            **raster_settings(font),
             "intervals": runs_of(coverage.codepoints),
             "placeholder_intervals": runs_of(coverage.placeholders),
         }
@@ -471,7 +515,8 @@ def stub_document(
     """The unscanned shape: full cut structure, no face metadata."""
     cuts: list[dict[str, Any]] = []
     if entries:
-        for cut in variant_cuts(entries):
+        choices = variant_cuts(entries)
+        for cut in choices:
             cuts.append(
                 {
                     "variant": cut.entry.variant,
@@ -484,7 +529,7 @@ def stub_document(
                     "upstream_url": cut.entry.upstream_url,
                     "display_name": None,
                     "representative": pick_variant_representative(
-                        files, cut.entry.variant, family
+                        files, cut.entry.variant, family, only_cut=len(choices) == 1
                     ),
                     "faces": [],
                 }
@@ -501,7 +546,7 @@ def stub_document(
                 "axes": {},
                 "upstream_url": None,
                 "display_name": None,
-                "representative": pick_variant_representative(files, "", family),
+                "representative": pick_variant_representative(files, "", family, only_cut=True),
                 "faces": [],
             }
         )
@@ -580,15 +625,18 @@ def build_family_document(
     cut_names: list[str] = []
     for cut in document["cuts"]:
         variant = cut["variant"]
-        for file in variant_face_files(files, variant, family):
+        for file in variant_face_files(files, variant, family, only_cut=len(document["cuts"]) == 1):
             for scan in scans.get(file, ()):
                 cut["faces"].append(_face_entry(family, file, shas[file], scan))
         representative = cut["representative"]
         if representative is not None:
             faces = scans.get(representative, [])
-            if faces and faces[0].info.family:
-                cut["display_name"] = faces[0].info.family
-                cut_names.append(faces[0].info.family)
+            if faces:
+                chosen = text_scan(faces).info
+                cut["representative_index"] = chosen.face_index
+                if chosen.family:
+                    cut["display_name"] = chosen.family
+                    cut_names.append(chosen.family)
     names = sorted(set(cut_names))
     document["display_names"] = names
     default_cut = next((c for c in document["cuts"] if c["def"]), None)
@@ -618,7 +666,15 @@ def _face_entry(family: str, file: str, sha256: str, scan: FaceScan) -> dict[str
         "subfamily": scan.info.subfamily,
         "weight": scan.info.weight,
         "italic": scan.info.italic,
+        "style_consistent": scan.info.style_consistent,
+        "width_class": scan.info.width_class,
         "variable": scan.info.variable,
+        "glyphs": scan.glyphs,
+        "raster_profile": scan.raster_profile,
+        "has_layout": scan.has_layout,
+        "hinted": scan.hinted,
+        "cubic": scan.cubic,
+        "upem": scan.upem,
         "coverage": {
             "codepoints": scan.codepoints,
             "placeholders": scan.placeholders,
@@ -633,6 +689,15 @@ def _face_entry(family: str, file: str, sha256: str, scan: FaceScan) -> dict[str
     }
 
 
+def _preview_href(family: str, etag: str) -> str:
+    return f"/catalog/families/{urllib.parse.quote(family, safe='')}/preview?v={etag}"
+
+
+def _preview_cut(document: dict[str, Any]) -> dict[str, Any] | None:
+    choices = [cut for cut in document["cuts"] if cut["representative"]]
+    return next((cut for cut in choices if cut["def"]), choices[0] if choices else None)
+
+
 def _derive_preview(
     document: dict[str, Any],
     family: str,
@@ -645,34 +710,22 @@ def _derive_preview(
     names = document["display_names"]
     if not names:
         return None
-    representative = next(
-        (
-            cut["representative"]
-            for cut in document["cuts"]
-            if cut["def"] and cut["representative"]
-        ),
-        None,
-    )
-    if representative is None:
-        representative = next(
-            (
-                cut["representative"]
-                for cut in document["cuts"]
-                if cut["representative"]
-            ),
-            None,
-        )
-    if representative is None or representative not in shas:
+    cut = _preview_cut(document)
+    if cut is None or cut["representative"] not in shas:
         return None
+    representative = cut["representative"]
+    face_index = cut.get("representative_index", 0)
     source = faces_dir / representative
     if not source.is_file():
         return None
     try:
-        path, etag = ensure_preview(source, shas[representative], names, preview_dir)
+        path, etag = ensure_preview(
+            source, shas[representative], names, preview_dir, face_index=face_index
+        )
     except Exception:
         return None  # a failed derivation costs a missing preview, never an error
-    document["preview"] = f"/catalog/families/{family}/preview"
-    return {"path": str(path), "etag": etag}
+    document["preview"] = _preview_href(family, etag)
+    return {"path": str(path), "etag": etag, "face_index": face_index}
 
 
 # --- FaceScan JSON (the local-font worker bridge) ------------------------------
@@ -691,11 +744,17 @@ def face_scan_to_json(scan: FaceScan) -> dict[str, Any]:
         "italic": scan.info.italic,
         "variable": scan.info.variable,
         "style_consistent": scan.info.style_consistent,
+        "width_class": scan.info.width_class,
         "codepoints": scan.codepoints,
         "placeholders": scan.placeholders,
         "latin": scan.latin,
         "cjk": scan.cjk,
         "glyphs": scan.glyphs,
+        "raster_profile": scan.raster_profile,
+        "has_layout": scan.has_layout,
+        "hinted": scan.hinted,
+        "cubic": scan.cubic,
+        "upem": scan.upem,
         "intervals": [[start, end] for start, end in scan.intervals],
         "placeholder_intervals": [
             [start, end] for start, end in scan.placeholder_intervals
@@ -715,12 +774,18 @@ def face_scan_from_json(row: dict[str, Any]) -> FaceScan:
             italic=bool(row["italic"]),
             variable=bool(row["variable"]),
             style_consistent=bool(row["style_consistent"]),
+            width_class=int(row.get("width_class", 5)),
         ),
         codepoints=int(row["codepoints"]),
         placeholders=int(row["placeholders"]),
         latin=bool(row["latin"]),
         cjk=bool(row["cjk"]),
         glyphs=int(row["glyphs"]),
+        raster_profile=row.get("raster_profile"),
+        has_layout=row.get("has_layout"),
+        hinted=bool(row.get("hinted")),
+        cubic=bool(row.get("cubic")),
+        upem=row.get("upem"),
         intervals=tuple((int(a), int(b)) for a, b in row["intervals"]),
         placeholder_intervals=tuple(
             (int(a), int(b)) for a, b in row["placeholder_intervals"]
@@ -741,6 +806,83 @@ class _Built:
     preview_etag: str | None = None
 
 
+def _served_document(
+    document: dict[str, Any], key: dict[str, Any], directory: Path, entries: list[CatalogEntry]
+) -> dict[str, Any]:
+    """Bind cached scans to this cache root and the current manifest.
+
+    Older caches may have been scanned before the manifest arrived.
+    Repartition their scans without opening a font or guessing a glob in
+    the renderer. Keep every scanned face visible to metadata clients.
+    """
+    family = document["family"]
+    pins = dict(key["faces"])
+    files = list(pins)
+    scanned = {
+        (face["file"], face["face_index"]): face
+        for cut in document["cuts"] for face in cut["faces"]
+    }
+    if entries:
+        cuts = stub_document(family, entries, key["zip"], key["sha256"], files)["cuts"]
+        # A manifest change can split a former cut without changing
+        # the release hashes. Rescan only if the old partition omitted
+        # files that are now needed. Known unreadable files stay skipped.
+        available = {name for name, _ in scanned} | set(document.get("skipped", []))
+        for cut in cuts:
+            names = set(variant_face_files(files, cut["variant"], family, only_cut=len(cuts) == 1))
+            if not names <= available:
+                raise ValueError("cached scans do not cover the current cuts")
+            cut["faces"] = [face for (name, _), face in scanned.items() if name in names]
+    else:
+        cuts = [dict(cut) for cut in document["cuts"]]
+    root = directory.absolute() / Path(key["zip"]).stem
+    for cut in cuts:
+        faces = cut["faces"]
+        if not faces:
+            continue
+        # TTC members are grouped alphabetically during scanning. Use
+        # the first member's family, as the offline name subset does.
+        representative = min(
+            (face for face in faces if face["file"] == cut["representative"]),
+            key=lambda face: face["face_index"],
+            default=faces[0],
+        )
+        cut["display_name"] = representative["family"]
+        # A single release cut can include Propo, Mono, and other
+        # name-table families. They are not extra weights of this pick.
+        candidates = [
+            FaceInfo(
+                root / face["file"], face["face_index"], face["family"],
+                face["subfamily"], face["weight"], face["italic"], face["variable"],
+                face.get("style_consistent", True), face.get("width_class", 5),
+            )
+            for face in sorted(faces, key=lambda f: f["placeholder"])
+            if face["family"] == representative["family"]
+        ]
+        text, winners = _text_and_slots(candidates)
+        cut["representative"] = text.path.name
+        cut["representative_index"] = text.face_index
+        selected = {(face.path.name, face.face_index) for face in winners}
+        cut["faces"] = []
+        for face in faces:
+            name, index = face["file"], face["face_index"]
+            path = root / name
+            href = f"/catalog/faces/{urllib.parse.quote(family, safe='')}/{urllib.parse.quote(name, safe='')}"
+            # Rebind older cached documents too. An immutable URL must
+            # change when a release reuses the same archive filenames.
+            query = {"index": str(index)} if path.suffix.lower() in (".ttc", ".otc") else {}
+            query["v"] = pins[name]
+            href += "?" + urllib.parse.urlencode(query)
+            cut["faces"].append({
+                **face, "path": str(path), "href": href, "selected": (name, index) in selected,
+            })
+    return {
+        **document, "cuts": cuts,
+        "display_names": sorted({cut["display_name"] for cut in cuts if cut["display_name"]}),
+        "display_name": next((cut["display_name"] for cut in cuts if cut["def"]), None),
+    }
+
+
 class FamilyDocuments:
     """The picker-facing catalog model behind ``GET /catalog/families``.
 
@@ -758,15 +900,14 @@ class FamilyDocuments:
 
     def __init__(self, catalog: Catalog | None, sync: Any, catalog_dir: Path | None):
         self._catalog = catalog
+        self._pack = PreviewPack.beside(catalog)
         self._sync = sync
         self._dir = catalog_dir
         self._lock = threading.Lock()
         self._built: dict[str, _Built] = {}
-        #: Sticky per-family computation errors (quota breaches, worker
-        #: deaths): surfaced in the served documents, never retried
-        #: inside this serve lifetime — an endless spawn loop over a
-        #: deterministic breach is its own incident.
-        self._errors: dict[str, str] = {}
+        # Keep failures for this service and release key only (ADR-0007).
+        # A deterministic failure must not spawn a worker on every pass.
+        self._errors: dict[str, tuple[dict[str, Any], str]] = {}
         self._release: CatalogRelease | None = None
         self._release_stamp: tuple[int, int] | None = None
         self._thread: threading.Thread | None = None
@@ -791,6 +932,8 @@ class FamilyDocuments:
 
     def stop(self) -> None:
         self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
 
     def _run(self) -> None:
         """Build every family the sync lands, one pass at a time."""
@@ -818,14 +961,15 @@ class FamilyDocuments:
             state = progress.get(family.family)
             if state is None or state.get("state") != "done":
                 continue
+            key = docs_key(release.tag, family)
             with self._lock:
-                if family.family in self._errors:
+                failure = self._errors.get(family.family)
+                if failure is not None and failure[0] == key:
                     continue
                 built = self._built.get(family.family)
-            key = self._current_key(family.family, release)
-            if key is None:
-                continue
-            if built is not None and built.key == key and self._preview_intact(built):
+            # A missing subset is evicted by preview_source on access.
+            # No need to stat every preview four times a second at idle.
+            if built is not None and built.key == key:
                 continue
             if self._load_cached(family.family, key):
                 settled = True
@@ -838,12 +982,9 @@ class FamilyDocuments:
             _yield_between_families()
         return settled
 
-    @staticmethod
-    def _preview_intact(built: _Built) -> bool:
-        """Whether a built entry's preview claim still holds on disk."""
-        return built.preview_path is None or built.preview_path.is_file()
-
-    def _load_cached(self, family: str, key: dict[str, Any]) -> bool:
+    def _load_cached(
+        self, family: str, key: dict[str, Any], *, attempt: str | None = None
+    ) -> bool:
         """Load one family's disk-cached document, or record its cached
         error, when the cache answers for exactly this key. Returns
         True when the family is settled either way."""
@@ -863,17 +1004,44 @@ class FamilyDocuments:
             return False
         error = body.get("error")
         if isinstance(error, str):
+            # Only the worker that just ran can report an error. Old
+            # result files are not successful document cache entries.
+            if attempt is None or body.get("attempt") != attempt:
+                return False
             with self._lock:
-                self._errors[family] = error
+                self._errors[family] = (key, error)
             return True
         document = body.get("document")
         if not isinstance(document, dict):
             return False
+        try:
+            document = _served_document(
+                document, key, self._dir, self._manifest_families.get(family, [])
+            )
+        except (KeyError, TypeError, ValueError):
+            return False
         preview = body.get("preview")
+        preview_path = None
+        if preview is not None:
+            if not isinstance(preview, dict) or not isinstance(preview.get("path"), str):
+                return False
+            # Previous releases always subset member zero. Rebuild only
+            # the affected collections, leaving valid previews warm.
+            cut = _preview_cut(document)
+            if cut and cut.get("representative_index", 0) != preview.get("face_index", 0):
+                return False
+            # Existing entries store absolute paths. A relocated catalog
+            # must use its own subset, and a deleted one must be rebuilt.
+            preview_path = preview_cache_dir(self._dir) / Path(preview["path"]).name
+            if not preview_path.is_file() or not preview.get("etag"):
+                return False
+        self._apply_preview_pack(document)
+        if preview is not None:
+            document["preview"] = _preview_href(family, preview["etag"])
         built = _Built(
             key=key,
             document=document,
-            preview_path=Path(preview["path"]) if preview else None,
+            preview_path=preview_path,
             preview_etag=preview.get("etag") if preview else None,
         )
         with self._lock:
@@ -888,8 +1056,10 @@ class FamilyDocuments:
         worker child, then settle every family from what the child
         wrote (documents, or per-family errors)."""
         assert self._dir is not None
+        attempt = uuid.uuid4().hex
         job = {
             "command": "family-documents",
+            "attempt": attempt,
             "tag": release.tag,
             "manifest": (
                 str(self._catalog.manifest_path)
@@ -911,30 +1081,32 @@ class FamilyDocuments:
             ],
         }
         try:
-            outcome = run_worker(job)
+            outcome = run_worker(job, stop=self._stop)
         except FontAlloyError as exc:
             outcome = None
             spawn_error = str(exc)
+        if self._stop.is_set():
+            return
         missing = [
             (family, key)
             for family, key in pending
-            if not self._load_cached(family.family, key)
+            if not self._load_cached(family.family, key, attempt=attempt)
         ]
         if not missing:
             return
         # The child died before finishing the batch. Attribute the
         # failure to the first unsettled family (the one in flight);
         # the rest retry on the next pass, the offender sticks.
-        first = missing[0][0]
-        error = spawn_error if outcome is None else (
-            str(classify(outcome, f"family {first.family!r} document"))
-            or (
-                f"family {first.family!r}: the worker produced no "
-                "document cache entry"
+        first, key = missing[0]
+        if outcome is None:
+            error = spawn_error
+        else:
+            failure = classify(outcome, f"family {first.family!r} document")
+            error = str(failure) if failure else (
+                f"family {first.family!r}: the worker produced no document cache entry"
             )
-        )
         with self._lock:
-            self._errors[first.family] = error
+            self._errors[first.family] = (key, error)
 
     # -- the polled surface ----------------------------------------------------
 
@@ -957,7 +1129,6 @@ class FamilyDocuments:
         families: list[dict[str, Any]] = []
         scanning = False
         for family in self._family_order(release):
-            document = self._stub_document(family, release)
             state = progress.get(family)
             if not sync_configured:
                 readiness, error = UNSYNCED, None
@@ -968,30 +1139,70 @@ class FamilyDocuments:
             else:
                 readiness, error = ABSENT, None
             entry = built.get(family)
-            if entry is not None and self._current_key(family, release) == entry.key:
-                document = entry.document
-            elif (
+            failure = errors.get(family)
+            key = self._current_key(family, release) if entry or failure else None
+            scan_error = failure[1] if failure and failure[0] == key else None
+            if entry is not None and key == entry.key:
+                document = dict(entry.document)
+            else:
+                document = self._stub_document(family, release)
+            if (
                 state is not None
                 and state.get("state") == "done"
-                and family not in errors
+                and not scan_error
+                and not document["scanned"]
             ):
                 scanning = True
             # The honest readiness: a "done" sync whose document has no
             # usable faces is still being indexed by the worker — serve
             # INDEXING so the picker disables the row with its tag
             # instead of offering a pick that cannot resolve.
-            if (
-                readiness == "done"
-                and not errors.get(family)
-                and not any(cut.get("faces") for cut in document["cuts"])
+            if readiness == "done" and scan_error:
+                readiness = "failed"
+            elif readiness == "done" and document["scanned"] and not any(
+                cut.get("faces") for cut in document["cuts"]
             ):
+                readiness, error = "failed", "No usable faces in this family"
+            elif readiness == "done" and not document["scanned"]:
                 readiness = INDEXING
             document["readiness"] = readiness
-            document["error"] = errors.get(family) or error
+            document["error"] = scan_error or error
             families.append(document)
         return {"scanning": scanning, "families": families}
 
     # -- byte sources (the serve's face and preview endpoints) ------------------
+
+    def preview_scans(self, paths: list[Path]) -> dict[str, list[FaceScan]]:
+        """Reuse worker results only for the exact files verified on this request."""
+        if self._dir is None:
+            return {}
+        verified: dict[str, dict[Path, str]] = {}
+        for path in dict.fromkeys(paths):
+            source = self._sync.verify_source(path)
+            if source is not None:
+                family, digest = source
+                verified.setdefault(family, {})[path] = digest
+        scans: dict[str, list[FaceScan]] = {}
+        for family, files in verified.items():
+            with self._lock:
+                entry = self._built.get(family)
+            if entry is None:
+                continue
+            seen = set()
+            for cut in entry.document["cuts"]:
+                for face in cut["faces"]:
+                    path = Path(face["path"])
+                    key = (path, face["face_index"])
+                    if key in seen or files.get(path) != face["sha256"]:
+                        continue
+                    seen.add(key)
+                    # Older documents omitted these fields. Only coverage
+                    # and style are used in a preview, never the glyph count.
+                    scan = face_scan_from_json({
+                        "glyphs": 0, "style_consistent": True, **face, **face["coverage"],
+                    })
+                    scans.setdefault(str(path), []).append(scan)
+        return scans
 
     def face_source(self, family: str, file: str) -> tuple[Path, str] | None:
         """One release-listed face's path and pinned sha256, or None.
@@ -1010,12 +1221,15 @@ class FamilyDocuments:
                 if listed.file != file:
                     continue
                 path = self._dir / Path(entry.zip).stem / file
+                self._sync.verify_source(path)
                 if path.is_file():
                     return path, listed.sha256
             return None
         return None
 
-    def preview_source(self, family: str) -> tuple[Path, str] | None:
+    def preview_source(
+        self, family: str, *, version: str | None = None
+    ) -> tuple[Path | bytes, str] | None:
         """The family's preview subset (path + ETag), or None.
 
         READ-ONLY by the P0 memory rule: the preview was derived in
@@ -1026,12 +1240,17 @@ class FamilyDocuments:
         next builder pass), answers None — the endpoint's usual miss,
         never a lazy computation.
         """
+        # A picker may request a bundled subset after a download has
+        # completed. Keep that exact URL usable until the row updates.
+        if version and self._pack and self._pack.families.get(family, {}).get("sha256") == version:
+            return self._packed_preview(family)
         release = self._release_document()
-        if release is None or not self._in_release(release, family):
-            return None
         state = self._progress().get(family)
-        if state is None or state.get("state") != "done":
-            return None
+        if (
+            release is None or not self._in_release(release, family)
+            or state is None or state.get("state") != "done"
+        ):
+            return self._packed_preview(family)
         key = self._current_key(family, release)
         if key is None:
             return None
@@ -1041,13 +1260,19 @@ class FamilyDocuments:
             self._load_cached(family, key)  # a JSON read, never a parse
             with self._lock:
                 built = self._built.get(family)
-        if built is None or built.preview_path is None:
-            return None
+        if built is None or built.key != key or built.preview_path is None:
+            return self._packed_preview(family)
         if not built.preview_path.is_file():
             with self._lock:
                 self._built.pop(family, None)  # the next pass regenerates
-            return None
+            return self._packed_preview(family)
         return built.preview_path, built.preview_etag or ""
+
+    def _packed_preview(self, family: str) -> tuple[bytes, str] | None:
+        try:
+            return self._pack.subset(family) if self._pack else None
+        except (KeyError, OSError, ValueError, zipfile.BadZipFile):
+            return None
 
     # -- internals ----------------------------------------------------------------
 
@@ -1066,6 +1291,8 @@ class FamilyDocuments:
         """
         if self._dir is None:
             return None
+        if self._sync.upstream is not None:
+            return self._sync.upstream
         document = self._dir / METADATA_NAME
         try:
             stat = document.stat()
@@ -1134,10 +1361,31 @@ class FamilyDocuments:
     ) -> dict[str, Any]:
         """The unscanned shape: full cut structure, no face metadata."""
         entry = self._release_entry(release, family)
-        return stub_document(
+        doc = stub_document(
             family,
             self._manifest_families.get(family, []),
             entry.zip if entry is not None else "",
             entry.sha256 if entry is not None else None,
             self._release_files(release, family),
         )
+        self._apply_preview_pack(doc)
+        return doc
+
+    def _apply_preview_pack(self, doc: dict[str, Any]) -> None:
+        family = doc["family"]
+        if self._pack is None or family not in self._pack.families:
+            return
+        metadata = self._pack.families[family]["cuts"]
+        for cut in doc["cuts"]:
+            info = metadata.get(cut["variant"])
+            if info is None:
+                continue
+            cut["has_cjk"] = info["cjk"]
+            if not cut["display_name"]:
+                cut["display_name"] = info["name"]
+            if cut["def"]:
+                doc["display_name"] = cut["display_name"]
+        doc["display_names"] = sorted({
+            cut["display_name"] for cut in doc["cuts"] if cut["display_name"]
+        })
+        doc["preview"] = _preview_href(family, self._pack.families[family]["sha256"])

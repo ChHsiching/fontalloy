@@ -28,6 +28,7 @@ import hashlib
 import json
 import os
 import shutil
+import threading
 import time
 import zipfile
 from collections.abc import Iterator
@@ -38,7 +39,7 @@ from typing import Any
 import py7zr
 import pytest
 
-from conftest import fontalloy_exe, synth_font  # noqa: F401
+from conftest import synth_font
 from fontalloy_core.assets import sha256_of as _real_sha256_of
 from fontalloy_core.catalog_sync import CatalogSync
 from test_cli_serve import running_service
@@ -203,6 +204,22 @@ def wait_for_terminal(client, timeout: float = 60.0) -> dict[str, Any]:
     raise TimeoutError(f"catalog sync never settled: {last}")
 
 
+def wait_for_family(client, family: str, timeout: float = 30.0) -> dict[str, Any]:
+    """On-demand fetches and repairs can run while the catalog is ready."""
+    deadline = time.monotonic() + timeout
+    last: dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        last = client.get("/catalog/status").json()
+        entry = next(
+            (f for f in last["families"] if f["family"] == family), None
+        )
+        if entry and entry["state"] in ("done", "failed"):
+            assert entry["state"] == "done", entry
+            return last
+        time.sleep(0.02)
+    raise AssertionError(f"{family} never fetched: {last}")
+
+
 @pytest.fixture
 def work_dir(tmp_path: Path) -> Path:
     work = tmp_path / "work"
@@ -350,6 +367,41 @@ class TestStatusContract:
 
 
 class TestStartupSync:
+    def test_independent_serves_share_a_cold_family(self, tmp_path, catalog_dir, monkeypatch):
+        """Two windows may start before either window has an archive."""
+        from fontalloy_core import catalog_sync
+
+        site = build_site(tmp_path, families=[("FakeCode", ".zip")])
+        syncs = [CatalogSync(site.release_origin, catalog_dir) for _ in range(2)]
+        fetched = []
+        first_started = threading.Event()
+        release_first = threading.Event()
+        fetch = catalog_sync.fetch_from_origins
+
+        def paused_fetch(*args, **kwargs):
+            fetched.append(args[1])
+            first_started.set()
+            assert release_first.wait(10)
+            return fetch(*args, **kwargs)
+
+        monkeypatch.setattr(catalog_sync, "fetch_from_origins", paused_fetch)
+        syncs[0].start()
+        assert first_started.wait(10)
+        syncs[1].start()
+        try:
+            deadline = time.monotonic() + 5
+            while not syncs[1].status_document()["families"] and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert syncs[1].status_document()["families"]
+        finally:
+            release_first.set()
+        for service in syncs:
+            service._thread.join(10)
+            assert service.status_document()["state"] == "ready", service.status_document()
+        assert fetched == [site.spec("FakeCode").archive]
+        assert not list(catalog_dir.glob("*.part"))
+        assert not list(catalog_dir.glob(".unpack-*"))
+
     def test_startup_sync_downloads_extracts_and_marks_complete(
         self, fontalloy_exe, site, catalog_dir, work_dir, tmp_path
     ):
@@ -455,7 +507,42 @@ class TestStartupSync:
 
 
 class TestHealing:
-    """Interrupted and corrupt states heal on a later run."""
+    """Interrupted and corrupt states heal on a later run or at use."""
+
+    @pytest.mark.parametrize("action", ["serve", "preview", "build"])
+    def test_a_changed_face_is_blocked_and_repaired_at_use(
+        self, action, fontalloy_exe, site, catalog_dir, work_dir, tmp_path
+    ):
+        with running_service(
+            fontalloy_exe, sync_args(site.release_origin, catalog_dir, work_dir), cwd=tmp_path
+        ) as (client, _):
+            assert wait_for_terminal(client)["state"] == "ready"
+            face = catalog_dir / "FakeCode" / "FakeCode-Regular.ttf"
+            original = face.read_bytes()
+            if action == "serve":
+                face.write_bytes(b"!" * len(original))
+                future = time.time() + 5
+                os.utime(face, (future, future))
+            else:
+                face.write_bytes(b"broken")
+            picks = {"base": str(face), "donors": []}
+            if action == "serve":
+                response = client.get("/catalog/faces/FakeCode/FakeCode-Regular.ttf")
+                assert response.status == 409
+            elif action == "preview":
+                response = client.post("/precedence-resolve", {"picks": picks, "rules": []})
+                assert response.status in (400, 409)
+            else:
+                response = client.post("/builds", picks)
+                assert response.status in (400, 409)
+            assert "repair" in response.json()["error"]
+            # ADR-0011 publishes the family marker after replacing the faces.
+            # The file can already look correct while reads still return 409.
+            wait_for_family(client, "FakeCode", timeout=10)
+            assert face.read_bytes() == original
+            response = client.get("/catalog/faces/FakeCode/FakeCode-Regular.ttf")
+            assert response.status == 200
+            assert response.data == original
 
     def test_a_killed_download_leaves_no_false_complete_and_heals(
         self, fontalloy_exe, site, catalog_dir, work_dir, tmp_path
@@ -657,6 +744,70 @@ class TestFastPath:
         doc = sync.status_document()
         assert doc["state"] in ("ready", "unavailable"), doc
         return doc
+
+    def test_warm_listing_precedes_the_first_face_stat(self, site, catalog_dir, monkeypatch):
+        assert self._launch(site, catalog_dir, verify_hashes=False)["state"] == "ready"
+        service = CatalogSync(site.release_origin, catalog_dir)
+        snapshots = []
+        check = service._family_complete
+
+        def observe(*args, **kwargs):
+            snapshots.append(service.status_document())
+            return check(*args, **kwargs)
+
+        monkeypatch.setattr(service, "_family_complete", observe)
+        service.start()
+        service._thread.join(30)
+        assert snapshots and snapshots[0]["warm"]
+        assert all(item["state"] == "done" for item in snapshots[0]["families"])
+
+    @pytest.mark.parametrize("scope", ["full", "on-demand"])
+    def test_origin_change_repairs_missing_bytes_on_first_launch(
+        self, scope, site, catalog_dir, monkeypatch
+    ):
+        """A warm listing is immediate. Only missing bytes need the refreshed origin."""
+        assert self._launch(site, catalog_dir, verify_hashes=False)["state"] == "ready"
+        missing = site.spec("FakeCode")
+        (catalog_dir / missing.archive).unlink()
+        (catalog_dir / (missing.archive + ".complete")).unlink()
+        cached = catalog_dir / "catalog-release.json"
+        doc = json.loads(cached.read_text(encoding="utf-8"))
+        doc["origins"][0]["base_url"] = (site.origin_dir / "retired").as_uri()
+        cached.write_text(json.dumps(doc), encoding="utf-8")
+
+        service = CatalogSync(site.release_origin, catalog_dir, scope_mode=scope)
+        started = threading.Event()
+        resume = threading.Event()
+        fetch = service._download_document
+
+        def delayed(url, temp):
+            started.set()
+            assert resume.wait(10)
+            fetch(url, temp)
+
+        monkeypatch.setattr(service, "_download_document", delayed)
+        service.start()
+        try:
+            assert started.wait(10)
+            status = service.status_document()
+            assert status["document"] == "loaded"
+            states = {r["family"]: r["state"] for r in status["families"]}
+            assert states["FakeMono"] == "done"
+            intact = next((catalog_dir / "FakeMono").glob("*.ttf"))
+            assert service.verify_source(intact)[0] == "FakeMono"
+            if scope == "on-demand":
+                assert service.request_family_fetch(missing.family) == 202
+        finally:
+            resume.set()
+        service._thread.join(30)
+        queue = service._queue_thread
+        if queue is not None:
+            queue.join(30)
+        status = service.status_document()
+        assert status["state"] == "ready", status
+        assert all(item["state"] == "done" for item in status["families"]), status
+        expected = (site.origin_dir / missing.archive).read_bytes()
+        assert (catalog_dir / missing.archive).read_bytes() == expected
 
     def test_a_same_content_relaunch_hashes_nothing(
         self, tmp_path, catalog_dir, hash_counter

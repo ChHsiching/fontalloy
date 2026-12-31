@@ -11,6 +11,7 @@ artifact download.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -32,14 +33,30 @@ from fontTools.fontBuilder import FontBuilder
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.ttLib import TTFont
 
-from conftest import (  # noqa: F401
-    FIXED_TIMESTAMP,
-    fontalloy_exe,
-    synth_font,
-    synth_ttc,
-)
+from conftest import FIXED_TIMESTAMP, synth_font, synth_ttc
 from fontalloy_core import serve as fontalloy_core_serve
 from test_cli_assets import FAKE_OFL, entry, write_manifest
+
+
+def test_ephemeral_port_skips_browser_blocked_ports(monkeypatch, tmp_path):
+    module = fontalloy_core_serve
+    original = module._ServeHTTPServer.server_bind
+    bindings = []
+
+    def bind(server):
+        original(server)
+        bindings.append(server.socket)
+        # Simulate an OS assigning X11's port. No actual connection to
+        # port 6000 or a fixed listen address is needed.
+        if len(bindings) == 1:
+            server.server_address = ("127.0.0.1", 6000)
+
+    monkeypatch.setattr(module._ServeHTTPServer, "server_bind", bind)
+    with module.make_serve_server(module.ServeOptions(port=0, font_dirs=(tmp_path,))) as server:
+        assert server.state.port != 6000
+        assert server.state.port == server.socket.getsockname()[1]
+        assert bindings[0].fileno() == -1
+
 
 #: The one origin the shared service allows — every CORS test plays
 #: against it (allowed) and against everything else (disallowed).
@@ -614,6 +631,95 @@ class TestBuildLifecycle:
         assert winners[0x41] == "base"
         assert winners[0x61] == "donor-0"
 
+    def test_single_face_copy_uses_the_output_slot_not_the_base_index(
+        self, serve_service, build_recipe_json
+    ):
+        # Both slots have base face 0. The second borrows that face for
+        # the donor's 700. Neither re-planning nor indexing the base works.
+        recipe = dict(build_recipe_json, output={"format": "ttc"})
+        del recipe["weights"]
+        build_id = serve_service.submit(recipe).json()["id"]
+        serve_service.wait_for_status(build_id, "done")
+        root = f"/builds/{build_id}"
+        collection = serve_service.get(f"{root}/font").data
+        report = serve_service.get(f"{root}/report").json()
+        assert [w["base_face"] for w in report["weights"]] == [0, 0]
+        assert [w["weight"] for w in report["weights"]] == [400, 700]
+        for index, weight in enumerate((400, 700)):
+            path = f"{root}/faces/{index}"
+            assert serve_service.get(path + "/font").status == 404
+            prepared = serve_service.post(path, {})
+            assert prepared.status == 200, prepared.data
+            metadata = prepared.json()
+            assert metadata["format"] == "ttf"
+            assert serve_service.post(path, {}).json() == metadata
+            result = serve_service.get(path + "/font")
+            assert result.status == 200 and result.headers.get("Content-Type") == "font/ttf"
+            assert hashlib.sha256(result.data).hexdigest() == metadata["sha256"]
+            assert result.data[:4] == b"\x00\x01\x00\x00"
+            with TTFont(io.BytesIO(collection), fontNumber=index) as original, TTFont(
+                io.BytesIO(result.data)
+            ) as face:
+                assert face["OS/2"].usWeightClass == weight
+                assert set(face.reader.keys()) == set(original.reader.keys())
+                for tag in original.reader.keys():
+                    expected = original.reader[tag]
+                    actual = face.reader[tag]
+                    if tag == "head":  # standalone sfnt checksum adjustment
+                        expected = expected[:8] + expected[12:]
+                        actual = actual[:8] + actual[12:]
+                    assert actual == expected, tag
+        for invalid in ("-1", "2", "700", "1.0", "0" * 5000):
+            assert serve_service.post(f"{root}/faces/{invalid}", {}).status == 404
+        assert serve_service.get(f"{root}/font").data == collection
+
+    def test_single_face_does_not_serve_a_damaged_copy(
+        self, serve_service, serve_work_dir, build_recipe_json
+    ):
+        recipe = dict(build_recipe_json, output={"format": "ttc"})
+        del recipe["weights"]
+        build_id = serve_service.submit(recipe).json()["id"]
+        serve_service.wait_for_status(build_id, "done")
+        path = f"/builds/{build_id}/faces/1"
+        metadata = serve_service.post(path, {}).json()
+        target, = serve_work_dir.rglob(f"build-{build_id}/*.face-1.ttf")
+        exact = target.read_bytes()
+        target.write_bytes(exact[:-1] + bytes([exact[-1] ^ 1]))
+        assert serve_service.get(path + "/font").status == 409
+        assert serve_service.post(path, {}).json() == metadata
+        assert serve_service.get(path + "/font").data == exact
+        target.unlink()
+        assert serve_service.post(path, {}).json() == metadata
+        assert target.read_bytes() == exact
+        target.unlink()
+        original, = target.parent.glob("*.ttc")
+        original.write_bytes(b"incomplete")
+        assert serve_service.post(path, {}).status == 409
+        assert not target.exists()
+
+    def test_collection_suggests_the_workspace_weight_when_regular_is_missing(
+        self, serve_service, tmp_path, build_recipe_json
+    ):
+        path = tmp_path / "Alternates.ttc"
+        synth_ttc(path, faces=[
+            {"family": "Alternates", "codepoints": (0x41,), "weight": weight}
+            for weight in (100, 300, 600)
+        ])
+        recipe = dict(build_recipe_json, base=str(path), output={"format": "ttc"})
+        del recipe["weights"]
+        build_id = serve_service.submit(recipe).json()["id"]
+        serve_service.wait_for_status(build_id, "done")
+        report = serve_service.get(f"/builds/{build_id}/report").json()
+        assert report["weights"][0]["weight"] == 100
+        job = serve_service.get(f"/builds/{build_id}").json()
+        preview = report["weights"][job["font"]["preview_index"]]
+        assert (preview["weight"], preview["style"]) == (300, "upright")
+
+    def test_single_face_copy_rejects_a_plain_font(self, serve_service, build_recipe_json):
+        build_id = serve_service.submit(build_recipe_json).json()["id"]
+        serve_service.wait_for_status(build_id, "done")
+        assert serve_service.post(f"/builds/{build_id}/faces/0", {}).status == 404
+
     def test_recipe_output_options_are_honored(self, serve_service, serve_fonts):
         recipe = {
             "base": str(serve_fonts / "Alpha.ttf"),
@@ -697,6 +803,8 @@ class TestBuildLifecycle:
         last: dict[str, Any] = {}
         while time.monotonic() < deadline:
             last = client.get(f"/builds/{build_id}").json()
+            if last["status"] == "running":
+                assert last["stage"], "a running job must already have a visible stage"
             if last["status"] == "failed":
                 raise AssertionError(f"build failed: {last.get('error')}")
             if last.get("stage") == stage:
@@ -751,6 +859,33 @@ class TestQueueing:
         ).json()["id"]
         response = serve_service.get(f"/builds/{build_id}/font")
         assert response.status == 409
+
+
+def test_rejected_catalog_request_never_starts_a_sync(tmp_path, monkeypatch):
+    module = fontalloy_core_serve
+    starts = []
+    with module.make_serve_server(module.ServeOptions(port=0, font_dirs=(tmp_path,))) as server:
+        monkeypatch.setattr(server.state.catalog_sync, "request_sync", lambda: starts.append(True))
+        client, handler = socket.socketpair()
+        with client, handler:
+            client.sendall(b"GET /catalog/sync HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            server.finish_request(handler, ("127.0.0.1", 0))
+            assert client.recv(1024).startswith(b"HTTP/1.1 405 ")
+        assert starts == []
+
+
+def test_closing_a_preview_during_a_response_is_a_normal_disconnect(tmp_path, monkeypatch):
+    module = fontalloy_core_serve
+
+    def disconnected(*args, **kwargs):
+        raise ConnectionAbortedError("The preview was closed")
+
+    monkeypatch.setattr(module._ServeHandler, "end_headers", disconnected)
+    with module.make_serve_server(module.ServeOptions(port=0, font_dirs=(tmp_path,))) as server:
+        client, handler = socket.socketpair()
+        with client, handler:
+            client.sendall(b"GET /catalog/stars HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            server.finish_request(handler, ("127.0.0.1", 0))
 
 
 class TestFailures:
@@ -967,6 +1102,27 @@ class TestFontsScan:
     """Spec #25 review P1-1: /fonts gets the system-fonts treatment —
     a background scan thread, a disk-backed fingerprint cache, a ready
     flag, and handlers that never run fontTools inline."""
+
+    def test_interrupted_directory_worker_does_not_hide_good_fonts_after_restart(
+        self, tmp_path: Path, monkeypatch
+    ):
+        from fontalloy_core import quota
+        from fontalloy_core.fonts_scan import load_cache, scan_font_dirs
+
+        path = tmp_path / "Good.ttf"
+        synth_font(path, family="StillReadable", codepoints=(0x41,))
+        cache = tmp_path / "cache.json"
+
+        def interrupted(job, **kwargs):
+            raise quota.WorkerError("worker was interrupted")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(quota, "run_worker", interrupted)
+            first = scan_font_dirs((tmp_path,), cache_file=cache)
+            assert first.skipped == (path,)
+
+        again = scan_font_dirs((tmp_path,), previous=load_cache(cache), cache_file=cache)
+        assert [face.family for face in again.faces] == ["StillReadable"]
 
     def test_the_disk_cache_round_trips_and_scans_incrementally(
         self, tmp_path: Path

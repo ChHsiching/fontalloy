@@ -2,9 +2,9 @@
  * The synthesize flow (issue #16): connect to the merge service, build a
  * recipe from the current GUI state through the shared recipe modules
  * (issue #21's model/validation), submit it over the serve contract,
- * poll progress, save the artifact through the platform's DEFAULT-PATH
- * saver (round 12: the configured output directory, no dialog), and
- * fetch the verification report — all without ever blocking the
+ * poll progress, fetch the verification report and save the artifact
+ * through the platform's DEFAULT-PATH saver (round 12: the configured
+ * output directory, no dialog) — all without ever blocking the
  * workspace (each build runs as an independent async loop; the UI
  * observes the store).
  *
@@ -16,22 +16,19 @@
  */
 
 import { store, type LoadedFont } from "../state";
+import { fontDisplayName } from "../fonts/registry";
 import { defaultDraft, type FontSlot } from "../recipe/model";
-import { recipeJson } from "../recipe/json";
-import {
-  applySettingsToDraft,
-  fileFaceSlots,
-  patternFaceSlots,
-  type FaceSlot,
-} from "../recipe/settings";
+import { normalizeFamilyName, recipeJson } from "../recipe/json";
+import { applySettingsToDraft } from "../recipe/settings";
 import { applyRulesToDraft } from "../precedence/serialize";
-import { localFaceSet, pickRefs } from "../precedence/picks";
-import { probeArtifact, saveArtifact, saveArtifactAs } from "../platform/artifacts";
+import {
+  ArtifactWriteError, probeArtifact, saveArtifact, saveArtifactAs, type ArtifactProbe, type BuiltFont,
+} from "../platform/artifacts";
 import { isTauri, readConfig, serveProbeAddress } from "../platform/config";
-import { ensureSystemFonts, systemFamilies } from "./systemfonts";
+import { ensureSystemFonts } from "./systemfonts";
 import { flashFontNameInput } from "../kit/topBar";
 import { appMessages } from "../ui/charmap";
-import { ServeClient, type CatalogDocument, type FaceDocument, type FontsDocument, type ReportDocument } from "./client";
+import { ServeClient, type CatalogDocument, type FontsDocument, type ReportDocument } from "./client";
 import {
   addBuild,
   patchBuild,
@@ -94,79 +91,53 @@ async function probeHealth(url: string): Promise<boolean> {
   return false;
 }
 
+let connecting: Promise<void> | null = null;
+
 /**
  * Boot the service connection. Fire-and-forget from main.ts: the
  * workspace is never delayed by it, and a failed probe leaves a fully
  * usable app (the synthesize action stays disabled with its reason as
  * page text; the no-service CLI panel offers the copy-CLI alternative).
  */
-export async function connectService(): Promise<void> {
-  const url = await resolveServiceUrl();
-  if (url === null) {
-    // Null has exactly two sources, distinguishable HERE: an injected
-    // `serveUrl: null` is the honest no-service page (tests, the CLI
-    // fallback — the terminal "none" of before, byte for byte); with
-    // nothing injected the null can only be the Tauri sidecar timing
-    // out (the web probe path never returns null), which deserves its
-    // own failure copy instead of masquerading as "no service".
-    if (readConfig().serveUrl === null) {
-      patchService({ status: "none" });
-      return;
-    }
-    patchService({
-      status: "sidecar-timeout",
-      client: null,
-      error: SIDECAR_TIMEOUT_ERROR,
-    });
+export function connectService(): Promise<void> {
+  // A file selection during startup or a retry joins the same probe.
+  return connecting ??= openService().finally(() => { connecting = null; });
+}
+
+async function openService(): Promise<void> {
+  patchService({ status: "connecting", client: null, url: null, error: undefined });
+  const native = isTauri() && readConfig().serveUrl === undefined;
+  const url = await resolveServiceUrl().catch(() => null);
+  if (url === null && !native) {
+    patchService({ status: "none" });
     return;
   }
-  patchService({ status: "connecting", url });
-  if (!(await probeHealth(url))) {
-    patchService({
+  patchService({ url });
+  if (url === null || !(await probeHealth(url))) {
+    // The shell can announce an address and then exit before the probe.
+    // Both native failures must dismiss the same startup screen.
+    patchService(native ? {
+      status: "sidecar-timeout",
+      error: SIDECAR_TIMEOUT_ERROR,
+    } : {
       status: "unavailable",
-      client: null,
       error: `未检测到本地服务——${url} 无响应：连接被拒绝、超时或被 CORS 拦截`,
     });
     return;
   }
   const client = new ServeClient(url);
-  let fontsIndex = null;
-  try {
-    fontsIndex = await client.fonts();
-  } catch {
-    // /health answered but /fonts failed: builds still work for fonts
-    // with known paths; path resolution will report what it misses.
-  }
-  let catalogIndex = null;
-  try {
-    const doc = await client.catalog();
-    // A serve still scanning its font dir answers with an EMPTY
-    // families list; caching that at connect time would pin the miss
-    // for the page's lifetime (round 31: the coloring serve's lazy
-    // boot raced the connect, and every later catalog-form pick
-    // resolve silently no-opped). Leave it null when empty — the
-    // lazy path re-fetches, the same discipline the fonts index's
-    // quiet-poll carries.
-    if (doc.families.length > 0) catalogIndex = doc;
-  } catch {
-    // Same tolerance: without the catalog index, catalog picks resolve
-    // through the path flow (the basename match against /fonts).
-  }
+  // Local files have their own paths. They are usable as soon as /health
+  // answers, independent of the directory scan and the catalog index.
   patchService({
     status: "connected",
     client,
-    fontsIndex,
-    fontsIndexAt: fontsIndex === null ? null : Date.now(),
-    catalogIndex,
+    fontsIndex: null,
+    fontsIndexAt: null,
+    catalogIndex: null,
     error: undefined,
   });
-  // Spec #25 review P1-1: the serve scans the font directories on a
-  // background thread and answers ready:false until it lands — the
-  // same quiet-poll discipline the system-font enumeration uses
-  // (nothing holds a request open; the index refreshes when it does).
-  if (fontsIndex !== null && !fontsIndex.ready) {
-    void pollFontsUntilReady(client);
-  }
+  void refreshFontsIndex();
+  void ensureCatalogIndex();
   // Round 24 (owner item 3): the installed system fonts enumerate in
   // the background — the scan walks the platform's font directories
   // and may take seconds on a full install; the rows land when it
@@ -225,28 +196,6 @@ export function familyCutPattern(fileName: string): string {
 }
 
 /**
- * The SAME-DIR family pattern of a LOCAL base pick (round 13, owner
- * item 7): the cut-prefix glob over the representative's own basename,
- * extension-LESS — `AlloyFamily-Regular.ttf` yields `AlloyFamily-*`,
- * so the service's directory scan pulls in every sibling face of the
- * family whatever container it ships in (ttf, otf, ttc, woff2; the
- * core filters the matches to font files). The dash keeps the glob to
- * ONE cut exactly like the catalog pattern: `AlloyFamily-*` never
- * matches `AlloyFamilyMono-Regular.ttf`. A file whose last segment is
- * not a subfamily word cannot be narrowed mechanically and keeps its
- * exact name (the reference then stays single-file).
- */
-export function localFamilyPattern(fileName: string): string {
-  const dot = fileName.lastIndexOf(".");
-  const stem = dot > 0 ? fileName.slice(0, dot) : fileName;
-  const split = /^(.*)([-_])([^-_]+)$/.exec(stem);
-  if (split !== null && SUBFAMILY_WORD.test(split[3]!)) {
-    return `${split[1]!}${split[2]!}*`;
-  }
-  return fileName;
-}
-
-/**
  * The on-disk path of a loaded font, for the recipe: the platform's own
  * path when it has one (catalog storage, the Tauri file dialog), else a
  * match by file name against the service's /fonts listing (the browser
@@ -278,6 +227,7 @@ async function refreshFontsIndex(): Promise<void> {
   if (client === null) return;
   try {
     const doc = await client.fonts();
+    if (client !== synthStore.get().service.client) return;
     patchService({
       fontsIndex: doc,
       fontsIndexAt: Date.now(),
@@ -303,6 +253,7 @@ async function pollFontsUntilReady(client: ServeClient): Promise<void> {
     } catch {
       return; // transport gone: the stale index stands
     }
+    if (client !== synthStore.get().service.client) return;
     if (doc.ready) {
       patchService({ fontsIndex: doc, fontsIndexAt: Date.now() });
       return;
@@ -344,6 +295,7 @@ async function ensureCatalogIndex(): Promise<CatalogDocument | null> {
   }
   try {
     const doc = await client.catalog();
+    if (client !== synthStore.get().service.client) return null;
     // A serve still scanning its font dir answers with an EMPTY
     // families list; caching that would pin the miss for the page's
     // lifetime (round 31: the coloring serve's lazy boot raced the
@@ -409,211 +361,46 @@ export function selectedPicks(): {
   };
 }
 
-/**
- * The recipe draft for the given font slots. `faces` is the
- * service's /fonts index when one is connected (weight-slot selection);
- * empty degrades the weight selection to the default — normalization
- * needs no face data.
- *
- * Round 12 (owner item 8): a catalog base pick builds the family's
- * whole weight matrix — the cut pattern resolves to every face of the
- * variant, and a multi-face output can only be packaged as a
- * collection. Round 13 (owner item 7): a LOCAL base pick with
- * same-dir siblings carries the same shape of pattern and follows the
- * SAME auto tier — no forked format logic, the pattern is the input.
- * Single-file references (local or catalog) keep the plain ttf.
- *
- * Round 14: a pattern slot's weight selection enumerates the index by
- * the pattern (patternFaceSlots) instead of degrading to the default —
- * the 字重合并方式 modes stay live for family picks.
- */
+/** Capture the click-time settings and pair before any asynchronous lookup. */
 export function buildWorkspaceDraft(
   slots: { en: FontSlot; cjk: FontSlot },
-  faces: readonly FaceDocument[] = [],
-  recordFaces: { base: FaceSlot[]; donor: FaceSlot[] } = {
-    base: [],
-    donor: [],
-  },
+  picks = selectedPicks(),
+  workspace = store.get(),
 ): ReturnType<typeof defaultDraft> {
-  const { rules, settings, outputFamily } = store.get();
+  const { rules, settings, outputFamily } = workspace;
   const draft = defaultDraft();
   draft.base = slots.en;
   draft.donors = [slots.cjk];
-  // The top bar's font-name field is the recipe's output family.
-  draft.output.family = outputFamily || "ChHsich";
-  // A slot's face data from the service's /fonts index: a pattern
-  // reference enumerates by its pattern (round 14 — the same faces the
-  // service's own resolution pulls in), a single-file reference by its
-  // exact path.
-  const slotFaces = (slot: FontSlot): FaceSlot[] =>
-    slot.pattern !== undefined
-      ? patternFaceSlots(faces, slot.pattern, slot.path !== "" ? slot.path : null)
-      : fileFaceSlots(faces, slot.path);
-  // The AUTO tier: a multi-face family pick packages the weight
-  // matrix as a collection; anything else is a plain ttf. The face
-  // COUNT comes from the index when it can see the pattern's faces
-  // (round 14): a pick whose family resolves to ONE file builds that
-  // file as a plain ttf, exactly like a single-file reference; an
-  // index that cannot see the faces keeps the round-12 assumption —
-  // a patterned family pick packages as ttc. An explicit 输出格式
-  // setting wins — applySettingsToDraft runs AFTER this and
-  // overwrites the format when the user chose one ("auto" leaves it,
-  // so this resolution is the value that ships).
-  // Ticket #36: the index cannot see an UPLOADED pick's files (its
-  // bytes live in the serve's scratch, which no --font-dir enumerates)
-  // — the pick's own scanned records carry its face slots, exactly
-  // what the weight-matrix tier needs. The index stays the source for
-  // every pick it CAN see (the --font-dir families, catalog cuts).
-  const indexed = (slot: FontSlot): FaceSlot[] => slotFaces(slot);
-  // A PATTERNED slot keeps the index's verdict even when it enumerates
-  // nothing (a catalog cut the index cannot see still packages as ttc,
-  // the round-12 assumption) — the record fallback is for PATTERN-LESS
-  // picks whose exact file the index cannot see (the upload scratch).
-  const fallback = (slot: FontSlot, records: FaceSlot[]): FaceSlot[] => {
-    const seen = indexed(slot);
-    if (seen.length > 0) return seen;
-    return slot.pattern === undefined ? records : seen;
-  };
-  const baseFaces = fallback(slots.en, recordFaces.base);
-  const donorFaces = fallback(slots.cjk, recordFaces.donor);
-  if (draft.output.format === "auto") {
-    draft.output.format =
-      slots.en.pattern !== undefined && baseFaces.length !== 1 ? "ttc" : "ttf";
-  }
-  // The SAME rule state the preview grid resolves (issue #18): the
-  // build and the preview can never drift apart.
+  draft.output.family = normalizeFamilyName(outputFamily || "ChHsich");
   applyRulesToDraft(draft, rules);
-  // The synthesis settings (issue #19): baseline / CJK width land in
-  // the normalization block, the weight merge mode in the weights
-  // selection, over the same face data the format tier counted.
-  applySettingsToDraft(draft, settings, baseFaces, donorFaces);
+  applySettingsToDraft(draft, settings, picks.en?.members ?? [], picks.cjk?.members ?? []);
   return draft;
 }
 
-/**
- * The pattern a pick's PATH-form slot carries (round 14): a LOCAL pick
- * keeps the round-13 same-dir cut glob (extension-less, only when the
- * load path actually discovered sibling faces — single-file semantics
- * otherwise) in BOTH roles (round 23, owner item 6: a local DONOR whose
- * family has sibling faces pools them into nearest-weight matching
- * exactly like a base — a bare single-file donor pins ONE donor face
- * onto every slot, which is how a 16-slot build shipped the family's
- * Medium everywhere while the pick was the family default); a CATALOG
- * pick carries the FAMILY CUT pattern of its representative face
- * whatever the resolution form — the pick is the family, and a
- * reference that drops the pattern narrows the build to the
- * representative alone (round 14's owner report: one weight slot where
- * the family ships sixteen). Undefined when the representative's name
- * cannot be narrowed (no `*` in the pattern).
- */
-function pickPathPattern(font: LoadedFont): string | undefined {
-  if (font.origin === "local") {
-    // Only a pick whose load discovered same-dir siblings.
-    if (localFaceSet(store.get().fonts, font).length <= 1) {
-      return undefined;
-    }
-    const pattern = localFamilyPattern(font.fileName);
-    return pattern.includes("*") ? pattern : undefined;
-  }
-  if (font.origin === "catalog") {
+/** Preserve the scan's actual members. File names do not identify families:
+ * uploads get unique prefixes and a TTC may contain unrelated families. */
+export function pathSlot(font: LoadedFont, path: string): FontSlot {
+  const slot: FontSlot = { catalog: null, path, face: null };
+  if (font.origin === "catalog" && !font.path) {
     const pattern = familyCutPattern(font.fileName);
-    return pattern.includes("*") ? pattern : undefined;
+    if (pattern.includes("*")) slot.pattern = pattern;
+  } else if (font.members?.length && (font.members.length > 1 ||
+    font.origin === "catalog" || font.members[0]!.face !== 0 || /\.[ot]tc$/i.test(path))) {
+    slot.faces = font.members.map((member) => ({
+      path: member.path ?? path,
+      face: member.face,
+    }));
   }
-  if (font.origin === "system") {
-    // Round 24: the family cut glob, but only when it provably selects
-    // THIS family's faces — system directories mix families behind
-    // shared prefixes (Arial vs Arial Rounded), and a pattern that
-    // pooled another family's faces would build the wrong matrix (the
-    // core's multi-family guard would catch it loudly; not pooling is
-    // kinder). Every face the glob matches in the scanned index must
-    // belong to this family.
-    const pattern = familyCutPattern(font.fileName);
-    if (!pattern.includes("*")) return undefined;
-    const re = globRegExp(pattern);
-    const mine = new Set(
-      systemFamilies()
-        .find((family) => family.family === font.cssFamily)
-        ?.faces.map((face) => face.file) ?? [],
-    );
-    if (mine.size === 0) return undefined;
-    const dirOf = (p: string): string => p.slice(0, Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\")));
-    const dir = font.path !== undefined ? dirOf(font.path) : null;
-    const foreign = systemFamilies().some((family) =>
-      family.faces.some(
-        (face) =>
-          family.family !== font.cssFamily &&
-          re.test(face.file) &&
-          (dir === null || dirOf(face.path) === dir),
-      ),
-    );
-    return foreign ? undefined : pattern;
-  }
-  return undefined;
+  return slot;
 }
 
-/** A bare-filename glob as a case-sensitive RegExp (`*`/`?` only). */
-function globRegExp(pattern: string): RegExp {
-  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(
-    `^${escaped.replace(/\*/g, ".*").replace(/\?/g, ".")}$`,
-  );
-}
-
-/**
- * The recipe slot for one picked font (round 6; round 12 for the base
- * pattern; round 13 for the LOCAL base pattern; round 14 for the
- * pattern on EVERY catalog pick's path form). Order matters:
- *
- * 1. The PATH form whenever the service's own /fonts listing can see
- *    the file — the serve vouches for that path, and a bare path is
- *    always buildable. (A serve started from a repository checkout
- *    answers /catalog with the repo manifest whose artifacts are NOT
- *    fetched; preferring the catalog form there would submit a
- *    reference that dies with "not fetched" while a working path
- *    exists.) The slot carries the pick's family pattern
- *    (`pickPathPattern`): a LOCAL pick — base OR donor (round 23,
- *    owner item 6) — whose load discovered same-directory sibling
- *    faces (round 13, owner item 7) carries the extension-less
- *    SAME-DIR glob over the representative's basename; a CATALOG pick
- *    (round 14) carries the FAMILY CUT pattern of its representative
- *    face in BOTH roles — the pick is the family, and without the
- *    pattern the path form would narrow the build to the
- *    representative alone (the round-14 owner report: a 16-face
- *    JetBrainsMono pick building ONE weight slot; the round-23 report:
- *    a donor narrowed to one face pins that face onto EVERY slot). A
- *    one-file family (no siblings, or a name the rule cannot narrow)
- *    keeps the bare path: single-face semantics.
- * 2. The CATALOG-FAMILY reference — `{family, variant}` naming what
- *    the manifest pins — for catalog picks the listing CANNOT see (a
- *    serve whose /fonts scan does not reach the catalog layout's
- *    nested faces). The BASE carries the FAMILY CUT pattern (round
- *    12): a glob over the representative face's own file name that
- *    resolves to every face of the picked variant's cut, so the base's
- *    faces — and only those — become the output weight matrix (a Nerd
- *    Fonts zip mixes other cuts into the same artifact; the manifest
- *    entry's variant already narrowed the variant, the cut keeps the
- *    pick to ONE family). The DONOR references the whole variant
- *    pattern-free, as before: its faces pool into nearest-weight
- *    matching, and its stored file naming need not match the service's
- *    artifact faces.
- *
- * Null when neither form resolves (the caller's inline failure).
- *
- * Exported since ticket #35: the precedence-resolve request resolves
- * its picks through the SAME slot logic a build submission uses — one
- * path, never a fork.
- */
+/** Shared by the precedence request and build submission. */
 export async function resolvePickSlot(
   font: LoadedFont,
   role: "base" | "donor",
 ): Promise<FontSlot | null> {
   const path = await resolveFontPathWithRefresh(font);
-  if (path !== null) {
-    const slot: FontSlot = { catalog: null, path, face: null };
-    const pattern = pickPathPattern(font);
-    if (pattern !== undefined) slot.pattern = pattern;
-    return slot;
-  }
+  if (path !== null) return pathSlot(font, path);
   if (font.origin === "catalog" && font.catalog) {
     const doc = await ensureCatalogIndex();
     const family = doc?.families.find((f) => f.family === font.catalog!.family);
@@ -681,8 +468,12 @@ export async function cancelBuild(id: string): Promise<void> {
   let serviceId = id;
   const pending = pendingSubmissions.get(id);
   if (pending !== undefined) {
-    pendingSubmissions.delete(id);
-    serviceId = (await pending) ?? id;
+    const submitted = await pending;
+    if (submitted === null) return;
+    serviceId = submitted;
+  } else if (id.startsWith("local-")) {
+    patchBuild(id, { status: "cancelled" });
+    return;
   }
   try {
     await client.cancelBuild(serviceId);
@@ -739,7 +530,9 @@ export async function synthesize(): Promise<void> {
   // first, so the panel (its animation included) only showed after
   // whatever they cost. A failure settles this row like any build
   // error; the same-name gate drops it and hands off to the card.
-  const pendingRow = newBuildRow(store.get().outputFamily || "ChHsich");
+  const workspace = store.get();
+  const pendingRow = newBuildRow(normalizeFamilyName(workspace.outputFamily || "ChHsich"));
+  pendingRow.sourceNames = { base: fontDisplayName(en), "donor-0": fontDisplayName(cjk) };
   addBuild(pendingRow);
 
   // Resolve both picks to recipe slots BEFORE anything builds — catalog
@@ -763,27 +556,7 @@ export async function synthesize(): Promise<void> {
     return;
   }
 
-  // The SAME draft the no-service CLI panel builds (issue #22's
-  // absorption): the two font slots, the rail's rule state, the
-  // settings — one recipe model, one wire-JSON serializer, for the
-  // service submission and the panel's download alike.
-  const faces = synthStore.get().service.fontsIndex?.families.flatMap(
-    (family) => family.faces,
-  ) ?? [];
-  const picks = pickRefs();
-  const recordSlot = (font: LoadedFont | null): FaceSlot[] =>
-    font === null
-      ? []
-      : localFaceSet(store.get().fonts, font).map((record) => ({
-          weight: record.weight ?? 400,
-          italic: record.italic ?? false,
-        }));
-  const draft = buildWorkspaceDraft(
-    { en: enSlot, cjk: cjkSlot },
-    faces,
-    { base: recordSlot(picks.base), donor: recordSlot(picks.donor) },
-  );
-  patchBuild(pendingRow.id, { family: draft.output.family });
+  const draft = buildWorkspaceDraft({ en: enSlot, cjk: cjkSlot }, { en, cjk }, workspace);
 
   // The GATE: does a file already sit at the target this name resolves
   // to? No collision → build as today. A collision → NO build starts;
@@ -791,13 +564,20 @@ export async function synthesize(): Promise<void> {
   // builds (round 17's rule — never a silent overwrite, never a silent
   // suffix — now answered before the minutes-long build, not after it).
   const suggested = `${draft.output.family}.${artifactExt(draft.output.format)}`;
-  const probe = await probeArtifact(suggested);
-  if (probe.exists) {
-    removeBuild(pendingRow.id);
-    askRenameOrBuild(draft, probe.path);
+  let probe: ArtifactProbe;
+  try {
+    probe = await probeArtifact(suggested);
+  } catch (err) {
+    settlePending(`无法检查输出位置：${String(err)}`);
     return;
   }
-  await runBuild(draft, false, pendingRow);
+  if (synthStore.get().builds.find((row) => row.id === pendingRow.id)?.status !== "queued") return;
+  if (probe.exists) {
+    removeBuild(pendingRow.id);
+    askRenameOrBuild(draft, probe, pendingRow.sourceNames);
+    return;
+  }
+  await runBuild(draft, probe, pendingRow);
 }
 
 /**
@@ -812,19 +592,14 @@ export async function synthesize(): Promise<void> {
  */
 async function runBuild(
   draft: ReturnType<typeof defaultDraft>,
-  overwriteApproved: boolean,
-  existingRow?: BuildRow,
+  target: ArtifactProbe,
+  row: BuildRow,
 ): Promise<void> {
   const client = synthStore.get().service.client;
-  if (client === null) return;
-  // The click-time pending row (round 24) carries over when present;
-  // the rename/overwrite re-entries still create their own.
-  const row = existingRow ?? newBuildRow(draft.output.family);
-  if (existingRow === undefined) addBuild(row);
-
   const fail = (message: string): void => {
     patchBuild(row.id, { status: "error", error: message });
   };
+  if (client === null) return fail("本地服务已断开，请重新连接后再合成。");
 
   let submitted;
   try {
@@ -850,13 +625,26 @@ async function runBuild(
   // submitted; no cleanup needed at any memory scale that matters.
   const deadId = row.id;
   pendingSubmissions.set(deadId, Promise.resolve(submitted.id));
-  const live: BuildRow = { ...row, id: submitted.id };
+  const sourcePaths = [...new Set([draft.base, ...draft.donors].flatMap((slot) =>
+    slot.faces?.map((member) => member.path) ?? [slot.path]
+  ).filter(Boolean))];
+  const live: BuildRow = { ...row, id: submitted.id, sourcePaths };
   synthStore.set({
     builds: synthStore
       .get()
       .builds.map((candidate) => (candidate.id === deadId ? live : candidate)),
   });
-  const id = submitted.id;
+  try {
+    await monitorBuild(client, live, target, draft.output.format);
+  } finally {
+    pendingSubmissions.delete(deadId);
+  }
+}
+
+async function monitorBuild(
+  client: ServeClient, row: BuildRow, target: ArtifactProbe, requestedFormat: string,
+): Promise<void> {
+  const id = row.id;
 
   // Poll until settled: 250ms while running, 1Hz while queued.
   const deadline = Date.now() + BUILD_TIMEOUT_MS;
@@ -872,7 +660,8 @@ async function runBuild(
       return;
     }
     patchBuild(id, {
-      status: doc.status,
+      // A completed service job still has to reach the user's destination.
+      status: doc.status === "done" ? "saving" : doc.status,
       stage: doc.stage,
       // Round 13's live facts: the serve's doc carries the current
       // stage's quantitative readout in `facts` — WITHOUT forwarding
@@ -880,6 +669,7 @@ async function runBuild(
       // r5 regression: the field was dropped from this patch and the
       // stage-fact lines vanished). Null when the serve carries none.
       stageFacts: doc.facts ?? null,
+      previewIndex: doc.font?.preview_index,
       queuePosition: doc.queue_position,
       error: doc.error,
     });
@@ -895,7 +685,7 @@ async function runBuild(
     await sleep(doc.status === "queued" ? QUEUED_POLL_MS : RUNNING_POLL_MS);
   }
 
-  // Fetch artifact + report, then hand the font to the platform's
+  // Fetch the report, then hand the build identity to the platform's
   // DEFAULT-PATH saver (round 12: the configured output directory, no
   // dialog anywhere in the saving path — a dialog is never a
   // dependency of saving). Round 18: the same-name DECISION was made
@@ -905,34 +695,46 @@ async function runBuild(
   // that was taken in the meantime, writes NOTHING (the row settles
   // as built-but-unsaved, the artifact stays in the service's
   // scratch, retrievable from the row's 另存为).
-  patchBuild(id, { status: "saving" });
+  let report: ReportDocument;
   try {
-    const [bytes, report] = await Promise.all([
-      client.fontBytes(id),
-      client.report(id),
-    ]);
-    const filename =
-      synthStore.get().builds.find((candidate) => candidate.id === id)?.family ??
-      "ChHsich";
+    report = await client.report(id);
+  } catch (err) {
+    patchBuild(id, {
+      status: "error", stage: "reporting", error: err instanceof Error ? err.message : String(err),
+    });
+    return;
+  }
+  try {
+    const filename = row.family;
     // Round 12: the saved line shows the artifact's ACTUAL format —
     // what the report read back (family picks package the whole weight
     // matrix as ttc); anything the schema did not name falls back to ttf.
-    const format = report.output?.format ?? "ttf";
+    const format = report.output?.format ?? requestedFormat;
     const suggested = `${filename}.${artifactExt(format)}`;
+    const overwriteApproved = target.exists && artifactExt(requestedFormat) === artifactExt(format);
     if (!overwriteApproved) {
-      const probe = await probeArtifact(suggested);
+      const probe = await probeArtifact(suggested, target.directory);
       if (probe.exists) {
-        patchBuild(id, { status: "done", savedPath: null, report });
+        patchBuild(id, {
+          status: "done", savedPath: null, report, savedNotice: "已有同名文件，请另存为。",
+        });
         return;
       }
     }
-    await settleSaved(id, suggested, bytes, report, overwriteApproved);
+    await settleSaved(row, suggested, builtFont(client, id, report), report, overwriteApproved, target.directory);
   } catch (err) {
+    // The service still has the completed build. Keep its report and
+    // offer Save As so a bad destination does not force a new merge.
+    const message = err instanceof Error ? err.message : String(err);
     patchBuild(id, {
-      status: "error",
-      error: err instanceof Error ? err.message : String(err),
+      status: "done", report, savedPath: null, error: `无法保存：${message}`,
     });
   }
+}
+
+/** The desktop shell can save by id without materializing a browser response. */
+function builtFont(client: ServeClient, id: string, report: ReportDocument | null): BuiltFont {
+  return { buildId: id, sha256: report?.output?.sha256, download: () => client.font(id) };
 }
 
 /**
@@ -945,14 +747,17 @@ async function runBuild(
  * notice still wins, because it says where the file actually went.
  */
 async function settleSaved(
-  id: string,
+  row: BuildRow,
   suggested: string,
-  bytes: Uint8Array,
+  font: BuiltFont,
   report: ReportDocument,
   overwroteSameName = false,
+  directory?: string,
 ): Promise<void> {
-  const result = await saveArtifact(suggested, bytes);
-  patchBuild(id, {
+  const result = await saveArtifact(suggested, font, {
+    overwrite: overwroteSameName, directory, sources: row.sourcePaths,
+  });
+  patchBuild(row.id, {
     status: result.saved ? "saved" : "done",
     savedPath: result.path,
     savedNotice:
@@ -977,12 +782,13 @@ async function settleSaved(
  */
 function askRenameOrBuild(
   draft: ReturnType<typeof defaultDraft>,
-  target: string,
+  target: ArtifactProbe,
+  sourceNames: BuildRow["sourceNames"],
 ): void {
   appMessages().push({
     icon: "warn",
     title: "已有同名文件",
-    reason: target,
+    reason: target.path,
     actions: [
       {
         label: "改个名字",
@@ -992,7 +798,9 @@ function askRenameOrBuild(
         label: "直接覆盖",
         tone: "danger",
         onClick: () => {
-          void runBuild(draft, true);
+          const row = { ...newBuildRow(draft.output.family), sourceNames };
+          addBuild(row);
+          void runBuild(draft, target, row);
         },
       },
     ],
@@ -1020,6 +828,35 @@ function armRenameBuild(): void {
   );
 }
 
+/** An explicit copy leaves the collection's saved path and report intact. */
+export async function saveBuildFaceAs(id: string, index: number): Promise<string> {
+  const { service, builds } = synthStore.get();
+  const row = builds.find((candidate) => candidate.id === id);
+  const slot = row?.report?.weights?.find((item) => item.index === index);
+  const client = service.client;
+  if (!row || !client || !slot?.weight || row.report?.output?.format !== "ttc") {
+    return "合成结果不可用，请重新合成。";
+  }
+  try {
+    const info = await client.prepareFace(id, index);
+    const style = slot.style === "italic" ? "-Italic" : "";
+    const name = `${row.family || "ChHsich"}-${slot.weight}${style}.${info.format}`;
+    const font: BuiltFont = {
+      buildId: id, faceIndex: index, sha256: info.sha256,
+      download: () => client.font(id, index),
+    };
+    const sources = [...(row.sourcePaths ?? [])];
+    if (row.savedPath) sources.push(row.savedPath);
+    const result = await saveArtifactAs(name, font, sources).catch((error) => {
+      if (error instanceof ArtifactWriteError) throw error;
+      return saveArtifact(name, font, { sources });
+    });
+    return result.saved ? `已另存为 ${result.path ?? name}` : (result.notice ?? "");
+  } catch {
+    return "无法另存该字重，请检查保存位置或重新合成。";
+  }
+}
+
 /**
  * The 另存为 affordance (round 12): re-fetch the built font from the
  * service and hand it to the DIALOG flow. A canceled dialog changes
@@ -1035,27 +872,23 @@ export async function saveBuildAs(id: string): Promise<void> {
   const row = builds.find((candidate) => candidate.id === id);
   if (row === undefined || service.client === null) return;
   if (row.status !== "saved" && row.status !== "done") return;
-  const suggested = `${row.family || "ChHsich"}.ttf`;
+  const extension = artifactExt(row.report?.output?.format ?? "ttf");
+  const suggested = `${row.family || "ChHsich"}.${extension}`;
   const restore = row.savedPath === null ? ("done" as const) : ("saved" as const);
-  patchBuild(id, { status: "saving", error: null });
-  const failInline = (message: string): void => {
-    if (row.savedPath === null) {
-      patchBuild(id, { status: "error", error: message });
-    } else {
-      // The artifact is already on disk from the initial save; the
-      // row stays settled and the notice carries what went wrong.
-      patchBuild(id, { status: "saved", savedNotice: `无法另存：${message}` });
-    }
-  };
+  patchBuild(id, { status: "saving", error: null, savedNotice: null });
   try {
     // The service owns the artifact bytes (its build scratch keeps the
     // newest finished builds); the row never carries multi-MB blobs.
-    const bytes = await service.client.fontBytes(id);
+    const font = builtFont(service.client, id, row.report);
     try {
-      const result = await saveArtifactAs(suggested, bytes);
+      const result = await saveArtifactAs(suggested, font, row.sourcePaths);
       if (!result.saved) {
         // A canceled dialog leaves the row exactly as it was.
-        patchBuild(id, { status: restore });
+        patchBuild(id, {
+          status: restore,
+          error: result.notice ? null : row.error,
+          savedNotice: result.notice ?? row.savedNotice,
+        });
         return;
       }
       patchBuild(id, {
@@ -1063,28 +896,22 @@ export async function saveBuildAs(id: string): Promise<void> {
         savedPath: result.path,
         savedNotice: result.notice ?? null,
       });
-    } catch {
-      const fallback = await saveArtifact(suggested, bytes);
+    } catch (err) {
+      if (err instanceof ArtifactWriteError) throw err;
+      const fallback = await saveArtifact(suggested, font, { sources: row.sourcePaths });
       patchBuild(id, {
-        status: fallback.saved ? "saved" : "done",
+        status: fallback.saved ? "saved" : restore,
         savedPath: fallback.path ?? row.savedPath,
         savedNotice: fallback.saved
           ? "保存对话框不可用，已保存到默认位置。"
-          : null,
+          : (fallback.notice ?? "无法另存，请重试。"),
       });
     }
   } catch (err) {
-    failInline(err instanceof Error ? err.message : String(err));
+    const message = err instanceof Error ? err.message : String(err);
+    // A failed copy must not invalidate a file already on disk.
+    patchBuild(id, restore === "saved"
+      ? { status: restore, savedNotice: `无法另存：${message}` }
+      : { status: restore, error: `无法另存：${message}` });
   }
-}
-
-/** True when the synthesize action should be enabled. */
-export function synthesizeReady(): boolean {
-  const service = synthStore.get().service;
-  const { selected } = store.get();
-  return (
-    service.status === "connected" &&
-    selected.en !== null &&
-    selected.cjk !== null
-  );
 }
