@@ -274,10 +274,52 @@ test.describe("repeat-click unload (round 18, owner item 3)", () => {
     await documents.dispose();
   });
 
+  test("a late English pick keeps the open Chinese row under the pointer", async ({ page }) => {
+    test.setTimeout(60_000);
+    const { nameA, nameB } = await bootWorkspace(page);
+    const baseFace = (url: URL) => url.pathname === "/catalog/faces/AlloySans/AlloySans-Regular.ttf";
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => { release = resolve; });
+    await page.route(baseFace, async route => {
+      await hold;
+      await route.continue();
+    });
+    const started = page.waitForRequest(req => baseFace(new URL(req.url())));
+    try {
+      await pickAlloySans(page);
+      await started;
+      await openPicker(page, "cjk");
+      const label = wenkaiRow(page).locator(".kit-nm");
+      await expect(label).toBeVisible();
+      const popup = popupOf(page, "cjk");
+      await popup.evaluate(async el => {
+        await Promise.all(el.getAnimations().map(animation => animation.finished));
+      });
+      const box = await label.boundingBox();
+      if (!box) throw new Error("No Chinese family under the pointer");
+      const x = box.x + box.width / 2;
+      const y = box.y + box.height / 2;
+      await page.mouse.move(x, y);
+      await expect(pairTag(page, "base")).toBeHidden();
+      release();
+      await expect(cardName(page, "en")).toHaveText(nameA);
+      await expect(label).toBeVisible();
+      expect((await label.boundingBox())?.y).toBeCloseTo(box.y, 1);
+      await page.mouse.click(x, y);
+      await expect(popup).toBeHidden();
+      await expect(cardName(page, "cjk")).toHaveText(nameB);
+    } finally {
+      release();
+    }
+  });
+
   async function basicLatinPair(page: Page) {
     await bootWorkspace(page);
     await pickAlloySans(page);
     await pickWenkaiRow(page);
+    // The row closes before its font finishes loading. A can already
+    // resolve to the base while the donor is still missing.
+    await expect(pairTag(page, "donor")).toBeVisible();
     await pointerClick(page, page.locator(".kit-cat-g[data-group='latin-europe']"));
     await pointerClick(page, page.locator(".kit-cat-s[data-block='basic-latin']"));
     const cell = page.locator(".kit-cell[data-cp='U+0041']");
@@ -301,7 +343,10 @@ test.describe("repeat-click unload (round 18, owner item 3)", () => {
       const request = page.waitForRequest(url);
       try {
         await pointerClick(page, page.locator(".kit-toolrow .kit-mseg button", { hasText: /^用中文$/ }));
-        await request;
+        // Hold the assignment itself, never the initial pair resolution.
+        expect((await request).postDataJSON().rules).toContainEqual(
+          expect.objectContaining({ range: expect.any(String), fonts: ["donor-0", "base"] }),
+        );
         if (change === "unload") {
           await pickWenkaiRow(page);
           await expect(pairTag(page, "donor")).toBeHidden();

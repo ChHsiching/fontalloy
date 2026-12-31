@@ -918,8 +918,12 @@
 .kit-fsel .kit-hd .kit-hdc {
   flex: 1;
   min-width: 0;
+  /* Reserve the name and metadata lines. A late English pick must not
+     move the open Chinese list out from under the pointer. */
+  min-height: 34px;
   display: flex;
   flex-direction: column;
+  justify-content: center;
   gap: 2px;
 }
 
