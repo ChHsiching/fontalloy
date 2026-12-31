@@ -204,6 +204,10 @@ def _use_base_program(font: TTFont, source: PreviewSource) -> None:
     with TTFont(path, fontNumber=index, lazy=True) as base:
         if base["head"].unitsPerEm != font["head"].unitsPerEm:
             raise ValueError("preview em does not match base")
+        # Windows browsers use this limit to decide how to rasterize
+        # small text, even when the visible glyph has no instructions.
+        # A TrueType base can carry glyph programs without a prep table.
+        font["maxp"].maxSizeOfInstructions = getattr(base["maxp"], "maxSizeOfInstructions", 0)
         if "prep" not in base:
             return
         for tag in _PROGRAMS:
@@ -267,6 +271,8 @@ def write_preview(job: dict[str, Any]) -> None:
         for tag in (*_STRIKES, *_PROGRAMS, "cvar", "hdmx", "LTSH", "VDMX", "DSIG", "gasp"):
             if tag in font:
                 del font[tag]
+        # Removing the donor's instructions leaves its old limit behind.
+        font["maxp"].maxSizeOfInstructions = 0
         if job.get("base"):
             _use_base_program(font, job["base"])
         rounding, ranges = parse_profile(job["profile"])

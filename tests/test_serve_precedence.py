@@ -328,6 +328,7 @@ def test_preview_uses_grafted_hinting_only_for_the_paired_donor(
         assert derived["head"].flags & 8
         assert not source["head"].flags & 8
         assert not derived["glyf"]["uni4E2D"].program.getBytecode()
+        assert derived["maxp"].maxSizeOfInstructions == 0
         assert source["glyf"]["uni4E2D"].program.getBytecode()
         assert "prep" in source and "prep" not in derived
         assert derived["glyf"]["uni4E2D"].coordinates == source["glyf"]["uni4E2D"].coordinates
@@ -346,6 +347,14 @@ def test_invalid_preview_samples(prec_service, prec_fonts, samples):
     body = layered_body(prec_fonts)
     body["preview"] = {"samples": samples}
     assert prec_service.post("/precedence-resolve", body).status == 400
+
+
+def _set_glyph_program(path: Path) -> None:
+    with TTFont(path) as font:
+        font["glyf"]["uni0041"].program.fromAssembly(["PUSHB[ ] 1", "POP[ ]"])
+        font["maxp"].maxSizeOfInstructions = 3
+        font["maxp"].maxStackElements = max(1, font["maxp"].maxStackElements)
+        font.save(path)
 
 
 def _set_size_program(path: Path, scan: int) -> None:
@@ -371,6 +380,9 @@ def test_paired_preview_inherits_only_the_selected_base_size_program(
     donor = synth_font(tmp_path / "han.ttf", family="Han", codepoints=(0x4E2D,), upem=donor_em)
     _set_size_program(regular, 273)
     _set_size_program(bold, 270)
+    # The browser treats an unhinted graft differently when the container
+    # has glyph instructions. Only the regular base has per-glyph code.
+    _set_glyph_program(regular)
     _set_size_program(donor, 511)
     scanned = prec_service.post("/local-fonts", {"paths": [str(donor)]}).json()
     href = scanned["families"][0]["cuts"][0]["faces"][0]["href"]
@@ -397,6 +409,9 @@ def test_paired_preview_inherits_only_the_selected_base_size_program(
         with TTFont(io.BytesIO(result.data)) as preview, TTFont(base) as source:
             assert preview.getTableData("prep") == source.getTableData("prep")
             assert preview["maxp"].maxStackElements == source["maxp"].maxStackElements
+            assert preview["maxp"].maxSizeOfInstructions == source["maxp"].maxSizeOfInstructions
+            glyph = preview["glyf"][preview.getBestCmap()[0x4E2D]]
+            assert not glyph.program.getBytecode()
             assert 0x41 not in preview.getBestCmap()
             assert 0x4E2D in preview.getBestCmap()
     assert urls[0] != urls[1] and tags[0] != tags[1]
@@ -405,6 +420,23 @@ def test_paired_preview_inherits_only_the_selected_base_size_program(
     regular.write_bytes(b"replaced")
     assert prec_service.get(urls[0]).status == 422
     assert prec_service.get(urls[1]).status == 200
+
+
+def test_paired_preview_matches_glyph_instruction_limit_without_prep(prec_service, tmp_path):
+    base = synth_font(tmp_path / "latin.ttf", family="Latin", codepoints=(0x41,))
+    donor = synth_font(tmp_path / "han.ttf", family="Han", codepoints=(0x4E2D,))
+    _set_glyph_program(base)
+    scan = prec_service.post("/local-fonts", {"paths": [str(donor)]}).json()
+    href = scan["families"][0]["cuts"][0]["faces"][0]["href"]
+    doc = prec_service.post("/precedence-resolve", {
+        "picks": {"base": str(base), "donors": [str(donor)]}, "preview": {},
+    }).json()
+    result = prec_service.get(href + "&graft=" + doc["preview"]["faces"]["donor-0"]["graft"])
+    assert result.status == 200
+    with TTFont(io.BytesIO(result.data)) as preview:
+        assert preview["maxp"].maxSizeOfInstructions == 3
+        assert "prep" not in preview
+        assert not preview["glyf"]["uni4E2D"].program.getBytecode()
 
 
 def test_paired_donor_cannot_keep_substitutions_or_kerning(prec_service, tmp_path):

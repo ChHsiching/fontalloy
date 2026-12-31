@@ -541,6 +541,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("outdir", type=Path)
     parser.add_argument(
+        "--hinted-base", action="store_true",
+        help="give the Latin base glyph instructions and size-dependent smoothing",
+    )
+    parser.add_argument(
         "--capacity-base", action="store_true",
         help="fill a face to the exact glyph limit with the donor and one optional alternate",
     )
@@ -732,6 +736,15 @@ def main() -> int:
             font.save(base)
     else:
         synth_font(base, family="AlloyBase", codepoints=BASE_CODEPOINTS)
+    if args.hinted_base:
+        with TTFont(base) as font:
+            font["glyf"]["uni0041"].program.fromAssembly(["PUSHB[ ] 1", "POP[ ]"])
+            font["maxp"].maxSizeOfInstructions = 3
+            font["maxp"].maxStackElements = 1
+            font["head"].flags |= 8
+            font["gasp"] = newTable("gasp")
+            font["gasp"].gaspRange = {8: 2, 16: 1, 65535: 3}
+            font.save(base)
     donor_codepoints = tuple(
         range(DONOR_FIRST, DONOR_FIRST + args.donor_glyphs)
     ) + tuple(range(0x41, 0x41 + args.donor_ascii))

@@ -680,6 +680,47 @@ test.describe("preview and output use the same picked faces", () => {
     await expect.poll(() => loadedFor("5900")).toBe(true);
   });
 
+  test("small Han glyphs keep the same pixels with a hinted Latin base", async ({ page }) => {
+    const { base } = await generateFonts(root, { hintedBase: true });
+    const donor = await generateKaiDonor(root);
+    await upload(page, "en", base);
+    await upload(page, "cjk", donor);
+
+    const raster = async (family: string) => {
+      const locate = page.locator(".kit-modebar [data-role='goto']");
+      await locate.fill("中");
+      await locate.press("Enter");
+      const glyph = page.locator('.charmap-grid [data-cp="U+4E2D"][data-winner="donor-0"] .ch');
+      await expect(glyph).toHaveCSS("font-family", new RegExp(family));
+      await waitForFontsReady(page);
+      // Hold the baseline fixed. A pixel difference can be invisible to
+      // the bounding box, ink-area and centroid checks below.
+      return glyph.evaluate(async el => {
+        const face = getComputedStyle(el).fontFamily.split(",")[0]!;
+        const canvas = document.createElement("canvas");
+        canvas.width = canvas.height = 64;
+        const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
+        const images: Record<string, string> = {};
+        for (const size of [12, 13.5, 14, 16, 17.6, 18, 22, 44]) {
+          ctx.font = size + "px " + face;
+          if (!(await document.fonts.load(ctx.font, "中")).length) throw Error("Missing test face");
+          ctx.clearRect(0, 0, 64, 64);
+          ctx.fillText("中", 5, 48);
+          if (!ctx.getImageData(0, 0, 64, 64).data.some(Boolean)) throw Error("Empty glyph");
+          images[size] = canvas.toDataURL();
+        }
+        return images;
+      });
+    };
+
+    const paired = await raster("AlloyKai.*Preview");
+    await build(page, "ttf");
+    await page.reload();
+    await upload(page, "cjk", saved[0]!);
+    const reopened = await raster("ChHsich");
+    expect(Object.keys(paired).filter(px => paired[px] !== reopened[px])).toEqual([]);
+  });
+
   for (const mode of ["grid", "auto"]) {
     test(`${mode} keeps grid and popup ink in place when the saved TTF opens alone`, async ({ page }) => {
       test.setTimeout(60_000);

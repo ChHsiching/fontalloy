@@ -44,6 +44,7 @@ export interface FixtureFontOptions {
   donorGlyphs?: number;
   /** Mapped winners and .notdef fit, but the base's optional ss01 does not. */
   capacityBase?: boolean;
+  hintedBase?: boolean;
   /**
    * The donor ALSO covers the first N ASCII letters (default 0), so the
    * two coverages overlap and override cases exist (precedence tests).
@@ -90,6 +91,7 @@ export async function generateFonts(
     String(options.donorGlyphs ?? 2000),
   ];
   if (options.capacityBase) args.push("--capacity-base");
+  if (options.hintedBase) args.push("--hinted-base");
   if (options.donorAscii) {
     args.push("--donor-ascii", String(options.donorAscii));
   }
