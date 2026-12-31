@@ -1573,7 +1573,7 @@ class _ServeHandler(BaseHTTPRequestHandler):
     ) -> None:
         """Only reached after the ordinary source and face checks."""
         from fontalloy_core.preview_raster import (
-            parse_chars, parse_profile, parse_size, prepare_preview,
+            autohint_context, parse_chars, parse_profile, parse_size, prepare_preview,
         )
 
         graft = query["graft"][0]
@@ -1590,7 +1590,9 @@ class _ServeHandler(BaseHTTPRequestHandler):
         except ValueError:
             self._send_error(400, "invalid preview raster settings")
             return
-        key = hashlib.sha256(f"{graft}:{selection}:{size}".encode()).hexdigest()
+        if query.get("context") == ["autohint"]:
+            chars = autohint_context(chars)
+        key = hashlib.sha256(f"{graft}:{chars}:{size}".encode()).hexdigest()
         with (
             self.state.worker_requests.track(),
             tempfile.TemporaryDirectory(prefix="fontalloy-preview-") as folder,

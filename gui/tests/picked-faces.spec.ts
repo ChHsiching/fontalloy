@@ -545,11 +545,14 @@ test.describe("preview and output use the same picked faces", () => {
         .toHaveAttribute("data-winner", "donor-0");
     };
     const requests: string[][] = [];
+    const contexts: (string | null)[] = [];
     let release!: () => void;
     const hold = new Promise<void>(resolve => { release = resolve; });
     await page.route(/\/local-fonts\/face\?/, async route => {
-      const chars = new URL(route.request().url()).searchParams.get("chars");
+      const params = new URL(route.request().url()).searchParams;
+      const chars = params.get("chars");
       if (chars) {
+        contexts.push(params.get("context"));
         requests.push(chars.split("."));
         if (requests.length === 1) await hold;
       }
@@ -571,6 +574,11 @@ test.describe("preview and output use the same picked faces", () => {
     expect(await loadedFor("4E2D")).toBe(false);
     expect(requests).toHaveLength(2);
     expect(requests[1]).not.toContain("5301");
+    expect(contexts).toEqual(["autohint", "autohint"]);
+    // A glyph retained for automatic hinting is outside this page. Its
+    // presence in the binary must not widen the CSS character range.
+    expect(requests[1]).not.toContain("4EBA");
+    expect(await loadedFor("4EBA")).toBe(false);
     await pointerClick(page, page.locator(".kit-modebar button[data-value='scene']"));
     const text = page.locator("[data-role='preview-text']");
     await text.fill("A" + String.fromCodePoint(0x5302));

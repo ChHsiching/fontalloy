@@ -475,6 +475,62 @@ def test_cff_preview_converts_only_requested_characters_on_either_side(prec_serv
     assert prec_service.get(href).data == original
 
 
+def test_cubic_base_keeps_latin_hinting_references_only_for_display(prec_service, tmp_path):
+    base = synth_cff_font(tmp_path / "roman.otf", family="Roman")
+    with TTFont(base) as font:
+        for table in font["cmap"].tables:
+            table.cmap[0x67] = table.cmap[0x4E2D]
+            table.cmap[0x6F] = table.cmap[0x56FD]
+        font.save(base)
+    donor = synth_font(tmp_path / "han.ttf", family="Han", codepoints=(0x6C38,))
+    scan = prec_service.post("/local-fonts", {"paths": [str(base)]}).json()
+    href = scan["families"][0]["cuts"][0]["faces"][0]["href"]
+    doc = prec_service.post("/precedence-resolve", {
+        "picks": {"base": str(base), "donors": [str(donor)]}, "preview": {},
+    }).json()
+    face = doc["preview"]["faces"]["base"]
+    assert face["subset"]
+    url = href + f'&graft={face["graft"]}&chars=67'
+    for suffix, expected in [("", {0x67}), ("&context=autohint", {0x67, 0x6F})]:
+        preview = prec_service.get(url + suffix)
+        assert preview.status == 200
+        with TTFont(io.BytesIO(preview.data)) as font:
+            assert set(font.getBestCmap()) == expected
+
+
+def test_display_subset_keeps_hinting_references_without_expanding_a_plain_request(
+    prec_service, tmp_path,
+):
+    base = synth_font(tmp_path / "base.ttf", family="Base", codepoints=(0x41,), upem=2000)
+    donor = synth_font(
+        tmp_path / "han.ttf", family="Han",
+        codepoints=(0x4E2D, 0x4EBA, 0x7530, 0x6C38, 0x9F4A, 0x9F99, 0x6F, 0x67),
+    )
+    original = donor.read_bytes()
+    scan = prec_service.post("/local-fonts", {"paths": [str(donor)]}).json()
+    href = scan["families"][0]["cuts"][0]["faces"][0]["href"]
+    doc = prec_service.post("/precedence-resolve", {
+        "picks": {"base": str(base), "donors": [str(donor)]}, "preview": {},
+    }).json()
+    face = doc["preview"]["faces"]["donor-0"]
+    assert face["subset"]
+    url = href + f'&graft={face["graft"]}&em=2000&scale=1&chars=4E2D'
+    exact = prec_service.get(url)
+    context = prec_service.get(url + "&context=autohint")
+    assert exact.status == context.status == 200
+    assert exact.headers["ETag"] != context.headers["ETag"]
+    with TTFont(io.BytesIO(exact.data)) as a, TTFont(io.BytesIO(context.data)) as b:
+        assert set(a.getBestCmap()) == {0x4E2D}
+        assert set(b.getBestCmap()) == {0x4E2D, 0x4EBA, 0x7530, 0x9F4A}
+        left, right = a.getBestCmap()[0x4E2D], b.getBestCmap()[0x4E2D]
+        assert a["glyf"][left].coordinates == b["glyf"][right].coordinates
+        assert a["hmtx"][left] == b["hmtx"][right]
+    assert prec_service.get(url + "&context=autohint", headers={
+        "If-None-Match": context.headers["ETag"],
+    }).status == 304
+    assert donor.read_bytes() == original
+
+
 @pytest.mark.parametrize("cubic", [False, True])
 def test_normalized_preview_scales_visible_outlines_in_output_units(prec_service, tmp_path, cubic):
     from fontalloy_core.graft import graft_effective_glyphs

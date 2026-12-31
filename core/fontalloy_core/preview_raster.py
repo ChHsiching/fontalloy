@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 from collections import OrderedDict
 from pathlib import Path
+from string import ascii_letters, digits
 from threading import Lock
 from typing import Any
 
@@ -89,6 +90,43 @@ def parse_chars(chars: str) -> list[int]:
         if not 0 <= cp <= 0x10FFFF or part != f"{cp:X}":
             raise ValueError
     return points
+
+
+# FreeType measures stem widths and alignment zones from the face's cmap.
+# Keep these reference codepoints available even on a one-character page.
+# See FreeType 2.14.3 src/autofit/afscript.h (HANI) and afblue.dat (CJK
+# top and bottom). Each subsetter skips characters absent from the source.
+_HAN_REFERENCES = (
+    0x4E2A, 0x4E3A, 0x4E3B, 0x4E9B, 0x4EBA, 0x4ED6, 0x4EE5, 0x4EEC,
+    0x4F60, 0x4F86, 0x500B, 0x5011, 0x519B, 0x5230, 0x540C, 0x548C,
+    0x56D7, 0x56E0, 0x5730, 0x5927, 0x5B83, 0x5BF9, 0x5C0D, 0x5C31,
+    0x5DF2, 0x5E2D, 0x60F3, 0x610F, 0x613F, 0x6211, 0x65E2, 0x65F6,
+    0x661F, 0x662F, 0x6642, 0x666F, 0x6703, 0x6709, 0x6765, 0x6C11,
+    0x70BA, 0x7167, 0x73B0, 0x73FE, 0x7406, 0x751F, 0x7528, 0x7530,
+    0x7576, 0x770B, 0x7740, 0x7F6E, 0x8005, 0x80FD, 0x81EA, 0x8230,
+    0x8457, 0x88E1, 0x8981, 0x8AAA, 0x8BF4, 0x8ECD, 0x8FC7, 0x8FD8,
+    0x8FD9, 0x8FDB, 0x9019, 0x9032, 0x904E, 0x9053, 0x9084, 0x90A3,
+    0x914D, 0x91CC, 0x958B, 0x96F7, 0x9732, 0x9762, 0x987E, 0x9F4A,
+)
+
+
+def autohint_context(chars: list[int]) -> list[int]:
+    """Extend a display subset by at most 142 reference characters.
+
+    The caller masks these out of CSS's unicode-range. They inform the
+    rasterizer without changing coverage, winning glyphs or the saved font.
+    """
+    points = set(chars)
+    if any(cp <= 0x024F or 0x1E00 <= cp <= 0x1EFF for cp in chars):
+        points.update(map(ord, ascii_letters + digits))
+    if any(
+        0x2E80 <= cp <= 0xD7FF or 0xF900 <= cp <= 0xFAFF
+        or 0xFE30 <= cp <= 0xFE4F or 0xFF00 <= cp <= 0xFFEF
+        or 0x20000 <= cp <= 0x3FFFF
+        for cp in chars
+    ):
+        points.update(_HAN_REFERENCES)
+    return sorted(points)
 
 
 PreviewSize = tuple[int, float, AdvanceGrid | None]

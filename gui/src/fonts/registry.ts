@@ -135,8 +135,7 @@ function bindPreview(
   };
   if (!subset) {
     const entry = urlFace(name, source);
-    // Subsets already restrict each URL to the requested characters.
-    // Full faces need the equivalent mask when they precede the base.
+    // Full faces also need a scope mask when they precede the base.
     if (scope) {
       entry.unicodeRange = scope.map(({ start, end }) =>
         `U+${start.toString(16)}-${end.toString(16)}`,
@@ -176,6 +175,9 @@ function bindPreview(
       const codes = sorted.slice(i, i + 2048).map(cp => cp.toString(16).toUpperCase());
       const url = new URL(source.url);
       url.searchParams.set("chars", codes.join("."));
+      // The rasterizer needs reference glyphs even on a short page.
+      // Only the requested characters may participate in font selection.
+      url.searchParams.set("context", "autohint");
       const entry = urlFace(name, { ...source, url: url.href });
       entry.unicodeRange = codes.map(code => `U+${code}`).join(",");
       register(entry);
