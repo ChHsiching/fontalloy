@@ -1218,6 +1218,17 @@ test.describe("sidecar synthesize", () => {
       // the workspace has since changed. Exercise the real download.
       const chooser = panel.getByRole("button", { name: "选择成品字重" });
       await expect(chooser).toHaveText("400 常规");
+      // The report owns this menu. Keep it next to its trigger even
+      // though floating menus elsewhere must avoid covering the panel.
+      const choices = panel.getByRole("listbox", { name: "选择成品字重" });
+      await pointerClick(page, chooser);
+      await expect(choices).toBeVisible();
+      const anchor = (await chooser.boundingBox())!;
+      const menu = (await choices.boundingBox())!;
+      expect(Math.abs(menu.x - anchor.x)).toBeLessThanOrEqual(8);
+      await panel.locator(".build-rows").evaluate((el) => { el.scrollTop += 40; });
+      await expect(choices).toBeHidden();
+      await expect(chooser).toHaveAttribute("aria-expanded", "false");
       const builds: string[] = [];
       page.on("request", (request) => {
         if (request.method() === "POST" && new URL(request.url()).pathname === "/builds") {

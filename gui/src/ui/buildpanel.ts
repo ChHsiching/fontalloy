@@ -1468,8 +1468,16 @@ export function mountBuildPanel(): void {
       rowsEl.scrollHeight - rowsEl.scrollTop - rowsEl.clientHeight > 1,
     );
   };
-  rowsEl.addEventListener("scroll", syncPanelSize, { passive: true });
-  window.addEventListener("resize", syncPanelSize);
+  const onPanelMove = (): void => {
+    // The list is fixed to the viewport. The report can move underneath
+    // it, while scrolling inside the list must keep the options open.
+    for (const report of rowsEl.querySelectorAll<HTMLElement>("[data-build-report]")) {
+      faceSelectors.get(report)?.close();
+    }
+    syncPanelSize();
+  };
+  rowsEl.addEventListener("scroll", onPanelMove, { passive: true });
+  window.addEventListener("resize", onPanelMove);
 
   // Round 11 (owner item 6) + round 19 (the real cancellation): the
   // panel's own close × — the kit close glyph with the toast ×'s

@@ -53,7 +53,9 @@ export function fitPopup(
   // Non-modal tasks share the bottom right of the frame with the grid.
   // Keep the usual anchor when possible, otherwise flip or move alongside.
   // A context menu has a zero-size pointer anchor and stays at the pointer.
-  if (anchorRect.height) {
+  // A report selector lives inside the dock. Moving its own list
+  // outside the dock would detach it from the button.
+  if (anchorRect.height && !popup.closest("[data-kit-dock]")) {
     const dock = document.querySelector("[data-kit-dock]:not([hidden])")?.getBoundingClientRect();
     if (dock && left + w > dock.left && left < dock.right && top + h > dock.top && top < dock.bottom) {
       if (h <= above && anchorRect.top <= dock.top) {
