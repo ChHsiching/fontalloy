@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import json
+import socket
+import threading
 import time
+import urllib.error
+import urllib.request
+from http.client import BadStatusLine, HTTPResponse
 from pathlib import Path
 
 import pytest
@@ -65,6 +70,72 @@ def test_manifest_choice_downloads_only_the_selected_family(tmp_path, monkeypatc
     again.start()
     _settled(again, "LXGWTest", "done")
     assert again.status_document()["scope"] == "on-demand"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [urllib.error.URLError(ConnectionResetError("connection closed")), BadStatusLine("EOF")],
+)
+def test_cancellation_while_connecting_survives_a_late_disconnect(tmp_path, monkeypatch, error):
+    cache = tmp_path / "cache"
+    sync = CatalogSync(None, cache, scope_mode="on-demand", upstream=_fixture(tmp_path))
+    sync.start()
+    _settled(sync, "FakeCode", "pending")
+    connecting = threading.Event()
+    disconnect = threading.Event()
+    urlopen = urllib.request.urlopen
+    calls = []
+
+    def interrupted(url, *args, **kwargs):
+        calls.append(url)
+        if len(calls) == 1:
+            connecting.set()
+            assert disconnect.wait(5)
+            raise error
+        return urlopen(url, *args, **kwargs)
+
+    monkeypatch.setattr(urllib.request, "urlopen", interrupted)
+    try:
+        assert sync.request_family_fetch("FakeCode") == 202
+        assert connecting.wait(5)
+        assert sync.request_family_fetch("LXGWTest") == 202
+        assert sync.cancel_family_fetch("FakeCode") == 202
+    finally:
+        disconnect.set()
+    _settled(sync, "LXGWTest", "done")
+    row = next(f for f in sync.status_document()["families"] if f["family"] == "FakeCode")
+    assert row["state"] == "pending" and not row.get("error"), row
+    assert calls.count(calls[0]) == 1
+    assert not list(cache.glob("FakeCode*.complete"))
+    assert not list(cache.rglob("*.part"))
+    assert sync.request_family_fetch("FakeCode") == 202
+    _settled(sync, "FakeCode", "done")
+
+
+def test_cancel_checks_partial_reads_before_waiting_for_a_megabyte(tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    sync = CatalogSync(None, cache, scope_mode="on-demand", upstream=_fixture(tmp_path))
+    sync.start()
+    _settled(sync, "FakeCode", "pending")
+    client, server = socket.socketpair()
+    with client, server, HTTPResponse(client) as response:
+        client.settimeout(5)
+        server.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\n\r\nx")
+        response.begin()
+        monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **kw: response)
+        assert sync.request_family_fetch("FakeCode") == 202
+        deadline = time.monotonic() + 3
+        while True:
+            entry = next(f for f in sync.status_document()["families"] if f["family"] == "FakeCode")
+            if entry.get("downloaded") == 1:
+                break
+            assert time.monotonic() < deadline, entry
+            time.sleep(0.02)
+        assert sync.cancel_family_fetch("FakeCode") == 202
+        server.sendall(b"y")
+        _settled(sync, "FakeCode", "pending")
+    assert not list(cache.rglob("*.part"))
+    assert not list(cache.glob("FakeCode*.complete"))
 
 
 def test_partial_family_reuses_good_sources_and_repairs_on_use(tmp_path):

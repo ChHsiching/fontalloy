@@ -141,8 +141,7 @@ SYNC_YIELD_SECONDS = 0.002
 #: instead (deterministic slow syncs for the responsiveness tests).
 SYNC_DELAY_ENV = "FONTALLOY_CATALOG_SYNC_DELAY"
 
-#: Download chunk size (1 MiB) and per-request timeout, matching the
-#: assets machinery — the document is never buffered whole either.
+#: Bound each blocking operation, not the duration of a font download.
 _CHUNK = 1 << 20
 _TIMEOUT_SECONDS = 12
 
@@ -742,7 +741,14 @@ class CatalogSync:
         locks = self._dir / ".locks"
         locks.mkdir(parents=True, exist_ok=True)
         with FileLock(locks / f"{family.zip}.lock"):
-            self._sync_locked(release, family, verify_hashes=verify_hashes, cancel=cancel)
+            try:
+                self._sync_locked(release, family, verify_hashes=verify_hashes, cancel=cancel)
+            except (AssetsError, OSError):
+                # A disconnect can end the request before its next progress
+                # callback. An accepted cancellation still wins in that case.
+                if cancel is not None and cancel.is_set():
+                    raise _FetchCancelled from None
+                raise
 
     def _sync_locked(
         self, release: CatalogRelease, family: ReleaseFamily, *, verify_hashes: bool,
@@ -795,6 +801,7 @@ class CatalogSync:
                 if not target.is_file() or sha256_of(target) != source.sha256:
                     download_verified(
                         source.url, target, source.sha256, describe=source.file,
+                        timeout=_TIMEOUT_SECONDS,
                         on_chunk=lambda done, _, start=offset: progress(start + done, archive_size),
                     )
                 if target.stat().st_size != source.size:

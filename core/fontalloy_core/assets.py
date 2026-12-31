@@ -29,12 +29,12 @@ import hashlib
 import os
 import shutil
 import time
-import urllib.error
 import urllib.request
 import zipfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
+from http.client import HTTPException
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -151,6 +151,7 @@ def download_verified(
     *,
     describe: str,
     on_chunk: Callable[[int, int | None], None] | None = None,
+    timeout: float = _TIMEOUT_SECONDS,
 ) -> None:
     """Download ``url`` to a temp file, verify sha256, then move into place.
 
@@ -161,7 +162,8 @@ def download_verified(
     ``on_chunk`` (optional) receives ``(downloaded, total)`` after every
     chunk — the per-family byte progress the status feed streams; ``total``
     is the Content-Length when the origin sends one, else None (the UI
-    then shows downloaded MiB instead of a percent). The test seam
+    then shows downloaded MiB instead of a percent). The timeout bounds a
+    single blocking operation, even for a long-running transfer. The test seam
     :data:`DOWNLOAD_CHUNK_DELAY_ENV` sleeps per chunk so a progress UI is
     observably exercisable (a local download is otherwise instant).
     """
@@ -170,7 +172,7 @@ def download_verified(
         digest = hashlib.sha256()
         chunk_delay = os.environ.get(DOWNLOAD_CHUNK_DELAY_ENV)
         chunk_delay_s = float(chunk_delay) if chunk_delay else 0.0
-        with urllib.request.urlopen(url, timeout=_TIMEOUT_SECONDS) as response:  # noqa: S310
+        with urllib.request.urlopen(url, timeout=timeout) as response:  # noqa: S310
             # file:// responses carry no HTTP status; only http(s) is checked
             if response.status not in (None, 200):
                 raise AssetsError(
@@ -181,8 +183,12 @@ def download_verified(
             if length is not None and length.isdigit():
                 total = int(length)
             downloaded = 0
+            # An HTTP read(n) can wait for n bytes while a slow peer keeps
+            # sending small packets. Report each available block so the
+            # catalog can observe cancellation even on a trickle of data.
+            read = getattr(response, "read1", response.read) if on_chunk else response.read
             with temp.open("wb") as out:
-                while chunk := response.read(_CHUNK):
+                while chunk := read(_CHUNK):
                     digest.update(chunk)
                     out.write(chunk)
                     downloaded += len(chunk)
@@ -198,7 +204,7 @@ def download_verified(
                 "assets directory"
             )
         temp.replace(target)
-    except (urllib.error.URLError, OSError) as exc:
+    except (OSError, HTTPException) as exc:
         raise AssetsError(
             f"{describe}: download failed from {url}: {exc}"
         ) from None
