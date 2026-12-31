@@ -705,6 +705,16 @@ test.describe("round 20 / ticket 34: local loading by path+URL", () => {
       await expect(card.locator("[data-role='message-stats']")).toContainText(
         "字形",
       );
+      // The success card can appear while the header still needs its
+      // 600 face. Stopping the service here would cancel that extraction.
+      await waitForFontsReady(page);
+      const loaded = await page.evaluate(() =>
+        [...document.fonts]
+          .filter(face => face.family.replaceAll('"', "") === "Alloy Wide" && face.status === "loaded")
+          .map(face => [face.weight, face.style])
+          .sort(),
+      );
+      expect(loaded).toEqual([["400", "normal"], ["600", "normal"]]);
     } finally {
       await service.dispose();
     }
