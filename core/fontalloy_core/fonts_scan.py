@@ -121,6 +121,15 @@ class FontsScanResult:
     fingerprints: dict[str, tuple[int, int]]
 
 
+def _row_face(path: str, row: list[Any]) -> FaceInfo:
+    """Worker rows and persisted scan rows share the same format."""
+    return FaceInfo(
+        path=Path(path), face_index=int(row[0]), family=row[1], subfamily=row[2],
+        weight=int(row[3]), italic=bool(row[4]), variable=bool(row[5]),
+        style_consistent=bool(row[6]), width_class=int(row[7]) if len(row) > 7 else 5,
+    )
+
+
 def scan_font_dirs(
     dirs: tuple[Path, ...],
     *,
@@ -177,19 +186,7 @@ def scan_font_dirs(
             if rows is None:
                 skipped.append(Path(path_str))
                 continue
-            for row in rows:
-                faces.append(
-                    FaceInfo(
-                        path=Path(path_str),
-                        face_index=int(row[0]),
-                        family=row[1],
-                        subfamily=row[2],
-                        weight=int(row[3]),
-                        italic=bool(row[4]),
-                        variable=bool(row[5]),
-                        style_consistent=bool(row[6]),
-                    )
-                )
+            faces.extend(_row_face(path_str, row) for row in rows)
 
     result = FontsScanResult(
         faces=tuple(faces), skipped=tuple(skipped), fingerprints=prints
@@ -256,19 +253,7 @@ def load_cache(cache_file: Path) -> FontsScanResult | None:
             if entry.get("error"):
                 skipped.append(Path(path_str))
                 continue
-            for row in entry["faces"]:
-                faces.append(
-                    FaceInfo(
-                        path=Path(path_str),
-                        face_index=int(row[0]),
-                        family=row[1],
-                        subfamily=row[2],
-                        weight=int(row[3]),
-                        italic=bool(row[4]),
-                        variable=bool(row[5]),
-                        style_consistent=bool(row[6]),
-                    )
-                )
+            faces.extend(_row_face(path_str, row) for row in entry["faces"])
     except (AttributeError, KeyError, TypeError, ValueError, IndexError):
         return None
     return FontsScanResult(
@@ -296,6 +281,7 @@ def save_cache(cache_file: Path, result: FontsScanResult) -> None:
                     face.italic,
                     face.variable,
                     face.style_consistent,
+                    face.width_class,
                 ]
                 for face in faces_by_path.get(path_str, ())
             ],

@@ -99,6 +99,8 @@ export interface LocalFontsDocument {
       def: boolean;
       display_name: string | null;
       representative: string | null;
+      representative_path?: string;
+      representative_index?: number;
       faces: LocalFaceDoc[];
     }>;
   }>;

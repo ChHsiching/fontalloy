@@ -52,6 +52,7 @@ from typing import Any
 
 from fontTools.ttLib import TTFont
 
+from fontalloy_core.load import read_face_info, slot_priority
 from fontalloy_core.placeholder import face_coverage
 
 #: Font file suffixes the scan admits (woff/woff2 are web formats a
@@ -75,11 +76,8 @@ SCAN_DELAY_ENV = "FONTALLOY_SYSTEM_SCAN_DELAY"
 _LATIN_MARKERS = (0x41, 0x61)
 _CJK_MARKERS = (0x4E2D,)
 
-#: The on-disk cache schema version — a bump invalidates old caches
-#: (v3: ticket #36 added the per-face coverage intervals; v4: the
-#: intervals became the honest placeholder-aware set, so v3 caches
-#: computed from the raw cmap are stale by definition).
-CACHE_VERSION = 4
+#: v5 records the width and all three italic signals used by the slot resolver.
+CACHE_VERSION = 5
 
 
 @dataclass(frozen=True)
@@ -102,6 +100,8 @@ class SystemFace:
     #: by convention and suspected placeholder boxes are neither
     #: coverage nor flag evidence (the raw best-cmap is never reported).
     intervals: tuple[tuple[int, int], ...] = ()
+    width_class: int = 5
+    style_consistent: bool = True
 
 
 @dataclass(frozen=True)
@@ -133,10 +133,18 @@ def group_system_families(
         groups.setdefault(face.family, []).append(face)
     families: list[SystemFamily] = []
     for family, group in groups.items():
-        rep = next(
-            (face for face in group if face.weight == 400 and not face.italic),
-            group[0],
-        )
+        # The client keeps the first face in each slot. Keep alternates
+        # available for inspection, after all slot winners.
+        winners: dict[tuple[int, bool], SystemFace] = {}
+        for face in group:
+            key = face.weight, face.italic
+            held = winners.get(key)
+            if held is None or slot_priority(
+                face.subfamily, face.width_class, face.style_consistent
+            ) < slot_priority(held.subfamily, held.width_class, held.style_consistent):
+                winners[key] = face
+        rep = winners.get((400, False), next(iter(winners.values())))
+        group.sort(key=lambda face: face is not winners[(face.weight, face.italic)])
         families.append(
             SystemFamily(
                 family=family,
@@ -224,82 +232,35 @@ def _runs_of(points: set[int]) -> tuple[tuple[int, int], ...]:
     return tuple(runs)
 
 
-def _name(font: TTFont, name_id: int) -> str:
-    value = font["name"].getDebugName(name_id)
-    return " ".join(value.split()) if value else ""
-
-
-def _face_document(font: TTFont):
-    """One open face's identity, coverage flags, and coverage runs.
-
-    The coverage goes through :func:`fontalloy_core.placeholder
-    .face_coverage` — the same single detection point the family-docs
-    and local-font scans use — so glyph-0 mappings and suspected
-    placeholder boxes count as neither the intervals nor the latin/cjk
-    flag evidence. A system face that draws its tofu box under mapped
-    codepoints reports the honest set, exactly like its catalog and
-    local siblings.
-    """
-    os2 = font.get("OS/2")
-    coverage = face_coverage(font)
-    codepoints = coverage.codepoints
-    latin = any(marker in codepoints for marker in _LATIN_MARKERS)
-    cjk = any(marker in codepoints for marker in _CJK_MARKERS)
-    italic = bool(os2 is not None and os2.fsSelection & 0x01)
-    weight = int(os2.usWeightClass) if os2 is not None else 400
-    return (
-        _name(font, 16) or _name(font, 1),
-        _name(font, 17) or _name(font, 2) or "Regular",
-        weight,
-        italic,
-        latin,
-        cjk,
-        _runs_of(codepoints),
+def _face_document(font: TTFont, path: Path, index: int) -> SystemFace:
+    """Use the picker's exact style identity and placeholder-aware coverage."""
+    info = read_face_info(font, path, index)
+    points = face_coverage(font).codepoints
+    return SystemFace(
+        path=path, file=path.name, face=index,
+        family=" ".join(info.family.split()),
+        subfamily=" ".join(info.subfamily.split()) or "Regular",
+        weight=info.weight, italic=info.italic,
+        style_consistent=info.style_consistent, width_class=info.width_class,
+        latin=any(marker in points for marker in _LATIN_MARKERS),
+        cjk=any(marker in points for marker in _CJK_MARKERS),
+        intervals=_runs_of(points),
     )
 
 
 def _scan_file(path: Path) -> list[SystemFace]:
     try:
-        first = TTFont(path, fontNumber=0, lazy=True)
-        try:
-            reader = getattr(first, "reader", None)
-            count = int(getattr(reader, "numFonts", 1) or 1)
-        except Exception:
-            count = 1
-        documents: list[tuple[str, str, int, bool, bool, bool, tuple]] = []
-        for index in range(count):
-            font = first if index == 0 else TTFont(path, fontNumber=index, lazy=True)
-            try:
-                documents.append(_face_document(font))
-            finally:
-                if index != 0:
-                    font.close()
-        first.close()
+        with TTFont(path, fontNumber=0, lazy=True) as first:
+            count = int(getattr(first.reader, "numFonts", 1) or 1)
+            documents = [_face_document(first, path, 0)]
+        for index in range(1, count):
+            with TTFont(path, fontNumber=index, lazy=True) as font:
+                documents.append(_face_document(font, path, index))
+        return documents
+    except MemoryError:
+        raise
     except Exception:
         return []
-    return [
-        SystemFace(
-            path=path,
-            file=path.name,
-            face=index,
-            family=family,
-            subfamily=subfamily,
-            weight=weight,
-            italic=italic,
-            latin=latin,
-            cjk=cjk,
-            intervals=intervals,
-        )
-        for index, (
-            family,
-            subfamily,
-            weight,
-            italic,
-            latin,
-            cjk,
-            intervals,
-        ) in enumerate(documents)
-    ]
 
 
 def _fingerprints(dirs: tuple[Path, ...]) -> dict[str, tuple[int, int]]:
@@ -351,6 +312,8 @@ def load_cache(cache_file: Path) -> ScanResult | None:
                 subfamily=face["subfamily"],
                 weight=face["weight"],
                 italic=face["italic"],
+                style_consistent=face["style_consistent"],
+                width_class=face["width_class"],
                 latin=face["latin"],
                 cjk=face["cjk"],
                 intervals=tuple(
@@ -380,6 +343,8 @@ def save_cache(cache_file: Path, result: ScanResult) -> None:
                 "subfamily": face.subfamily,
                 "weight": face.weight,
                 "italic": face.italic,
+                "style_consistent": face.style_consistent,
+                "width_class": face.width_class,
                 "latin": face.latin,
                 "cjk": face.cjk,
                 "intervals": [
@@ -449,6 +414,8 @@ def scan_system_fonts(
                         subfamily=row["subfamily"],
                         weight=row["weight"],
                         italic=row["italic"],
+                        style_consistent=row["style_consistent"],
+                        width_class=row["width_class"],
                         latin=row["latin"],
                         cjk=row["cjk"],
                         intervals=tuple(

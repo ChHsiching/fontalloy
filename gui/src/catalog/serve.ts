@@ -539,12 +539,12 @@ export function ensureCatalogRegistered(
   if (winners.length === 0) return null;
   // Do not disturb the active cut while this one is loading.
   const cssKey = availableCssFamily(family);
-  // The coverage the counters read (ticket #36): the representative
-  // face's scanned run-length intervals — the same face the record's
-  // fileName names, falling back to the first slot winner (a dropped
-  // side-cut is never the representative in practice).
-  const coverageFace =
-    winners.find((face) => face.file === cut.representative) ?? winners[0]!;
+  // All slots of a TTC share a filename. Use the service's text face
+  // for coverage, even when the collection starts with a lighter slot.
+  const coverageFace = winners.find((face) =>
+    face.file === cut.representative &&
+    (cut.representative_index === undefined || face.face_index === cut.representative_index)
+  ) ?? winners[0]!;
   registerCatalogUrlFaces(
     cssKey,
     winners.map((face) => ({

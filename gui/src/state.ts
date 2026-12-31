@@ -240,6 +240,7 @@ export interface CatalogCutDoc {
   /** The cut's own name-table name, once scanned. */
   display_name: string | null;
   representative: string | null;
+  representative_index?: number;
   faces: CatalogFaceDoc[];
 }
 

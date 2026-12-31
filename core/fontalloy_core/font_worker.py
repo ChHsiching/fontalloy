@@ -150,6 +150,7 @@ def _scan_font_dirs(job: dict[str, Any]) -> None:
                     face.italic,
                     face.variable,
                     face.style_consistent,
+                    face.width_class,
                 ]
                 for family in scan_families([Path(raw)])
                 for face in family.faces
@@ -177,6 +178,8 @@ def _scan_system_files(job: dict[str, Any]) -> None:
                 "subfamily": face.subfamily,
                 "weight": face.weight,
                 "italic": face.italic,
+                "style_consistent": face.style_consistent,
+                "width_class": face.width_class,
                 "latin": face.latin,
                 "cjk": face.cjk,
                 "intervals": [[start, end] for start, end in face.intervals],

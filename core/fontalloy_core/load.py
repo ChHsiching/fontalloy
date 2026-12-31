@@ -59,6 +59,23 @@ class FaceInfo:
     italic: bool
     variable: bool
     style_consistent: bool = True
+    width_class: int = 5
+
+    def slot_priority(self) -> tuple[bool, int, bool]:
+        return slot_priority(self.subfamily, self.width_class, self.style_consistent)
+
+
+def slot_priority(subfamily: str, width_class: int, consistent: bool) -> tuple[bool, int, bool]:
+    """Break ties within a weight/style slot, preserving input order among equals."""
+    style = subfamily.strip().casefold()
+    distance = abs(width_class - 5) if 1 <= width_class <= 9 else 0
+    # Some publishers (e.g. 3270) mark even Condensed as width class 5.
+    # Older scan documents also have the typographic name but no width class.
+    if not distance and any(word in style for word in (
+        "condensed", "narrow", "compressed", "extended", "expanded", "wide",
+    )):
+        distance = 1
+    return not consistent, distance, style != "regular"
 
 
 @dataclass(frozen=True)
@@ -109,9 +126,9 @@ def resolve_base_faces(
     italic.
 
     Resolution: when faces collide on a slot, the one whose own flags
-    describe its ink (``style_consistent``) keeps the slot; the file
-    order decides among equals, and a slot with no consistent face
-    keeps its first face. Dropped faces come back as
+    describe its ink (``style_consistent``) has priority. Prefer the
+    normal width and Regular over alternate cuts. File order decides
+    among equals. Dropped faces come back as
     :class:`SkippedFace` records for the report — a drop is stated,
     never silent. A pool with no collisions passes through untouched.
     """
@@ -140,8 +157,7 @@ def resolve_slot_faces(
     for (weight, italic), group in slots.items():
         if len(group) == 1:
             continue
-        consistent = [info for info in group if info.style_consistent]
-        winner = (consistent or group)[0]
+        winner = min(group, key=FaceInfo.slot_priority)
         style = "italic" if italic else "upright"
         for info in group:
             if info is winner:
@@ -267,20 +283,7 @@ def _load_face_at(
         # A woff2 input is decoded: clearing the flavor makes every later
         # save (and the pass-through output) a plain TTF.
         font.flavor = None
-        italic, style_consistent = _style_identity(font)
-        return LoadedFace(
-            font=font,
-            info=FaceInfo(
-                path=path,
-                face_index=face_index,
-                family=_name(font, 16, 1),
-                subfamily=_name(font, 17, 2),
-                weight=_weight(font),
-                italic=italic,
-                variable=False,  # instantiated above: the face is static now
-                style_consistent=style_consistent,
-            ),
-        )
+        return LoadedFace(font=font, info=read_face_info(font, path, face_index))
     except BuildError:
         release_font(font)
         raise
@@ -312,8 +315,8 @@ def scan_families(paths: Iterable[Path | str]) -> tuple[Family, ...]:
 def aggregate_families(faces: Iterable[FaceInfo]) -> tuple[Family, ...]:
     """Group faces by family name into weight/style matrices.
 
-    Families sort by name, faces within a family by (weight, style,
-    path, face index), so the result is deterministic for equal input.
+    Within each slot put the preferred width and style first. Donor
+    matching and explicit weight overrides both take the first such face.
     """
     grouped: dict[str, list[FaceInfo]] = {}
     for face in faces:
@@ -327,6 +330,7 @@ def aggregate_families(faces: Iterable[FaceInfo]) -> tuple[Family, ...]:
                     key=lambda face: (
                         face.weight,
                         face.italic,
+                        face.slot_priority(),
                         face.subfamily,
                         str(face.path),
                         face.face_index,
@@ -347,17 +351,7 @@ def _scan_face(path: Path, index: int) -> FaceInfo:
     except Exception as exc:  # fontTools raises TTLibError and friends
         raise BuildError(f"file is not a valid font: {path} ({exc})") from None
     try:
-        italic, style_consistent = _style_identity(font)
-        return FaceInfo(
-            path=path,
-            face_index=index,
-            family=_name(font, 16, 1),
-            subfamily=_name(font, 17, 2),
-            weight=_weight(font),
-            italic=italic,
-            variable="fvar" in font,
-            style_consistent=style_consistent,
-        )
+        return read_face_info(font, path, index)
     except (BuildError, MemoryError):
         raise
     except Exception as exc:  # round 27: a truncated table read inside
@@ -498,11 +492,17 @@ def _name(font: TTFont, preferred_id: int, fallback_id: int) -> str:
     return ""
 
 
-def _weight(font: TTFont) -> int:
+def read_face_info(font: TTFont, path: Path, index: int) -> FaceInfo:
+    """Read the same identity for the build and every scan worker."""
     os2 = font.get("OS/2")
-    if os2 is None:
-        return 400
-    return int(os2.usWeightClass)
+    italic, consistent = _style_identity(font)
+    return FaceInfo(
+        path=path, face_index=index, family=_name(font, 16, 1),
+        subfamily=_name(font, 17, 2),
+        weight=int(os2.usWeightClass) if os2 is not None else 400,
+        italic=italic, variable="fvar" in font, style_consistent=consistent,
+        width_class=int(getattr(os2, "usWidthClass", 5)),
+    )
 
 
 def _style_identity(font: TTFont) -> tuple[bool, bool]:

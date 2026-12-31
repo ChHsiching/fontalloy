@@ -170,9 +170,13 @@ async function registerScannedFamilies(
   let glyphs = 0;
   for (const doc of groups) {
     const family = doc.family;
-    const group = doc.cuts[0]!.faces;
-    const rep = group.find((face) => face.weight === 400 && !face.italic)
-      ?? group.find((face) => face.file === doc.cuts[0]!.representative)
+    const cut = doc.cuts[0]!;
+    const group = cut.faces;
+    const rep = group.find((face) =>
+      face.path === cut.representative_path && face.face_index === cut.representative_index
+    )
+      ?? group.find((face) => face.weight === 400 && !face.italic)
+      ?? group.find((face) => face.file === cut.representative)
       ?? group[0]!;
     const display = doc.display_name ?? family;
     const record: LoadedFont = {

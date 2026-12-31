@@ -18,7 +18,6 @@ Everything is asserted the way the frontends see it: the real
 from __future__ import annotations
 
 import io
-import json
 import threading
 import time
 import urllib.parse
@@ -60,6 +59,8 @@ CUT_KEYS = {
     "upstream_url",
     "display_name",
     "representative",
+    "representative_index",
+    "representative_path",
     "faces",
 }
 
@@ -279,6 +280,7 @@ class TestTTCExpansion:
         assert len(document["families"]) == 1
         family = document["families"][0]
         assert family["family"] == "LocalTTC"
+        assert family["cuts"][0]["representative_index"] == 1
         faces = family["cuts"][0]["faces"]
         assert len(faces) == 4
         by_slot = {(face["weight"], face["italic"]): face for face in faces}
@@ -287,6 +289,24 @@ class TestTTCExpansion:
             assert face["file"] == "Collect.ttc"
             assert face["face_index"] == index
             assert face["path"] == str((fonts / "Collect.ttc").resolve())
+
+    def test_no_regular_uses_the_previews_upright_slot(self, service, tmp_path):
+        path = tmp_path / "NoRegular.ttc"
+        synth_ttc(
+            path,
+            faces=[
+                {"family": "Mixed", "weight": 100, "subfamily": "Thin", "codepoints": (0x41,)},
+                {"family": "Mixed", "weight": 500, "subfamily": "Medium", "codepoints": (0x4E2D,)},
+                {"family": "Mixed", "weight": 400, "subfamily": "Italic", "italic": True, "codepoints": (0x42,)},
+            ],
+        )
+        cut = scan(service, [path]).json()["families"][0]["cuts"][0]
+        assert cut["representative"] == path.name
+        assert cut["representative_path"] == str(path.resolve())
+        assert cut["representative_index"] == 1
+        rep = next(f for f in cut["faces"] if f["face_index"] == cut["representative_index"])
+        assert rep["weight"] == 500 and not rep["italic"]
+        assert rep["coverage"]["intervals"] == [[0x4E2D, 0x4E2D]]
 
     def test_replacing_a_collection_refreshes_every_slot(self, service, tmp_path):
         path = tmp_path / "Rebuilt.ttc"

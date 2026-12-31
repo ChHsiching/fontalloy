@@ -49,9 +49,9 @@ from fontalloy_core.family_docs import (
     FaceScan,
     YIELD_SECONDS,
     face_scan_from_json,
-    pick_variant_representative,
 )
 from fontalloy_core.load import aggregate_families, resolve_slot_faces
+from fontalloy_core.matrix import preview_slot_index
 
 #: Font file suffixes the local-font scan considers (the same set the
 #: ``/fonts`` directory enumeration considers).
@@ -368,10 +368,9 @@ class LocalFonts:
             faces = [scan_of[id(info)] for info in kept]
             for info in kept:
                 servable.setdefault(str(info.path), set()).add(info.face_index)
-            files = list(dict.fromkeys(info.path for info in kept))
-            representative = pick_variant_representative(
-                [path.name for path in files], None, family.name
-            )
+            # Filenames alone cannot distinguish siblings in a collection,
+            # or two local files with the same basename.
+            rep = kept[preview_slot_index([(f.weight, f.italic) for f in kept])]
             families.append(
                 {
                     "family": family.name,
@@ -398,13 +397,15 @@ class LocalFonts:
                             "variant": "",
                             "def": True,
                             "label": family.name,
-                            "file": representative,
+                            "file": rep.path.name,
                             "version": None,
                             "sha256": None,
                             "axes": {},
                             "upstream_url": None,
                             "display_name": family.name,
-                            "representative": representative,
+                            "representative": rep.path.name,
+                            "representative_path": str(rep.path),
+                            "representative_index": rep.face_index,
                             "faces": [
                                 self._face_document(scan, snapshots[str(scan.info.path)].identity)
                                 for scan in faces

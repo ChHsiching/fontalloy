@@ -161,6 +161,16 @@ def plan_matrix(
     return tuple(slots)
 
 
+def preview_slot_index(slots: Sequence[tuple[int, bool]], requested: int = 400) -> int:
+    """Choose the same text face in the workspace and the finished collection."""
+    def rank(index: int) -> tuple[bool, bool, int, int]:
+        weight, italic = slots[index]
+        # Headings try heavier faces before falling back to a lighter one.
+        return (italic, requested > 500 and weight < requested, abs(weight - requested), weight)
+
+    return min(range(len(slots)), key=rank)
+
+
 def matrix_keys(
     bases: Sequence[FaceInfo],
     donors: Sequence[FaceInfo],

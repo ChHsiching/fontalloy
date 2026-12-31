@@ -24,7 +24,6 @@ import json
 import os
 import time
 import zipfile
-from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -650,6 +649,32 @@ class TestFamiliesDocument:
                 assert saw_scanning, "the build finished before any poll saw it run"
         finally:
             os.environ.pop(DOCS_DELAY_ENV, None)
+
+
+def test_cached_collection_identifies_the_representative_face_within_the_file(tmp_path):
+    from conftest import synth_ttc
+    from fontalloy_core.family_docs import _served_document, build_family_document
+
+    directory = tmp_path / "Han"
+    directory.mkdir()
+    path = directory / "Han.ttc"
+    synth_ttc(path, faces=[
+        {"family": "Han", "weight": 250, "codepoints": (0x41,)},
+        {"family": "Han", "weight": 400, "codepoints": (0x41, 0x4E2D)},
+    ])
+    files = [(path.name, _sha256_bytes(path.read_bytes()))]
+    key = {"faces": files, "zip": "Han.zip", "sha256": "b" * 64}
+    cached = build_family_document(
+        spec={**key, "key": key, "family": "Han", "files": files, "faces_dir": directory},
+        tag="test", manifest_path=None, preview_dir=None,
+    )
+    # Rebinding a previous release's warm document never needs the file.
+    path.unlink()
+    cut = _served_document(cached["document"], key, tmp_path, [])["cuts"][0]
+    assert cut["representative"] == "Han.ttc"
+    assert cut["representative_index"] == 1
+    face = next(f for f in cut["faces"] if f["face_index"] == cut["representative_index"])
+    assert face["selected"] and face["weight"] == 400 and face["coverage"]["cjk"]
 
 
 class TestFaceBytes:

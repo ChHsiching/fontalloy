@@ -14,7 +14,7 @@ from fontalloy_core.errors import BuildError
 from fontalloy_core.family_docs import FaceScan, FamilyDocuments
 from fontalloy_core.load import FaceInfo, aggregate_families, resolve_slot_faces
 from fontalloy_core.local_fonts import LocalFonts
-from fontalloy_core.matrix import matrix_keys, nearest_info
+from fontalloy_core.matrix import matrix_keys, nearest_info, preview_slot_index
 from fontalloy_core.normalize import (
     PLAIN,
     BaseMetrics,
@@ -124,13 +124,7 @@ def plan_preview(
         union=recipe.base.face is None and recipe.weight_mode != "base",
         donor_only=recipe.weight_mode == "donor",
     )
-    # Headings request an emphasized face. As when displaying the saved
-    # family, try heavier faces before falling back to a lighter one.
-    def rank(slot: tuple[int, bool]) -> tuple[bool, bool, int, int]:
-        weight, italic = slot
-        return (italic, requested > 500 and weight < requested, abs(weight - requested), weight)
-
-    weight, italic = min(slots, key=rank)
+    weight, italic = slots[preview_slot_index(slots, requested)]
     selected = {
         key: lookup[id(nearest_info(group, weight, italic))]
         for key, group in pools.items()

@@ -65,6 +65,7 @@ from fontalloy_core.catalog import Catalog, CatalogEntry
 from fontalloy_core.catalog_release import CatalogRelease, load_catalog_release
 from fontalloy_core.errors import FontAlloyError
 from fontalloy_core.load import FaceInfo, resolve_slot_faces, scan_families
+from fontalloy_core.matrix import preview_slot_index
 from fontalloy_core.placeholder import face_coverage
 from fontalloy_core.preview import ensure_preview, preview_cache_dir
 from fontalloy_core.preview_pack import PreviewPack
@@ -631,6 +632,7 @@ def _face_entry(family: str, file: str, sha256: str, scan: FaceScan) -> dict[str
         "weight": scan.info.weight,
         "italic": scan.info.italic,
         "style_consistent": scan.info.style_consistent,
+        "width_class": scan.info.width_class,
         "variable": scan.info.variable,
         "glyphs": scan.glyphs,
         "raster_profile": scan.raster_profile,
@@ -714,6 +716,7 @@ def face_scan_to_json(scan: FaceScan) -> dict[str, Any]:
         "italic": scan.info.italic,
         "variable": scan.info.variable,
         "style_consistent": scan.info.style_consistent,
+        "width_class": scan.info.width_class,
         "codepoints": scan.codepoints,
         "placeholders": scan.placeholders,
         "latin": scan.latin,
@@ -743,6 +746,7 @@ def face_scan_from_json(row: dict[str, Any]) -> FaceScan:
             italic=bool(row["italic"]),
             variable=bool(row["variable"]),
             style_consistent=bool(row["style_consistent"]),
+            width_class=int(row.get("width_class", 5)),
         ),
         codepoints=int(row["codepoints"]),
         placeholders=int(row["placeholders"]),
@@ -805,7 +809,6 @@ def _served_document(
         representative = next(
             (face for face in faces if face["file"] == cut["representative"]), faces[0]
         )
-        cut["representative"] = representative["file"]
         cut["display_name"] = representative["family"]
         # A single release cut can include Propo, Mono, and other
         # name-table families. They are not extra weights of this pick.
@@ -813,12 +816,17 @@ def _served_document(
             FaceInfo(
                 root / face["file"], face["face_index"], face["family"],
                 face["subfamily"], face["weight"], face["italic"], face["variable"],
-                face.get("style_consistent", True),
+                face.get("style_consistent", True), face.get("width_class", 5),
             )
             for face in sorted(faces, key=lambda f: f["placeholder"])
             if face["family"] == representative["family"]
         ]
         winners, _ = resolve_slot_faces(candidates)
+        # The filename alone can identify every face in a collection.
+        # Use the actual text slot for the coverage counters as well.
+        text = winners[preview_slot_index([(f.weight, f.italic) for f in winners])]
+        cut["representative"] = text.path.name
+        cut["representative_index"] = text.face_index
         selected = {(face.path.name, face.face_index) for face in winners}
         cut["faces"] = []
         for face in faces:
