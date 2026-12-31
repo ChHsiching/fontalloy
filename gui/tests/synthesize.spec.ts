@@ -1213,6 +1213,37 @@ test.describe("sidecar synthesize", () => {
       const meta = await scanMeta(await service.url, savedPath);
       expect(meta.family).toBe("ChHsich");
       expectSavedFaces(meta, [[400, false], [400, true], [700, false]], [0x4e2d, 0x41]);
+
+      // A single-face export uses the original completed job, even if
+      // the workspace has since changed. Exercise the real download.
+      const chooser = panel.getByRole("button", { name: "选择成品字重" });
+      await expect(chooser).toHaveText("400 常规");
+      const builds: string[] = [];
+      page.on("request", (request) => {
+        if (request.method() === "POST" && new URL(request.url()).pathname === "/builds") {
+          builds.push(request.url());
+        }
+      });
+      for (const [weight, italic] of [[400, true], [700, false], [400, false]] as const) {
+        const label = weight + (italic ? " 斜体" : " 常规");
+        await pointerClick(page, chooser);
+        await pointerClick(page, page.getByRole("option", { name: label, exact: true }));
+        await expect(chooser).toHaveText(label);
+        const pending = page.waitForEvent("download");
+        await pointerClick(page, panel.getByRole("button", { name: "另存单个字重" }));
+        const download = await pending;
+        expect(download.suggestedFilename()).toBe(
+          `ChHsich-${weight}${italic ? "-Italic" : ""}.ttf`,
+        );
+        const copy = resolve(saveDir, download.suggestedFilename());
+        await download.saveAs(copy);
+        expect(readFileSync(copy).subarray(0, 4)).toEqual(Buffer.from([0, 1, 0, 0]));
+        expectSavedFaces(await scanMeta(serveUrl, copy), [[weight, italic]], [0x4e2d, 0x41]);
+        await expect(panel.locator("[data-build-face-notice]")).toContainText(download.suggestedFilename());
+        await expect(panel).toContainText("ChHsich.ttc");
+        expect(readFileSync(savedPath)).toEqual(bytes);
+      }
+      expect(builds).toEqual([]);
     } finally {
       await service.dispose();
     }

@@ -10,7 +10,7 @@ FontAlloy combines an English coding font and a CJK font into one installable fo
 4. Keep plain merging for the fonts' original proportions. Change an individual character or range only if you want a different supplier. Give the output a new family name and run the build.
 5. Open the saved file independently. For a collection, compare the same weight and style. A font viewer can start on the lightest face while the workspace initially shows the face closest to regular.
 
-The desktop app saves to `Downloads/fontalloy` by default. You can change the directory in settings or choose Save As for a finished build. Installing the result is a separate action.
+The desktop app saves to `Downloads/fontalloy` by default. You can change the directory in settings or choose Save As for a finished build. For a collection, the verification report also lets you save an individual weight and style from the finished file. Installing the result is a separate action.
 
 ## Build with the CLI
 

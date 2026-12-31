@@ -67,7 +67,13 @@ impl Saves {
 impl Destination {
     // The URL comes exclusively from the bundled sidecar's startup line.
     // Keep the transfer on loopback even when the host has an HTTP proxy.
-    pub(crate) fn save(self, url: &str, id: &str, sha256: &str) -> Result<bool, String> {
+    pub(crate) fn save(
+        self,
+        url: &str,
+        id: &str,
+        face_index: Option<u16>,
+        sha256: &str,
+    ) -> Result<bool, String> {
         if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("合成任务无效，请重新合成".into());
         }
@@ -80,8 +86,13 @@ impl Destination {
             .timeout(Duration::from_secs(600))
             .build()
             .map_err(|_| "无法连接本地合成服务")?;
+        // A numeric member index is the only optional path component.
+        let path = match face_index {
+            Some(index) => format!("{url}/builds/{id}/faces/{index}/font"),
+            None => format!("{url}/builds/{id}/font"),
+        };
         let response = client
-            .get(format!("{url}/builds/{id}/font"))
+            .get(path)
             .send()
             .map_err(|_| "无法读取合成结果，请重试")?;
         if response.status() != reqwest::StatusCode::OK {
@@ -209,6 +220,12 @@ mod tests {
 
     #[test]
     fn streams_the_requested_build_from_the_sidecar() {
+        check_stream(None, "font");
+        check_stream(Some(0), "faces/0/font");
+        check_stream(Some(19), "faces/19/font");
+    }
+
+    fn check_stream(index: Option<u16>, suffix: &'static str) {
         use std::io::{BufRead, BufReader};
         use std::net::TcpListener;
 
@@ -222,7 +239,7 @@ mod tests {
             let mut lines = BufReader::new(&stream).lines();
             assert_eq!(
                 lines.next().unwrap().unwrap(),
-                format!("GET /builds/{id}/font HTTP/1.1")
+                format!("GET /builds/{id}/{suffix} HTTP/1.1")
             );
             for line in lines {
                 if line.unwrap().is_empty() {
@@ -245,7 +262,7 @@ mod tests {
             overwrite: false,
             sources: vec![],
         };
-        assert!(target.save(&url, id, &expected).unwrap());
+        assert!(target.save(&url, id, index, &expected).unwrap());
         assert_eq!(fs::read(path).unwrap(), server.join().unwrap());
     }
 

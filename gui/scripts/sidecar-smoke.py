@@ -121,6 +121,47 @@ def check_raster_preview(service: str, root: Path, latin: str) -> None:
     print("SMOKE RASTER OK: the frozen worker converted CFF and preserved the base size program")
 
 
+def build(service: str, recipe: dict) -> tuple[dict, bytes, dict]:
+    request = urllib.request.Request(
+        f"{service}/builds", data=json.dumps(recipe).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    submitted = json.load(urllib.request.urlopen(request, timeout=30))
+    endpoint = f"{service}/builds/{submitted['id']}"
+    for _ in range(300):
+        doc = json.load(urllib.request.urlopen(endpoint, timeout=30))
+        if doc["status"] in ("done", "failed"):
+            break
+        time.sleep(0.1)
+    assert doc["status"] == "done", doc
+    with urllib.request.urlopen(endpoint + "/font", timeout=30) as response:
+        data = response.read()
+    report = json.load(urllib.request.urlopen(endpoint + "/report", timeout=30))
+    return doc, data, report
+
+
+def check_output_member(service: str, root: Path, latin: str) -> None:
+    """The frozen worker must return the second output despite a shared base face."""
+    bold = root / "bold.ttf"
+    synth_font(bold, family="SmokeBold", codepoints=(0x4E2D,), weight=700, style="Bold")
+    doc, ttc, report = build(service, {
+        "base": latin, "donors": [str(bold)], "output": {"format": "ttc"},
+    })
+    assert [slot["base_face"] for slot in report["weights"]] == [0, 0]
+    assert doc["font"]["preview_index"] == 0
+    url = f"{service}/builds/{doc['id']}/faces/1"
+    prepared = json.load(urllib.request.urlopen(url, data=b"", timeout=60))
+    with urllib.request.urlopen(url + "/font", timeout=30) as response:
+        data = response.read()
+    assert hashlib.sha256(data).hexdigest() == prepared["sha256"]
+    with TTFont(io.BytesIO(data)) as face, TTFont(io.BytesIO(ttc), fontNumber=1) as source:
+        assert face["OS/2"].usWeightClass == 700
+        assert {0x41, 0x4E2D} <= set(face.getBestCmap())
+        assert face.reader["glyf"] == source.reader["glyf"]
+        assert face.reader["hmtx"] == source.reader["hmtx"]
+    print("SMOKE MEMBER OK: single weight copied from the second output slot")
+
+
 with tempfile.TemporaryDirectory(prefix="sidecar-smoke-") as tmp:
     root = Path(tmp)
     fonts = root / "fonts"
@@ -197,26 +238,10 @@ with tempfile.TemporaryDirectory(prefix="sidecar-smoke-") as tmp:
         assert han["winner"] == "donor-0"
         assert resolved["preview"]["weight"] == 400
         check_raster_preview(base, root, picks["base"])
-        body = json.dumps({
+        doc, font_bytes, report = build(base, {
             **picks, "normalization": grid,
             "output": {"format": "ttf", "family": "ChHsich"},
-        }).encode()
-        req = urllib.request.Request(
-            f"{base}/builds", data=body, headers={"Content-Type": "application/json"}
-        )
-        submitted = json.load(urllib.request.urlopen(req))
-        for _ in range(100):
-            doc = json.load(urllib.request.urlopen(f"{base}/builds/{submitted['id']}"))
-            if doc["status"] in ("done", "failed"):
-                break
-            time.sleep(0.1)
-        assert doc["status"] == "done", doc
-        font_bytes = urllib.request.urlopen(
-            f"{base}/builds/{submitted['id']}/font"
-        ).read()
-        report = json.load(
-            urllib.request.urlopen(f"{base}/builds/{submitted['id']}/report")
-        )
+        })
         assert font_bytes[:4] == b"\x00\x01\x00\x00", font_bytes[:4]
         with TTFont(io.BytesIO(font_bytes)) as saved:
             cmap = saved.getBestCmap()
@@ -237,6 +262,7 @@ with tempfile.TemporaryDirectory(prefix="sidecar-smoke-") as tmp:
         }, report["summary"]
         print(f"SMOKE 1 OK: {BINARY.name} served {doc['font']['filename']} "
               f"({doc['font']['size']} bytes) + report")
+        check_output_member(base, root, picks["base"])
     finally:
         kill_tree(child)
 

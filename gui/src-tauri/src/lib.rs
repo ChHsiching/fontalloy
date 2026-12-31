@@ -289,6 +289,7 @@ async fn save_artifact(
     state: State<'_, ShellState>,
     token: String,
     build_id: String,
+    face_index: Option<u16>,
     sha256: String,
 ) -> Result<bool, String> {
     let target = state.saves.take(&token)?;
@@ -298,7 +299,7 @@ async fn save_artifact(
         .map_err(|_| "无法读取本地合成服务地址")?
         .clone()
         .ok_or("本地合成服务未启动")?;
-    tauri::async_runtime::spawn_blocking(move || target.save(&url, &build_id, &sha256))
+    tauri::async_runtime::spawn_blocking(move || target.save(&url, &build_id, face_index, &sha256))
         .await
         .map_err(|_| "保存中断，请重试".to_string())?
 }

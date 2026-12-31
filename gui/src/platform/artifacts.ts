@@ -93,6 +93,7 @@ export async function pickOutputDir(): Promise<string | null> {
 
 export interface BuiltFont {
   buildId: string;
+  faceIndex?: number;
   sha256: string | undefined;
   download(): Promise<Response>;
 }
@@ -147,6 +148,7 @@ async function writeTicket(ticket: SaveTicket, font: BuiltFont): Promise<Artifac
     if (!font.sha256) throw new Error("合成报告不完整，请重新合成。");
     const saved = await invoke<boolean>("save_artifact", {
       token: ticket.token, buildId: font.buildId, sha256: font.sha256,
+      ...(font.faceIndex === undefined ? {} : { faceIndex: font.faceIndex }),
     });
     return saved
       ? { saved: true, path: ticket.path }

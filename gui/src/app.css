@@ -1188,6 +1188,34 @@ body > .kit-pop {
   display: none;
 }
 
+.report-face-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 6px 0 2px;
+}
+
+.report-face-controls .kit-cselw {
+  flex: 1 1 105px;
+  min-width: 0;
+}
+
+.report-face-controls .build-saveas {
+  min-height: 28px;
+}
+
+.report-face-controls button:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+
+[data-build-face-notice] {
+  color: var(--ink2);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
 /* Round 12: the plain notice beside the saved line (the 另存为
    fallback to the default directory explains itself here). */
 .build-notice {

@@ -107,6 +107,7 @@ from fontalloy_core.fonts_scan import (
 )
 from fontalloy_core.load import aggregate_families
 from fontalloy_core.local_fonts import FONT_SUFFIXES, LocalFonts
+from fontalloy_core.matrix import preview_slot_index
 from fontalloy_core.precedence_api import resolve_document
 from fontalloy_core.preview_raster import PreviewBases
 from fontalloy_core.quota import WorkerRequests
@@ -279,6 +280,11 @@ class BuildJob:
     build_dir: Path | None = None
     font_size: int | None = None
     font_sha256: str | None = None
+    face_count: int = 0
+    preview_index: int | None = None
+    # Explicit single-face copies share the job's scratch lifetime.
+    face_copies: dict[int, tuple[Path, str]] = field(default_factory=dict)
+    copy_lock: threading.Lock = field(default_factory=threading.Lock)
     #: Round 19: the cooperative-cancel flag. The cancel endpoint sets
     #: it; the pipeline consults it at stage boundaries and inside the
     #: long loops, so a running build stops within a fraction of a wide
@@ -659,6 +665,8 @@ class ServeState:
                 "size": snapshot["font_size"],
                 "sha256": snapshot["font_sha256"],
             }
+            if job.preview_index is not None:
+                document["font"]["preview_index"] = job.preview_index
             if report_path is not None:
                 document["report"] = {"filename": report_path.name}
         document.pop("font_size")
@@ -979,7 +987,7 @@ class _BuildWorker(threading.Thread):
         try:
             state.verify_inputs(job.recipe)
             job.build_dir = state.scratch_for(job)
-            build_recipe(
+            result = build_recipe(
                 job.recipe,
                 job.font_path,
                 report_path=job.report_path,
@@ -992,6 +1000,12 @@ class _BuildWorker(threading.Thread):
                 # which the progress callback owns).
                 cancelled=job.cancel.is_set,
             )
+            face_count = len(result.report.faces)
+            # This is an output slot. Several slots can share a base face.
+            preview_index = preview_slot_index([
+                (slot.weight, slot.italic) for slot in result.report.weights
+            ]) if face_count > 1 else None
+            del result  # The idle worker must not retain the full provenance table.
             # Artifact facts are computed once at completion — polling a
             # done build must not re-hash the font on every request.
             font_path = job.font_path
@@ -1001,6 +1015,8 @@ class _BuildWorker(threading.Thread):
                 stage="done",
                 finished_at=_now(),
                 font_size=font_path.stat().st_size,
+                face_count=face_count,
+                preview_index=preview_index,
                 font_sha256=file_sha256(font_path),
             )
         except _BuildAborted:
@@ -1213,6 +1229,7 @@ class _ServeHandler(BaseHTTPRequestHandler):
             detail = re.fullmatch(r"/builds/([^/]+)", path)
             cancel = re.fullmatch(r"/builds/([^/]+)/cancel", path)
             artifact = re.fullmatch(r"/builds/([^/]+)/(font|report)", path)
+            copy = re.fullmatch(r"/builds/([^/]+)/faces/([0-9]{1,5})(/font)?", path)
             fetch = re.fullmatch(r"/catalog/families/([^/]+)/(fetch|cancel)", path)
             if fetch is not None:
                 self._require_methods(method, ("POST",))
@@ -1233,6 +1250,10 @@ class _ServeHandler(BaseHTTPRequestHandler):
             elif cancel is not None:
                 self._require_methods(method, ("POST",))
                 self._cancel_build(cancel.group(1))
+            elif copy is not None:
+                download = copy.group(3) is not None
+                self._require_methods(method, ("GET" if download else "POST",))
+                self._build_face(copy.group(1), int(copy.group(2)), download=download)
             elif artifact is not None:
                 self._require_methods(method, ("GET",))
                 self._build_artifact(artifact.group(1), artifact.group(2))
@@ -1605,6 +1626,71 @@ class _ServeHandler(BaseHTTPRequestHandler):
         self.state.cancel_job(job)
         self._send_json(self.state.job_document(job))
 
+    def _build_face(self, build_id: str, index: int, *, download: bool) -> None:
+        """Prepare or stream one actual output member, never a new merge.
+
+        Only the finished TTC's slot order is meaningful here. Two weights
+        may share a base index and still have different Chinese glyphs.
+        """
+        from fontalloy_core.preview_raster import prepare_web_face
+
+        if not download and not self._drain_action_body():
+            return
+        job = self._find_job(build_id)
+        if job is None or job.format != "ttc" or index >= job.face_count:
+            self._send_error(404, "no such output face")
+            return
+        path = job.font_path
+        if job.status != "done" or path is None or not path.is_file():
+            self._send_error(404, "the output collection is unavailable")
+            return
+        with job.copy_lock:
+            copy = job.face_copies.get(index)
+            if copy is not None:
+                # Browser downloads cannot rely on the native save check.
+                # Recreate a missing or altered derivative only on POST.
+                try:
+                    valid = file_sha256(copy[0]) == copy[1]
+                except OSError:
+                    valid = False
+                if not valid:
+                    del job.face_copies[index]
+                    if download:
+                        self._send_error(409, "the prepared output face changed")
+                        return
+                    copy = None
+            if copy is None and not download:
+                try:
+                    if file_sha256(path) != job.font_sha256:
+                        self._send_error(409, "the output collection changed")
+                        return
+                    with (
+                        self.state.worker_requests.track(),
+                        tempfile.TemporaryDirectory(dir=path.parent) as folder,
+                    ):
+                        face = prepare_web_face(path, index, Path(folder), woff=False)
+                        if face is None:
+                            self._send_error(409, "could not prepare this output face")
+                            return
+                        target = path.with_suffix(f".face-{index}{face.suffix}")
+                        copy = (target, file_sha256(face))
+                        face.replace(target)
+                        job.face_copies[index] = copy
+                except (FontAlloyError, OSError):
+                    self._send_error(409, "could not prepare this output face")
+                    return
+        if copy is None:
+            self._send_error(404, "this output face has not been prepared")
+            return
+        target, digest = copy
+        fmt = target.suffix[1:]
+        if download:
+            self._write_streamed(target, FONT_CONTENT_TYPES[fmt], {
+                "Content-Disposition": f'attachment; filename="face-{index}.{fmt}"',
+            })
+        else:
+            self._send_json({"sha256": digest, "format": fmt})
+
     def _build_artifact(self, build_id: str, kind: str) -> None:
         job = self._find_job(build_id)
         if job is None:
@@ -1706,21 +1792,27 @@ class _ServeHandler(BaseHTTPRequestHandler):
             self.state.catalog_sync.request_sync(verify_hashes=False)
         self._send_json(self.state.catalog_sync.status_document())
 
+    def _drain_action_body(self) -> bool:
+        """Drain a bodyless action so keep-alive requests start on a clean boundary."""
+        length = self._content_length()
+        if length is None:
+            self._reject_malformed_length()
+            return False
+        if length > MAX_BODY_BYTES:
+            self._send_error(413, "action body exceeds the size limit")
+            return False
+        if length:
+            self.rfile.read(length)
+        return True
+
     def _fetch_catalog_family(self, family: str, *, cancel: bool = False) -> None:
         """POST /catalog/families/<family>/fetch — one family's bytes on
         demand (ADR-0010); the status feed streams the states. The
         request carries no body; anything a client insists on sending
         is drained anyway — an unread body poisons the connection's
         next request (the keep-alive contract)."""
-        length = self._content_length()
-        if length is None:
-            self._reject_malformed_length()
+        if not self._drain_action_body():
             return
-        if length > MAX_BODY_BYTES:
-            self._send_error(413, "fetch body exceeds the size limit")
-            return
-        if length:
-            self.rfile.read(length)
         sync = self.state.catalog_sync
         status = sync.cancel_family_fetch(family) if cancel else sync.request_family_fetch(family)
         if status == 202:

@@ -122,6 +122,8 @@ export interface BuildRow {
   savedNotice: string | null;
   /** The verification report (machine JSON), once fetched. */
   report: ReportDocument | null;
+  /** Output member used for the default text preview. */
+  previewIndex?: number;
   submittedAt: string;
 }
 

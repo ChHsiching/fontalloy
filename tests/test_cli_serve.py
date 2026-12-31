@@ -11,6 +11,7 @@ artifact download.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -634,6 +635,95 @@ class TestBuildLifecycle:
         }
         assert winners[0x41] == "base"
         assert winners[0x61] == "donor-0"
+
+    def test_single_face_copy_uses_the_output_slot_not_the_base_index(
+        self, serve_service, build_recipe_json
+    ):
+        # Both slots have base face 0. The second borrows that face for
+        # the donor's 700. Neither re-planning nor indexing the base works.
+        recipe = dict(build_recipe_json, output={"format": "ttc"})
+        del recipe["weights"]
+        build_id = serve_service.submit(recipe).json()["id"]
+        serve_service.wait_for_status(build_id, "done")
+        root = f"/builds/{build_id}"
+        collection = serve_service.get(f"{root}/font").data
+        report = serve_service.get(f"{root}/report").json()
+        assert [w["base_face"] for w in report["weights"]] == [0, 0]
+        assert [w["weight"] for w in report["weights"]] == [400, 700]
+        for index, weight in enumerate((400, 700)):
+            path = f"{root}/faces/{index}"
+            assert serve_service.get(path + "/font").status == 404
+            prepared = serve_service.post(path, {})
+            assert prepared.status == 200, prepared.data
+            metadata = prepared.json()
+            assert metadata["format"] == "ttf"
+            assert serve_service.post(path, {}).json() == metadata
+            result = serve_service.get(path + "/font")
+            assert result.status == 200 and result.headers.get("Content-Type") == "font/ttf"
+            assert hashlib.sha256(result.data).hexdigest() == metadata["sha256"]
+            assert result.data[:4] == b"\x00\x01\x00\x00"
+            with TTFont(io.BytesIO(collection), fontNumber=index) as original, TTFont(
+                io.BytesIO(result.data)
+            ) as face:
+                assert face["OS/2"].usWeightClass == weight
+                assert set(face.reader.keys()) == set(original.reader.keys())
+                for tag in original.reader.keys():
+                    expected = original.reader[tag]
+                    actual = face.reader[tag]
+                    if tag == "head":  # standalone sfnt checksum adjustment
+                        expected = expected[:8] + expected[12:]
+                        actual = actual[:8] + actual[12:]
+                    assert actual == expected, tag
+        for invalid in ("-1", "2", "700", "1.0", "0" * 5000):
+            assert serve_service.post(f"{root}/faces/{invalid}", {}).status == 404
+        assert serve_service.get(f"{root}/font").data == collection
+
+    def test_single_face_does_not_serve_a_damaged_copy(
+        self, serve_service, serve_work_dir, build_recipe_json
+    ):
+        recipe = dict(build_recipe_json, output={"format": "ttc"})
+        del recipe["weights"]
+        build_id = serve_service.submit(recipe).json()["id"]
+        serve_service.wait_for_status(build_id, "done")
+        path = f"/builds/{build_id}/faces/1"
+        metadata = serve_service.post(path, {}).json()
+        target, = serve_work_dir.rglob(f"build-{build_id}/*.face-1.ttf")
+        exact = target.read_bytes()
+        target.write_bytes(exact[:-1] + bytes([exact[-1] ^ 1]))
+        assert serve_service.get(path + "/font").status == 409
+        assert serve_service.post(path, {}).json() == metadata
+        assert serve_service.get(path + "/font").data == exact
+        target.unlink()
+        assert serve_service.post(path, {}).json() == metadata
+        assert target.read_bytes() == exact
+        target.unlink()
+        original, = target.parent.glob("*.ttc")
+        original.write_bytes(b"incomplete")
+        assert serve_service.post(path, {}).status == 409
+        assert not target.exists()
+
+    def test_collection_suggests_the_workspace_weight_when_regular_is_missing(
+        self, serve_service, tmp_path, build_recipe_json
+    ):
+        path = tmp_path / "Alternates.ttc"
+        synth_ttc(path, faces=[
+            {"family": "Alternates", "codepoints": (0x41,), "weight": weight}
+            for weight in (100, 300, 600)
+        ])
+        recipe = dict(build_recipe_json, base=str(path), output={"format": "ttc"})
+        del recipe["weights"]
+        build_id = serve_service.submit(recipe).json()["id"]
+        serve_service.wait_for_status(build_id, "done")
+        report = serve_service.get(f"/builds/{build_id}/report").json()
+        assert report["weights"][0]["weight"] == 100
+        job = serve_service.get(f"/builds/{build_id}").json()
+        preview = report["weights"][job["font"]["preview_index"]]
+        assert (preview["weight"], preview["style"]) == (300, "upright")
+
+    def test_single_face_copy_rejects_a_plain_font(self, serve_service, build_recipe_json):
+        build_id = serve_service.submit(build_recipe_json).json()["id"]
+        serve_service.wait_for_status(build_id, "done")
+        assert serve_service.post(f"/builds/{build_id}/faces/0", {}).status == 404
 
     def test_recipe_output_options_are_honored(self, serve_service, serve_fonts):
         recipe = {

@@ -162,7 +162,8 @@
 
 import type { ReportDocument } from "../service/client";
 import { synthStore, removeBuild, type BuildRow } from "../service/state";
-import { cancelBuild, saveBuildAs } from "../service/synthesize";
+import { cancelBuild, saveBuildAs, saveBuildFaceAs } from "../service/synthesize";
+import { mountAppSelect, type AppSelect } from "../kit/appSelect";
 import { appMessages } from "./charmap";
 import {
   mountHelpPopover,
@@ -874,6 +875,53 @@ function weightTable(
   return table;
 }
 
+const faceSelectors = new WeakMap<HTMLElement, AppSelect>();
+
+function disposeFaceSelector(container: HTMLElement): void {
+  faceSelectors.get(container)?.destroy();
+  faceSelectors.delete(container);
+}
+
+/** Save one output slot without changing the recipe or re-running the merge. */
+function addFaceSelector(container: HTMLElement, output: HTMLElement, row: BuildRow): void {
+  const slots = row.report?.weights?.filter((slot) =>
+    slot.index !== undefined && slot.weight !== undefined
+  );
+  if (row.report?.output?.format !== "ttc" || !slots || slots.length < 2) return;
+  const preview = row.previewIndex;
+  const preferred = slots.find((s) => s.index === preview) ??
+    slots.find((s) => s.weight === 400 && s.style !== "italic") ?? slots[0]!;
+  const controls = document.createElement("div");
+  controls.className = "report-face-controls";
+  const notice = document.createElement("div");
+  notice.dataset.buildFaceNotice = "";
+  notice.setAttribute("role", "status");
+  const select = mountAppSelect({
+    label: "选择成品字重",
+    value: String(preferred.index),
+    options: slots.map((slot) => ({
+      value: String(slot.index),
+      label: `${slot.weight} ${slot.style === "italic" ? "斜体" : "常规"}`,
+    })),
+    onChange: () => { notice.textContent = ""; },
+  });
+  faceSelectors.set(container, select);
+  const save = document.createElement("button");
+  save.type = "button";
+  save.className = "build-saveas";
+  save.textContent = "另存单个字重";
+  save.addEventListener("click", async () => {
+    const index = select.value;
+    save.disabled = true;
+    notice.textContent = "正在提取字重…";
+    const result = await saveBuildFaceAs(row.id, Number(index));
+    if (select.value === index) notice.textContent = result;
+    save.disabled = false;
+  });
+  controls.append(select.el, save);
+  output.append(controls, notice);
+}
+
 /**
  * Render the verification report — the machine JSON (schema v2),
  * structured. Every section degrades to omission when the schema lacks
@@ -892,6 +940,7 @@ function renderReport(
   helpAnchors: HelpPopover[],
   onToggle: () => void,
 ): void {
+  disposeFaceSelector(container);
   container.replaceChildren();
   const report = row.report;
   if (report === null) return;
@@ -900,7 +949,10 @@ function renderReport(
   details.className = "report-details";
   // Round 11 (panel sizing): the disclosure drives the panel's expanded
   // state — the panel grows to its ceiling only while a report is open.
-  details.addEventListener("toggle", onToggle);
+  details.addEventListener("toggle", () => {
+    if (!details.open) faceSelectors.get(container)?.close();
+    onToggle();
+  });
 
   const body = document.createElement("div");
   body.className = "report-body";
@@ -948,6 +1000,7 @@ function renderReport(
     const style = firstFace.style === "italic" ? "斜体" : "常规";
     output.append(fact("统计与尺寸", `首个字面 ${fmt(firstFace.weight)} ${style}`));
   }
+  addFaceSelector(container, output, row);
   body.appendChild(output);
 
   if (report.sources && report.sources.length > 0) {
@@ -1604,6 +1657,7 @@ export function mountBuildPanel(): void {
       for (const help of reportAnchors.get(el) ?? []) help.popup.remove();
       reportAnchors.delete(el);
       renderedReports.delete(el);
+      disposeFaceSelector(el.querySelector<HTMLElement>("[data-build-report]")!);
       el.remove();
     }
 

@@ -669,6 +669,7 @@ async function monitorBuild(
       // r5 regression: the field was dropped from this patch and the
       // stage-fact lines vanished). Null when the serve carries none.
       stageFacts: doc.facts ?? null,
+      previewIndex: doc.font?.preview_index,
       queuePosition: doc.queue_position,
       error: doc.error,
     });
@@ -825,6 +826,35 @@ function armRenameBuild(): void {
     },
     { once: true },
   );
+}
+
+/** An explicit copy leaves the collection's saved path and report intact. */
+export async function saveBuildFaceAs(id: string, index: number): Promise<string> {
+  const { service, builds } = synthStore.get();
+  const row = builds.find((candidate) => candidate.id === id);
+  const slot = row?.report?.weights?.find((item) => item.index === index);
+  const client = service.client;
+  if (!row || !client || !slot?.weight || row.report?.output?.format !== "ttc") {
+    return "合成结果不可用，请重新合成。";
+  }
+  try {
+    const info = await client.prepareFace(id, index);
+    const style = slot.style === "italic" ? "-Italic" : "";
+    const name = `${row.family || "ChHsich"}-${slot.weight}${style}.${info.format}`;
+    const font: BuiltFont = {
+      buildId: id, faceIndex: index, sha256: info.sha256,
+      download: () => client.font(id, index),
+    };
+    const sources = [...(row.sourcePaths ?? [])];
+    if (row.savedPath) sources.push(row.savedPath);
+    const result = await saveArtifactAs(name, font, sources).catch((error) => {
+      if (error instanceof ArtifactWriteError) throw error;
+      return saveArtifact(name, font, { sources });
+    });
+    return result.saved ? `已另存为 ${result.path ?? name}` : (result.notice ?? "");
+  } catch {
+    return "无法另存该字重，请检查保存位置或重新合成。";
+  }
 }
 
 /**

@@ -132,7 +132,7 @@ export interface BuildDocument {
   finished_at: string | null;
   queue_position: number | null;
   error: string | null;
-  font: { filename: string; size: number; sha256: string } | null;
+  font: { filename: string; size: number; sha256: string; preview_index?: number } | null;
   report: { filename: string } | null;
   href: string;
 }
@@ -555,11 +555,19 @@ export class ServeClient {
     return (await res.json()) as SubmitResult;
   }
 
+  /** Prepare only the requested TTC member, under the completed build. */
+  prepareFace(id: string, index: number): Promise<{ sha256: string; format: "ttf" | "otf" }> {
+    return this.requestJson(
+      `/builds/${id}/faces/${index}`, { method: "POST", body: "{}" }, BYTES_TIMEOUT_MS,
+    );
+  }
+
   /** Only browser downloads and injected savers need the response body. */
-  async font(id: string): Promise<Response> {
+  async font(id: string, index?: number): Promise<Response> {
+    const member = index === undefined ? "" : `/faces/${index}`;
     let res: Response;
     try {
-      res = await fetch(`${this.baseUrl}/builds/${id}/font`, {
+      res = await fetch(`${this.baseUrl}/builds/${id}${member}/font`, {
         ...(timeoutSignal(BYTES_TIMEOUT_MS) !== undefined
           ? { signal: timeoutSignal(BYTES_TIMEOUT_MS) }
           : {}),
