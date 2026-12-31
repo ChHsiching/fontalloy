@@ -1,5 +1,7 @@
 # Font catalog = manifest + Releases; installers ship zero fonts, first run downloads all
 
+> [ADR-0012](0012-upstream-catalog-downloads.md) supersedes republication and the download origin. The default service now downloads each pinned asset directly from its upstream GitHub repository. [ADR-0010](0010-first-run-catalog-scope-choice.md) defines when downloads begin.
+
 The ~81-family font catalog (~375 MB of TTF/OTF) never enters git. A committed manifest — per family: variant, pinned upstream tag + URL, sha256, SPDX id, RFN flag, license file reference — is the single source of truth; `fontalloy assets fetch` downloads and verifies it into a gitignored directory; THIRD-PARTY-NOTICES.md is generated from the manifest; CI republishes the consolidated catalog on GitHub Releases, which becomes the app's download origin (upstream URLs stay recorded as provenance). Installers bundle no fonts at all: the first-run download runs behind a progress screen inside the core serve (the runtime strategy below); failures never block startup — missing families retry on later launches, and user-local font files always work offline.
 
 Output naming: the default output name is the fixed brand default (`ChHsich`), never derived from source font names. The tool does not police user-entered names; it only refuses to generate infringing defaults itself.

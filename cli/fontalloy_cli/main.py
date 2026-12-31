@@ -240,9 +240,8 @@ def serve(
         typer.Option(
             "--catalog-dir",
             help="Cache directory the catalog sync fills with verified "
-            "family archives and extracted faces (the app's font "
-            "directory). Together with --catalog-release-origin it "
-            "activates the sync.",
+            "sources and extracted faces. Use with --upstream-catalog, "
+            "--bundled-catalog or a custom --catalog-release-origin.",
         ),
     ] = None,
     catalog_manifest_origin: Annotated[
@@ -261,6 +260,14 @@ def serve(
     bundled_catalog: Annotated[
         bool,
         typer.Option("--bundled-catalog", help="Use the sidecar's offline catalog metadata."),
+    ] = False,
+    upstream_catalog: Annotated[
+        bool,
+        typer.Option(
+            "--upstream-catalog",
+            help="Sync directly from the pinned manifest URLs. Requires --catalog-dir "
+            "and the matching catalog-index.json next to the manifest.",
+        ),
     ] = False,
     catalog_scope: Annotated[
         str,
@@ -290,6 +297,10 @@ def serve(
     shutdown on SIGINT/SIGTERM (Ctrl-Break on Windows) removes every
     temporary artifact.
     """
+    if upstream_catalog and (catalog_release_origin or catalog_manifest_origin or not catalog_dir):
+        raise typer.BadParameter(
+            "--upstream-catalog requires --catalog-dir without an explicit catalog origin"
+        )
     if bundled_catalog:
         if manifest is not None:
             raise typer.BadParameter("--manifest and --bundled-catalog are mutually exclusive")
@@ -314,6 +325,10 @@ def serve(
         catalog_dir=catalog_dir,
         catalog_manifest_origin=catalog_manifest_origin,
         catalog_scope=catalog_scope,
+        upstream_catalog=upstream_catalog or (
+            bundled_catalog and catalog_dir is not None
+            and not catalog_release_origin and not catalog_manifest_origin
+        ),
     )
     try:
         fontalloy_core.run_serve(options)

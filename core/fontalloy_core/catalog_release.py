@@ -1,15 +1,8 @@
-"""Catalog-release metadata: the ordered origin list as data.
+"""Verified family metadata shared by the manifest and custom release origins.
 
-The catalog release (a dedicated GitHub Releases tag such as
-``font-catalog-v1``, built by CI) carries one metadata document,
-``catalog-release.json``, next to the per-family zips. The document is
-the delivery truth for the app-side downloader (issue #17): the ordered
-``origins`` list names where family zips may be fetched from, in
-priority order — GitHub Releases alone in v1; a China mirror added later
-is a metadata edit, never a code change (issue #1's catalog-origin
-decision). Provenance — upstream tags, URLs, checksum sources, licenses
-— stays in the committed manifest; this document says only what ships
-where, with which checksums.
+An explicit release origin serves catalog-release.json and one archive per
+family. The default desktop source instead reads upstream asset URLs from
+the bundled manifest. Network metadata can never supply those URLs.
 
 Loading is strict, like the manifest loader: a wrong schema string, a
 missing field, a malformed sha256, an empty origin list, or a duplicate
@@ -51,6 +44,16 @@ class ReleaseFile:
 
 
 @dataclass(frozen=True)
+class UpstreamSource:
+    """An original, manifest-pinned download in a family."""
+
+    file: str
+    url: str
+    sha256: str
+    size: int
+
+
+@dataclass(frozen=True)
 class ReleaseFamily:
     """One family's release artifact and its contents."""
 
@@ -58,6 +61,7 @@ class ReleaseFamily:
     zip: str
     sha256: str
     files: tuple[ReleaseFile, ...]
+    sources: tuple[UpstreamSource, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -68,6 +72,8 @@ class CatalogRelease:
     tag: str
     origins: tuple[Origin, ...]
     families: tuple[ReleaseFamily, ...]
+    archive_bytes: int | None = None
+    installed_bytes: int | None = None
 
 
 def load_catalog_release(path: Path | str) -> CatalogRelease:

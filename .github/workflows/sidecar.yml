@@ -23,6 +23,9 @@ on:
     paths:
       - core/**
       - cli/**
+      - assets/fonts.manifest.json
+      - assets/catalog-index.json
+      - assets/licenses/**
       - gui/scripts/build-sidecar.py
       - gui/scripts/sidecar_entry.py
       - gui/scripts/sidecar-smoke.py
@@ -31,6 +34,9 @@ on:
     paths:
       - core/**
       - cli/**
+      - assets/fonts.manifest.json
+      - assets/catalog-index.json
+      - assets/licenses/**
       - gui/scripts/build-sidecar.py
       - gui/scripts/sidecar_entry.py
       - gui/scripts/sidecar-smoke.py

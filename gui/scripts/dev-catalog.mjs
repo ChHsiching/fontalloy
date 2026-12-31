@@ -24,9 +24,9 @@
  * 2. the pinned UPSTREAM artifact, fetched ONCE over the network into
  *    a gitignored cache (`gui/.dev-catalog-cache/`), sha256-verified
  *    against the manifest's pin, and (for zip artifacts) unpacked —
- *    EVERY face the artifact carries, because the dev catalog honors
- *    the production release schema (catalog-release.yml: one zip per
- *    family, ALL faces). A one-face catalog starves the weight matrix:
+ *    EVERY face the artifact carries, just as production downloads
+ *    do. Only this development fixture repacks a family as a single
+ *    local zip. A one-face catalog starves the weight matrix:
  *    the family-cut pattern pools what exists, and a Regular-only
  *    layout builds a single 400 slot (the round-15/16 owner report).
  *    The cache is reused verbatim on later boots; a stale entry

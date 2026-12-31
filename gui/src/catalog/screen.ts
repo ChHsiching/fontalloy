@@ -92,6 +92,12 @@ interface RowParts {
   error: HTMLElement | null;
 }
 
+function catalogSize(bytes: number): string {
+  return bytes >= 1e9
+    ? `${(bytes / 1e9).toFixed(1)} GB`
+    : `${Math.ceil(bytes / 1e6)} MB`;
+}
+
 export function mountCatalogScreen(): void {
   const screen = document.createElement("div");
   screen.className = "catalog-screen";
@@ -111,10 +117,10 @@ export function mountCatalogScreen(): void {
         <div class="catalog-choice-cards">
           <button class="catalog-choice-card" type="button" data-choice="full">
             <span class="catalog-choice-name">下载全部字体</span>
-            <span class="catalog-choice-note">约占 48 GB，下载后可离线使用</span>
+            <span class="catalog-choice-note">下载后可离线使用</span>
           </button>
           <button class="catalog-choice-card" type="button" data-choice="on-demand">
-            <span class="catalog-choice-name">按需使用</span>
+            <span class="catalog-choice-name">按需下载</span>
             <span class="catalog-choice-note">暂不下载，使用时再下载所选字体</span>
           </button>
         </div>
@@ -151,6 +157,9 @@ export function mountCatalogScreen(): void {
   const barFill = bar.querySelector<HTMLElement>("i")!;
   const choice = screen.querySelector<HTMLElement>(
     "[data-role='catalog-choice']",
+  )!;
+  const fullNote = choice.querySelector<HTMLElement>(
+    "[data-choice='full'] .catalog-choice-note",
   )!;
   const choiceError = screen.querySelector<HTMLElement>(
     "[data-role='catalog-choice-error']",
@@ -270,6 +279,10 @@ export function mountCatalogScreen(): void {
       titleSep.hidden = true;
       titleB.hidden = true;
     } else if (choosing) {
+      const { archiveBytes, installedBytes } = catalog;
+      fullNote.textContent = archiveBytes && installedBytes
+        ? `下载约 ${catalogSize(archiveBytes)}，占用约 ${catalogSize(installedBytes)}`
+        : "下载后可离线使用";
       screen.setAttribute("aria-label", "首次使用：选择字体目录的下载方式");
       titleA.textContent = "首次使用";
       titleSep.hidden = false;

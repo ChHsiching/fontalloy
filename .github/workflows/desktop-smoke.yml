@@ -12,6 +12,7 @@ on:
       - "core/**"
       - "cli/**"
       - "assets/fonts.manifest.json"
+      - "assets/catalog-index.json"
       - "pyproject.toml"
       - "uv.lock"
       - ".github/workflows/desktop-smoke.yml"

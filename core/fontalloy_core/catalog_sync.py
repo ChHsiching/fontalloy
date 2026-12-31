@@ -1,11 +1,9 @@
 """Serve-side catalog sync: the catalog lifecycle the frontends poll.
 
-The serve owns the catalog (spec #25, ticket #26): at startup — and on
-``POST /catalog/sync`` — it loads the catalog release document
-(``catalog-release.json``, parsed strictly by
-:func:`fontalloy_core.catalog_release.load_catalog_release`), fills the
-configured cache directory with every family the document carries, and
-reports the run as a state machine over ``GET /catalog/status``:
+After the scope choice the service uses either the bundled upstream
+index (ADR-0012) or an explicitly configured release document. Full
+mode schedules every family. On-demand mode uses the same per-family
+operations only when requested. The status endpoint reports progress.
 
 ============== =====================================================
 state          meaning
@@ -15,22 +13,18 @@ ready          the run finished and every family is complete
 unavailable    the run finished (or could not start) with an error
 ============== =====================================================
 
-This module is wiring, not reimplementation. The heavy lifting is the
-existing assets machinery, unchanged: family archives come through
-:func:`fontalloy_core.origins.fetch_from_origins` (streaming temp-file
-download with chunked sha256 verification and atomic replace, trying
-the document's ordered origin list) and extraction — zip and 7z
-alike, HASH-ONLY — is :func:`fontalloy_core.assets.extract_font_faces`,
-and the release document itself goes through the strict loader. The
-service adds only the lifecycle around them.
+Downloads go through the streaming, checksum-verifying assets code.
+The default source uses each original URL in the manifest. A custom
+release instead downloads a single archive through its ordered origins.
+Both paths extract fonts without opening them with fontTools (ADR-0007).
 
-On-disk layout inside the cache directory (the desktop appData font
-directory; a CLI-specified directory elsewhere):
+On-disk layout inside the cache directory:
 
-- ``catalog-release.json``    the cached release document (offline runs)
-- ``<family>.zip`` / ``.7z``  the verified family archive
-- ``<family>/``               the extracted, validated faces
-- ``<archive>.complete``      the complete marker
+- ``<family>.sources/``        verified upstream downloads
+- ``<family>/``                extracted and verified faces
+- ``<family>.sources.complete`` completion marker
+- ``catalog-release.json``, ``<family>.zip`` and ``<family>.zip.complete``
+  are used only for a custom release origin.
 
 The marker is written ONLY after the archive's sha256 and every
 listed face's sha256 have been verified, so a run killed mid-download
@@ -67,6 +61,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import tempfile
 import threading
 import time
@@ -79,7 +74,8 @@ from typing import Any
 from filelock import FileLock
 
 from fontalloy_core.atomic import atomic_target
-from fontalloy_core.assets import extract_font_faces, sha256_of
+from fontalloy_core.assets import download_verified, extract_font_faces, sha256_of
+from fontalloy_core.catalog import font_suffixes
 from fontalloy_core.catalog_release import (
     CatalogRelease,
     ReleaseFamily,
@@ -231,7 +227,10 @@ class CatalogSync:
         release_origin: str | None,
         catalog_dir: Path | None,
         scope_mode: str = SCOPE_FULL,
+        *,
+        upstream: CatalogRelease | None = None,
     ):
+        self.upstream = upstream
         self._origin = release_origin
         self._dir = catalog_dir
         self._lock = threading.Lock()
@@ -293,11 +292,14 @@ class CatalogSync:
 
     @property
     def _active(self) -> bool:
-        """The sync runs when both the document origin and the cache
-        directory are configured."""
-        return self._origin is not None and self._dir is not None
+        """A pinned manifest or an explicit release origin supplies the catalog."""
+        return self._dir is not None and (self.upstream is not None or self._origin is not None)
 
     def _config_error(self) -> str | None:
+        if self.upstream is not None:
+            if self._origin is not None:
+                raise ValueError("choose a single catalog source")
+            return None if self._dir is not None else "--catalog-dir is missing"
         if (self._origin is None) != (self._dir is None):
             missing = (
                 "--catalog-dir"
@@ -338,6 +340,9 @@ class CatalogSync:
                 document["document"] = self._document_phase
                 document["warm"] = self._warm
                 document["scope"] = self._scope
+                if self.upstream is not None:
+                    document["archive_bytes"] = self.upstream.archive_bytes
+                    document["installed_bytes"] = self.upstream.installed_bytes
             if self._materializer is not None:
                 # The materializer runs on its OWN configuration gate
                 # (manifest origin + catalog dir), not the family sync's
@@ -557,7 +562,7 @@ class CatalogSync:
         thread. Refresh metadata before starting downloads. The origins
         can move independently of the tag and the archive hashes.
         """
-        assert self._origin is not None and self._dir is not None
+        assert self._dir is not None
         with self._lock:
             verify_hashes = self._verify_hashes
             self._state = BOOTSTRAPPING
@@ -568,15 +573,19 @@ class CatalogSync:
             # scope — the status document carries scope=null for the
             # first-run choice screen.
             self._scope_event.wait()
-        try:
-            cached = load_catalog_release(self._dir / METADATA_NAME)
-        except (FontAlloyError, OSError):
-            cached = None
-        if cached is not None:
-            self._publish_listing(cached)
+        cached = None
+        if self.upstream is None:
+            try:
+                cached = load_catalog_release(self._dir / METADATA_NAME)
+            except (FontAlloyError, OSError):
+                pass
+            if cached is not None:
+                self._publish_listing(cached)
 
         try:
-            release = self._load_release()  # Falls back to the cache offline.
+            # The packaged manifest is complete before a network connection.
+            # Do not read an older installation's custom release origins.
+            release = self.upstream or self._load_release()
         except FontAlloyError as exc:
             with self._lock:
                 self._state = UNAVAILABLE
@@ -731,7 +740,7 @@ class CatalogSync:
         # download, while unrelated families remain independent.
         assert self._dir is not None
         locks = self._dir / ".locks"
-        locks.mkdir(exist_ok=True)
+        locks.mkdir(parents=True, exist_ok=True)
         with FileLock(locks / f"{family.zip}.lock"):
             self._sync_locked(release, family, verify_hashes=verify_hashes, cancel=cancel)
 
@@ -776,14 +785,28 @@ class CatalogSync:
             return
 
         self._mark_family(family.family, DOWNLOADING)
-        if not (archive.is_file() and sha256_of(archive) == family.sha256):
-            fetch_from_origins(
-                release.origins,
-                family.zip,
-                family.sha256,
-                self._dir,
-                on_chunk=progress,
-            )
+        if family.sources:
+            archive.mkdir(exist_ok=True)
+            archive_size = sum(source.size for source in family.sources)
+            offset = 0
+            for source in family.sources:
+                check_cancelled()
+                target = archive / source.file
+                if not target.is_file() or sha256_of(target) != source.sha256:
+                    download_verified(
+                        source.url, target, source.sha256, describe=source.file,
+                        on_chunk=lambda done, _, start=offset: progress(start + done, archive_size),
+                    )
+                if target.stat().st_size != source.size:
+                    raise AssetsError(f"incorrect catalog size for {source.file}")
+                offset += source.size
+                progress(offset, archive_size)
+        else:
+            if not (archive.is_file() and sha256_of(archive) == family.sha256):
+                fetch_from_origins(
+                    release.origins, family.zip, family.sha256, self._dir, on_chunk=progress,
+                )
+            archive_size = archive.stat().st_size
 
         check_cancelled()
         self._mark_family(family.family, EXTRACTING)
@@ -791,7 +814,16 @@ class CatalogSync:
         # extracted and validated. Readers only see complete files.
         with tempfile.TemporaryDirectory(dir=self._dir, prefix=".unpack-") as staging:
             staged = Path(staging)
-            extract_font_faces(archive, staged)
+            if family.sources:
+                for source in family.sources:
+                    check_cancelled()
+                    target = archive / source.file
+                    if target.suffix.lower() in font_suffixes():
+                        shutil.copyfile(target, staged / source.file)
+                    else:
+                        extract_font_faces(target, staged)
+            else:
+                extract_font_faces(archive, staged)
             self._mark_family(family.family, VERIFYING)
             sizes = {}
             for listed in family.files:
@@ -818,7 +850,7 @@ class CatalogSync:
                 temp.write_text(json.dumps({
                     "tag": release.tag,
                     "sha256": family.sha256,
-                    "archive": archive.stat().st_size,
+                    "archive": archive_size,
                     "faces": sizes,
                 }), encoding="utf-8")
         self._mark_family(family.family, DONE)
@@ -851,16 +883,19 @@ class CatalogSync:
         archive_size, face_sizes = claim
         archive = self._dir / family.zip
         extracted = self._dir / Path(family.zip).stem
-        if verify_hashes:
-            if not archive.is_file() or sha256_of(archive) != family.sha256:
-                return False
-            for listed in family.files:
-                face = extracted / listed.file
-                if not face.is_file() or sha256_of(face) != listed.sha256:
-                    return False
-            return True
         try:
-            if archive.stat().st_size != archive_size:
+            if family.sources:
+                if sum(source.size for source in family.sources) != archive_size:
+                    return False
+                for source in family.sources:
+                    path = archive / source.file
+                    if path.stat().st_size != source.size or (
+                        verify_hashes and sha256_of(path) != source.sha256
+                    ):
+                        return False
+            elif archive.stat().st_size != archive_size or (
+                verify_hashes and sha256_of(archive) != family.sha256
+            ):
                 return False
             for listed in family.files:
                 face = extracted / listed.file
@@ -868,6 +903,7 @@ class CatalogSync:
                 if (
                     recorded is None
                     or face.stat().st_size != recorded
+                    or (verify_hashes and sha256_of(face) != listed.sha256)
                 ):
                     return False
         except OSError:

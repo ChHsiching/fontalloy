@@ -56,7 +56,7 @@ uv run fontalloy assets fetch --family JetBrainsMono --family MapleMono
 uv run fontalloy build recipes/chhsich-zh-cn.yaml --output dist/ChHsich.ttf
 ```
 
-The [catalog workflow](.github/workflows/catalog-release.yml) prepares the `font-catalog-v1` release. It includes family archives, checksums, metadata, notices and the small name-preview pack. Remote downloads depend on a published, reachable release. On-demand mode allows browsing the bundled catalog without downloading those archives.
+The desktop service automatically downloads original files from the authors' GitHub repositories. The first run offers full or on-demand downloads. No catalog release or mirror is required. The [catalog workflow](.github/workflows/catalog-release.yml) verifies the [index](assets/catalog-index.json) against the pinned files without publishing fonts. See [ADR-0012](docs/adr/0012-upstream-catalog-downloads.md) for the source and repair rules.
 
 Run `uv run pytest` for the core and CLI suite. See the [desktop guide](gui/README.md) for Playwright, native packaging and manual verification, and the [web guide](web/README.md) for static builds and service discovery.
 

@@ -109,17 +109,21 @@ def main() -> int:
 
     from fontalloy_core.catalog import load_manifest
     from fontalloy_core.preview_pack import PACK_NAME, PreviewPack
+    from fontalloy_core.upstream import upstream_catalog
 
     manifest = REPO_ROOT / "assets" / "fonts.manifest.json"
     pack_path = args.preview_pack or REPO_ROOT / "dist" / PACK_NAME
     desktop = "fontalloy_core/desktop"
+    catalog = load_manifest(manifest)
+    index = upstream_catalog(catalog)
     resources = [
         "--add-data", f"{manifest}:{desktop}",
+        "--add-data", f"{index.path}:{desktop}",
         "--add-data", f"{manifest.parent / 'licenses'}:{desktop}/licenses",
     ]
     if args.preview_pack or pack_path.is_file():
         pack = PreviewPack(manifest, pack_path)
-        expected = {entry.family for entry in load_manifest(manifest).entries}
+        expected = {entry.family for entry in catalog.entries}
         if pack_path.name != PACK_NAME or set(pack.families) != expected:
             parser.error(f"{PACK_NAME} must cover the complete bundled manifest")
         for family in expected:

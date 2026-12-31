@@ -6,9 +6,8 @@
 ///    flags): the bundled `fontalloy` binary is spawned as `fontalloy
 ///    serve --port 0` with the app's catalog directory
 ///    (`appDataDir/catalog`) as `--catalog-dir`,
-///    plus `--catalog-release-origin` (the dev `/dev-catalog` origin
-///    under `tauri dev`, the production GitHub Releases tag in release
-///    builds) — the serve owns the catalog lifecycle and serves the
+///    the bundled manifest and the first-run scope choice. The serve
+///    downloads directly from upstream GitHub sources and serves the
 ///    synced faces by URL; the webview never downloads anything. The
 ///    bound URL is read from the sidecar's stdout startup line and
 ///    handed to the frontend through the `serve_url` command (and a
@@ -63,20 +62,6 @@ const ALLOWED_ORIGINS: [&str; 3] = [
     "tauri://localhost",
     "http://localhost:5173",
 ];
-
-/// The catalog release-document origin handed to the sidecar's serve
-/// (`--catalog-release-origin`, ticket #30): dev builds point at the
-/// vite dev server's own /dev-catalog (the real dev catalog the classic
-/// page-side bootstrap fetched); release builds at the production
-/// GitHub Releases tag. Duplicated verbatim from gui/src/platform/
-/// config.ts (`devCatalogOrigin` / `CATALOG_RELEASE_ORIGIN`) — the
-/// shell spawns the sidecar before any webview code can run.
-#[cfg(debug_assertions)]
-const CATALOG_RELEASE_ORIGIN: &str = "http://localhost:5173/dev-catalog";
-
-#[cfg(not(debug_assertions))]
-const CATALOG_RELEASE_ORIGIN: &str =
-    "https://github.com/ChHsiching/fontalloy/releases/download/font-catalog-v1";
 
 /// Shared state between the spawn thread, the commands, and shutdown.
 #[derive(Default)]
@@ -371,8 +356,7 @@ fn spawn_sidecar(handle: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         "0",
         "--catalog-dir",
         &catalog_dir.to_string_lossy(),
-        "--catalog-release-origin",
-        CATALOG_RELEASE_ORIGIN,
+        "--upstream-catalog",
         "--system-cache-dir",
         &system_cache.to_string_lossy(),
         "--bundled-catalog",

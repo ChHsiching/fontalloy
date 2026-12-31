@@ -95,8 +95,11 @@ _Avoid_: compression (it is deduplication, not encoding)
 **Byte-reproducible build**:
 Identical pinned inputs rebuild byte-identical output: no wall clock in the file (head timestamps pinned from the base font), deterministic ordering, brotli pinned in the lockfile for woff2. The verification report records the source font hashes that make "identical inputs" checkable.
 _Avoid_: deterministic build (weaker: that only means same behavior)
+**Catalog index**:
+A manifest-bound list of source sizes and individual font file checksums. The app uses it with the pinned upstream GitHub URLs for automatic downloads and verification.
+
 **Catalog release**:
-The consolidated font catalog republished by CI to a dedicated GitHub Releases tag (`font-catalog-v1`): one zip per family, checksums, and release metadata. The app's download origin, distinct from the upstream releases the manifest pins as provenance.
+An optional custom source for the CLI or test fixtures. A release document names one archive per family and an ordered list of origins.
 _Avoid_: font bundle, CDN
 
 **Origin list**:
@@ -104,7 +107,7 @@ The ordered download sources carried in catalog-release metadata; the downloader
 _Avoid_: mirror config, fallback list
 
 **Catalog sync**:
-The background lifecycle that brings the local catalog cache to the catalog release's state — download, verify, extract, and repair — usable while it runs and self-healing on a later launch after a partial or corrupt download.
+The background lifecycle that brings the local catalog cache to the pinned state — download, verify, extract, and repair — usable while it runs and self-healing on a later launch after a partial or corrupt download.
 _Avoid_: catalog download, update job
 
 **Full download**:

@@ -95,10 +95,26 @@ test.describe("first-run catalog scope choice (ADR-0010)", () => {
     // Native buttons with real accessible names (keyboard + AT for free).
     await expect(
       choice.getByRole("button", { name: /下载全部字体/ }),
-    ).toContainText(/48\s*GB/);
+    ).not.toContainText(/\d+\s*GB/);
     await expect(
-      choice.getByRole("button", { name: /按需使用/ }),
+      choice.getByRole("button", { name: /按需下载/ }),
     ).toBeVisible();
+  });
+
+  test("the full choice shows the packaged transfer and disk estimates", async ({ page }) => {
+    await page.route("**/catalog/status", async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({
+        response,
+        json: { ...(await response.json()), archive_bytes: 5764621916, installed_bytes: 17310814616 },
+      });
+    });
+    await page.reload();
+    const full = page.locator("[data-choice='full']");
+    await expect(full).toBeVisible();
+    await expect(full).toContainText("下载约 5.8 GB");
+    await expect(full).toContainText("占用约 17.3 GB");
+    await page.unrouteAll({ behavior: "wait" });
   });
 
   test("skipping remembers on-demand and leaves the listing usable", async ({ page }) => {
@@ -130,7 +146,7 @@ test.describe("first-run catalog scope choice (ADR-0010)", () => {
       page,
       page
         .locator("[data-role='catalog-choice']")
-        .getByRole("button", { name: /按需使用/ }),
+        .getByRole("button", { name: /按需下载/ }),
     );
     // The serve settles ready on its own and the screen closes NOW —
     // the user chose to start using the app.
@@ -178,7 +194,7 @@ test.describe("first-run catalog scope choice (ADR-0010)", () => {
       page,
       page
         .locator("[data-role='catalog-choice']")
-        .getByRole("button", { name: /按需使用/ }),
+        .getByRole("button", { name: /按需下载/ }),
     );
     await expect(screen).toBeHidden({ timeout: 15_000 });
     const card = page.locator(".kit-fsel[data-role='picker-en']");
@@ -216,7 +232,7 @@ test.describe("first-run catalog scope choice (ADR-0010)", () => {
   test("cancel a queued pick without reviving an earlier selection", async ({ page }) => {
     const screen = page.locator(".catalog-screen");
     await expect(screen).toBeVisible();
-    await pointerClick(page, page.locator("[data-role='catalog-choice']").getByRole("button", { name: /按需使用/ }));
+    await pointerClick(page, page.locator("[data-role='catalog-choice']").getByRole("button", { name: /按需下载/ }));
     await expect(screen).toBeHidden();
     const header = page.locator("[data-role='picker-en'] .kit-hd");
     await pointerClick(page, header);

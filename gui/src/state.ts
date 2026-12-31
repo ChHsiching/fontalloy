@@ -339,6 +339,9 @@ export interface CatalogState {
    * predating the key (treated as full, no choice screen).
    */
   scope?: string | null;
+  /** Estimated transfer and cache sizes from the packaged release. */
+  archiveBytes?: number;
+  installedBytes?: number;
   /** The serve's family documents (the picker's row source). */
   documents: CatalogFamilyDoc[];
   /** True while the serve is still scanning family documents. */

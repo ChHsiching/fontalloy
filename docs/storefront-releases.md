@@ -97,9 +97,8 @@ someone's memory.
 
 ## Choosing the tag
 
-The default `fontalloy-v1` is a rolling tag (like the catalog's
-`font-catalog-v1`): re-publishing replaces its assets via
-`--clobber`. To cut a durable version, dispatch with a specific tag
+The default `fontalloy-v1` is a rolling tag. Re-publishing replaces
+its assets via `--clobber`. To cut a durable version, dispatch with a specific tag
 (e.g. `v2026.10`); the storefront's install surfaces point at whichever
 tag convention they prefer — that is a storefront-side decision, out
 of scope here (only the Releases integration contract is in scope for

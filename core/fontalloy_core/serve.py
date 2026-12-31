@@ -96,6 +96,7 @@ from fontalloy_core.build import build_recipe
 from fontalloy_core.catalog import Catalog, load_manifest
 from fontalloy_core.catalog_materialize import materialize_with_refresh
 from fontalloy_core.catalog_sync import SCOPE_FULL, CatalogSync
+from fontalloy_core.upstream import upstream_catalog
 from fontalloy_core.errors import BuildCancelled, FontAlloyError
 from fontalloy_core.family_docs import FamilyDocuments
 from fontalloy_core.fonts_scan import (
@@ -218,6 +219,7 @@ class ServeOptions:
     # per explicit fetch), or "choose" (the desktop client's first-run
     # choice screen: nothing downloads until POST /catalog/scope).
     catalog_scope: str = SCOPE_FULL
+    upstream_catalog: bool = False
 
 
 class _BuildAborted(Exception):
@@ -391,6 +393,7 @@ class ServeState:
             options.catalog_release_origin,
             options.catalog_dir,
             scope_mode=options.catalog_scope,
+            upstream=upstream_catalog(self.catalog) if options.upstream_catalog else None,
         )
         # Issue #38: the picker-facing catalog model (family documents,
         # face/preview byte sources) and the launch-cached stars. The

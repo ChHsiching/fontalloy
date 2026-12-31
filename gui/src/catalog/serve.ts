@@ -82,6 +82,8 @@ export interface CatalogStatusDoc {
    * first-run choice screen).
    */
   scope?: string | null;
+  archive_bytes?: number;
+  installed_bytes?: number;
   /** The materializer's last snapshot (absent until it reports). */
   materializer?: CatalogMaterializerProgress;
 }
@@ -427,6 +429,8 @@ async function runCatalogPoll(base: string): Promise<void> {
       // (undefined) is treated as "full, no choice screen" — only an
       // explicit null (present key, undecided) offers the choice.
       scope: status.scope,
+      archiveBytes: status.archive_bytes,
+      installedBytes: status.installed_bytes,
       materializer: status.materializer,
       screen:
         (!screenDismissed &&

@@ -8,12 +8,12 @@ language presets, custom rules, synthesis settings), the same character
 map / scene stage and status bar. The WebApp is not a second UI; the
 only differences are platform mechanics:
 
-- **catalog source** — the desktop app downloads the release catalog
-  into its app-data directory; the WebApp (dev server and `vite
-  preview`) bootstraps the local dev catalog served at `/dev-catalog/`
-  (the repo manifest's families, zipped from a local fonts directory —
-  see `gui/scripts/dev-catalog.mjs`). A deployed static bundle stays
-  catalog-free unless an injected config names an origin.
+- **Catalog source**. The WebApp uses the catalog of the local service.
+  From a checkout, pass `--upstream-catalog --catalog-dir <cache> --catalog-scope choose`
+  to use the pinned GitHub downloads. With the packaged service, use
+  `--bundled-catalog --catalog-dir <cache> --catalog-scope choose` to include
+  the offline name previews. An explicit release origin is available for
+  a locally served test catalog. All font downloads belong to the service.
 - **the merge service** — the desktop app starts its bundled sidecar;
   the WebApp probes a local `fontalloy serve` on load (issue #22): the
   `?serve=` query parameter, defaulting to `http://127.0.0.1:7777`:

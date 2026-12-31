@@ -11,7 +11,7 @@ from typing import Any
 
 from fontalloy_core.assets import sha256_of
 from fontalloy_core.atomic import atomic_target
-from fontalloy_core.catalog import Catalog, CatalogEntry
+from fontalloy_core.catalog import Catalog, CatalogEntry, manifest_id
 from fontalloy_core.errors import ReleaseError
 from fontalloy_core.preview import ensure_preview
 from fontalloy_core.release import FIXED_ZIP_TIMESTAMP, _family_faces
@@ -24,11 +24,6 @@ def _json(value: Any) -> bytes:
     return json.dumps(value, sort_keys=True, ensure_ascii=False).encode("utf-8")
 
 
-def _manifest_id(path: Path) -> str:
-    # Git checkout line endings must not change the identity of the pack.
-    return hashlib.sha256(_json(json.loads(path.read_bytes()))).hexdigest()
-
-
 class PreviewPack:
     """The service reads just a small index and the requested name subset."""
 
@@ -36,7 +31,7 @@ class PreviewPack:
         self.archive = archive or manifest.with_name(PACK_NAME)
         with zipfile.ZipFile(self.archive) as bundle:
             index = json.loads(bundle.read("index.json"))
-        if index["schema"] != SCHEMA or index["manifest"] != _manifest_id(manifest):
+        if index["schema"] != SCHEMA or index["manifest"] != manifest_id(manifest):
             raise ValueError("the catalog preview pack belongs to a different manifest")
         self.tag: str = index["tag"]
         self.families: dict[str, Any] = index["families"]
@@ -96,7 +91,7 @@ def build_preview_pack(catalog: Catalog, fonts_dir: Path, output: Path, tag: str
             families[family] = {"sha256": digest, "cuts": cuts}
 
         index = {
-            "schema": SCHEMA, "tag": tag, "manifest": _manifest_id(catalog.manifest_path),
+            "schema": SCHEMA, "tag": tag, "manifest": manifest_id(catalog.manifest_path),
             "families": families,
         }
         with atomic_target(output) as stage, zipfile.ZipFile(stage, "w") as bundle:

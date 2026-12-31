@@ -32,16 +32,18 @@ Use `npm --prefix gui run tauri -- dev` after building the sidecar for interacti
 
 ## Catalog packaging and storage
 
-A distribution build needs `dist/catalog-previews.zip` for the current [manifest](../assets/fonts.manifest.json). Stage it before running the gate. The [catalog release workflow](../.github/workflows/catalog-release.yml) generates it alongside the family archives. With a complete pinned catalog already fetched, generate the same pack locally.
+The first run offers automatic download of every family or on-demand downloads. The service uses the original GitHub assets pinned in the [manifest](../assets/fonts.manifest.json). A packaged installation requires no project-hosted font release and no manually staged font files. The app-data cache retains verified sources and extracted faces. The first-run estimate covers both. Local fonts and the bundled name previews work offline.
+
+The [index](../assets/catalog-index.json) contains source sizes and per-file checksums. Each build checks that the index belongs to the current manifest. A distribution build also needs `dist/catalog-previews.zip`. After changing catalog entries, maintainers can regenerate these artifacts with the following commands.
 
 ```sh
-uv run python scripts/build-preview-pack.py --fonts-dir assets/fonts
+uv run fontalloy assets fetch
+uv run python scripts/build-catalog-index.py
+uv run python scripts/build-preview-pack.py
 uv run python scripts/packaged-gate.py
 ```
 
-The build checks the manifest identity, family set and each subset checksum. A checkout without a pack can build a development sidecar with metadata only. It cannot verify the offline name-glyph previews. Never substitute an archive made for another manifest.
-
-The desktop service reads `catalog-release.json` from the `font-catalog-v1` GitHub release and manages the catalog and system-font cache under the app data directory. It reads completion markers at startup, checks the files in the background, and verifies the selected sources before use. Without a reachable release, local fonts remain usable and the bundled names remain browsable. Full mode can require roughly 48 GB. On-demand mode downloads only requested families.
+The [catalog workflow](../.github/workflows/catalog-release.yml) checks the index against freshly verified sources. A checkout without a preview pack can build a development sidecar. It can download fonts, but cannot verify offline name previews. The desktop service reads completion markers at startup, checks files in the background, and verifies selected sources before use.
 
 For isolated Windows acceptance, use an absolute `FONTALLOY_DATA_DIR` to redirect the app cache and WebView profile. Configure a separate output directory in the app as well. The override does not redirect Downloads. Keep real user caches and installed fonts out of test fixtures.
 

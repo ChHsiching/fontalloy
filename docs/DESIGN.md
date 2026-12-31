@@ -22,7 +22,9 @@ web/    pure static site (github.io / vercel), shares its frontend components wi
 - The GUI's end state is Tauri (the user asked for the best result); a serve-plus-browser loop may validate the core API first.
 - CLI installs via pipx / brew / scoop.
 
-## Catalog runtime contract (owner rulings, 2026-11 acceptance)
+## Catalog runtime contract
+
+- **Download source** (ADR-0012). The service downloads from the pinned upstream GitHub URLs. The manifest and generated index ship with the service. FontAlloy does not host the font archives.
 
 - **First run offers the scope choice**: 「下载全部字体」 (full download, real size stated, per-family progress) or 「按需下载」/skip — nothing downloads up front, the listing is identical via the bundled preview pack, a family's bytes arrive on first pick with inline progress, and local-file users never download. The choice is remembered, changeable in settings, never re-nagged (ADR-0010).
 - **The second launch is immediate**: the completion-marker ledger is trusted, verification happens at use time and in the background, never as a gate between the user and the app (ADR-0011).

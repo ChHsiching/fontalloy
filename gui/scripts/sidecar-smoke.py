@@ -128,6 +128,10 @@ with tempfile.TemporaryDirectory(prefix="sidecar-smoke-") as tmp:
     synth_font(fonts / "base.ttf", family="SmokeBase", codepoints=tuple(range(0x41, 0x5B)))
     synth_font(fonts / "donor.ttf", family="SmokeDonor", codepoints=(0x4E2D, 0x56FD))
     work = root / "work"
+    dist = Path(__file__).resolve().parents[2] / "dist"
+    pack = dist / "catalog-previews.zip"
+    index = json.loads((dist.parent / "assets" / "catalog-index.json").read_bytes())
+    archive_bytes = sum(index["sizes"].values())
 
     # -- 1. the merge round trip ------------------------------------------
     # Inherit stderr so request-handler tracebacks reach the CI log.
@@ -143,6 +147,9 @@ with tempfile.TemporaryDirectory(prefix="sidecar-smoke-") as tmp:
             "--font-dir",
             str(fonts),
             "--bundled-catalog",
+            "--catalog-dir", str(root / "first-run"),
+            "--upstream-catalog",
+            "--catalog-scope", "choose",
             "--work-dir",
             str(work),
         ],
@@ -157,7 +164,12 @@ with tempfile.TemporaryDirectory(prefix="sidecar-smoke-") as tmp:
         catalog = json.load(urllib.request.urlopen(f"{base}/catalog/families"))
         families = catalog["families"]
         assert families, "bundled manifest is empty"
-        pack = Path(__file__).resolve().parents[2] / "dist" / "catalog-previews.zip"
+        status = json.load(urllib.request.urlopen(f"{base}/catalog/status", timeout=10))
+        assert status["scope"] is None and not status["families"]
+        assert status["archive_bytes"] == archive_bytes
+        assert status["installed_bytes"] == archive_bytes + index["face_bytes"]
+        assert not list((root / "first-run").glob("*.sources"))
+        print("SMOKE SCOPE OK: packaged sizes available without downloading any fonts")
         if pack.is_file():
             assert all(f["preview"] for f in families), "missing bundled previews"
             sample = next(f for f in families if f["family"] == "MapleMono")

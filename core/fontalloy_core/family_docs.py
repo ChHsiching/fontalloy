@@ -1243,6 +1243,8 @@ class FamilyDocuments:
         """
         if self._dir is None:
             return None
+        if self._sync.upstream is not None:
+            return self._sync.upstream
         document = self._dir / METADATA_NAME
         try:
             stat = document.stat()
