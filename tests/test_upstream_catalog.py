@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import io
 import json
 import socket
+import ssl
 import threading
 import time
 import urllib.error
 import urllib.request
 from http.client import BadStatusLine, HTTPResponse
 from pathlib import Path
+from urllib.response import addinfourl
 
 import pytest
 
@@ -136,6 +139,104 @@ def test_cancel_checks_partial_reads_before_waiting_for_a_megabyte(tmp_path, mon
         _settled(sync, "FakeCode", "pending")
     assert not list(cache.rglob("*.part"))
     assert not list(cache.glob("FakeCode*.complete"))
+
+
+def test_full_download_returns_to_interrupted_sources_after_the_other_families(tmp_path, monkeypatch):
+    release = _fixture(tmp_path)
+    cache = tmp_path / "cache"
+    attempts = []
+    urlopen = urllib.request.urlopen
+
+    def intermittent(url, *args, **kwargs):
+        file = url.rsplit("/", 1)[-1]
+        attempts.append(file)
+        if file == "FakeCode.zip" and attempts.count(file) == 1:
+            raise urllib.error.URLError(ssl.SSLEOFError("unexpected EOF"))
+        if file == "LXGWTest-Regular.ttf" and attempts.count(file) == 1:
+            raise ConnectionResetError("lost connection")
+        return urlopen(url, *args, **kwargs)
+
+    monkeypatch.setattr(urllib.request, "urlopen", intermittent)
+    sync = CatalogSync(None, cache, upstream=release)
+    sync.start()
+    deadline = time.monotonic() + 15
+    while sync.status_document()["state"] == "bootstrapping" and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert sync.status_document()["state"] == "ready", sync.status_document()
+    assert attempts == [
+        "FakeCode.zip", "LXGWTest-Light.ttf", "LXGWTest-Regular.ttf",
+        "FakeCode.zip", "LXGWTest-Regular.ttf",
+    ]
+    assert len(list(cache.glob("*.sources.complete"))) == 2
+    assert not list(cache.rglob("*.part"))
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["transient", "gateway", "partial", "offline", "http", "retry-after", "certificate", "checksum"],
+)
+def test_on_demand_retries_only_interrupted_transfers(tmp_path, monkeypatch, fault):
+    release = _fixture(tmp_path)
+    cache = tmp_path / "cache"
+    sync = CatalogSync(None, cache, scope_mode="on-demand", upstream=release)
+    sync.start()
+    _settled(sync, "FakeCode", "pending")
+    urlopen = urllib.request.urlopen
+    attempts = []
+
+    def interrupt(url, *args, **kwargs):
+        attempts.append(url)
+        if fault == "transient" and len(attempts) == 1:
+            raise TimeoutError("interrupted")
+        if fault == "partial" and len(attempts) == 1:
+            return addinfourl(io.BytesIO(b"partial"), {"Content-Length": "1024"}, url, 200)
+        if fault == "gateway" and len(attempts) == 1:
+            raise urllib.error.HTTPError(url, 502, "bad gateway", {}, None)
+        if fault == "retry-after":
+            raise urllib.error.HTTPError(url, 503, "busy", {"Retry-After": "120"}, None)
+        if fault == "offline":
+            raise urllib.error.URLError(ssl.SSLEOFError("disconnected"))
+        if fault == "http":
+            raise urllib.error.HTTPError(url, 404, "missing", {}, None)
+        if fault == "certificate":
+            raise urllib.error.URLError(ssl.SSLCertVerificationError("invalid certificate"))
+        if fault == "checksum":
+            (tmp_path / "origin/FakeCode.zip").write_bytes(b"bad archive")
+        return urlopen(url, *args, **kwargs)
+
+    monkeypatch.setattr(urllib.request, "urlopen", interrupt)
+    assert sync.request_family_fetch("FakeCode") == 202
+    recovered = fault in ("transient", "gateway", "partial")
+    _settled(sync, "FakeCode", "done" if recovered else "failed")
+    assert len(attempts) == (2 if recovered or fault == "offline" else 1)
+    assert all(url == release.families[0].sources[0].url for url in attempts)
+    assert (cache / "FakeCode.sources.complete").exists() == recovered
+    assert not list(cache.rglob("*.part"))
+
+
+def test_repeated_disconnects_settle_and_do_not_touch_healthy_sources(tmp_path, monkeypatch):
+    release = _fixture(tmp_path)
+    cache = tmp_path / "cache"
+    urlopen = urllib.request.urlopen
+    attempts = []
+
+    def offline(url, *args, **kwargs):
+        attempts.append(url.rsplit("/", 1)[-1])
+        if url.endswith("FakeCode.zip"):
+            raise urllib.error.URLError(ssl.SSLEOFError("connection dropped"))
+        return urlopen(url, *args, **kwargs)
+
+    monkeypatch.setattr(urllib.request, "urlopen", offline)
+    monkeypatch.setattr("fontalloy_core.catalog_sync._RETRY_DELAYS", (0.01, 0.02))
+    sync = CatalogSync(None, cache, upstream=release)
+    sync.start()
+    _settled(sync, "FakeCode", "failed")
+    assert attempts == [
+        "FakeCode.zip", "LXGWTest-Light.ttf", "LXGWTest-Regular.ttf",
+        "FakeCode.zip", "FakeCode.zip",
+    ]
+    assert (cache / "LXGWTest.sources.complete").is_file()
+    assert not (cache / "FakeCode.sources.complete").exists()
 
 
 def test_partial_family_reuses_good_sources_and_repairs_on_use(tmp_path):

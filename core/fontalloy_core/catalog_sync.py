@@ -67,6 +67,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -74,7 +75,12 @@ from typing import Any
 from filelock import FileLock
 
 from fontalloy_core.atomic import atomic_target
-from fontalloy_core.assets import download_verified, extract_font_faces, sha256_of
+from fontalloy_core.assets import (
+    InterruptedDownload,
+    download_verified,
+    extract_font_faces,
+    sha256_of,
+)
 from fontalloy_core.catalog import font_suffixes
 from fontalloy_core.catalog_release import (
     CatalogRelease,
@@ -144,6 +150,8 @@ SYNC_DELAY_ENV = "FONTALLOY_CATALOG_SYNC_DELAY"
 #: Bound each blocking operation, not the duration of a font download.
 _CHUNK = 1 << 20
 _TIMEOUT_SECONDS = 12
+# Delay a second attempt without blocking healthy families in a full sync.
+_RETRY_DELAYS = (1.0, 4.0)
 
 
 @dataclass
@@ -491,7 +499,15 @@ class CatalogSync:
                 self._current = (family, cancel)
             try:
                 _yield_between_families()
-                self._sync_family(release, target, verify_hashes=repair, cancel=cancel)
+                for attempt in range(2):
+                    try:
+                        self._sync_family(release, target, verify_hashes=repair, cancel=cancel)
+                        break
+                    except InterruptedDownload:
+                        if attempt:
+                            raise
+                        if cancel.wait(_RETRY_DELAYS[0]):
+                            raise _FetchCancelled from None
             except _FetchCancelled:
                 self._mark_family(family, PENDING)
             except Exception as exc:
@@ -618,8 +634,10 @@ class CatalogSync:
         was the second of the two sweeps every launch paid). An explicit
         sync (``verify_hashes=True``) re-walks everything, as before."""
         failures: list[str] = []
-        for family in release.families:
-            if self._stop_full.is_set():
+        pending = deque((family, 0, 0.0) for family in release.families)
+        while pending:
+            family, attempt, due = pending.popleft()
+            if self._stop_full.wait(max(0.0, due - time.monotonic())):
                 break
             with self._lock:
                 prior = self._families.get(family.family)
@@ -641,8 +659,15 @@ class CatalogSync:
                 self._mark_family(family.family, PENDING)
                 break
             except FontAlloyError as exc:
-                self._mark_family(family.family, FAILED, error=str(exc))
-                failures.append(f"{family.family}: {exc}")
+                if isinstance(exc, InterruptedDownload) and attempt < len(_RETRY_DELAYS):
+                    # A short outage can affect many consecutive families.
+                    # Return to them after the others, keeping verified sources.
+                    self._mark_family(family.family, PENDING)
+                    due = time.monotonic() + _RETRY_DELAYS[attempt]
+                    pending.append((family, attempt + 1, due))
+                else:
+                    self._mark_family(family.family, FAILED, error=str(exc))
+                    failures.append(f"{family.family}: {exc}")
             except Exception as exc:  # a broken family must not kill the run
                 message = f"unexpected sync failure: {exc!r}"
                 self._mark_family(family.family, FAILED, error=message)

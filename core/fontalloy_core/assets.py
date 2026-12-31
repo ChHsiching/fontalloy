@@ -28,13 +28,15 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+import ssl
 import time
+import urllib.error
 import urllib.request
 import zipfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
-from http.client import HTTPException
+from http.client import HTTPException, IncompleteRead
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -144,6 +146,20 @@ def _download_verified(entry: CatalogEntry, target: Path) -> None:
     )
 
 
+class InterruptedDownload(AssetsError):
+    """A transport interruption that can be retried against the same pin."""
+
+
+def _interrupted(exc: OSError | HTTPException) -> bool:
+    if isinstance(exc, urllib.error.HTTPError):
+        # Leave server-directed waits and rate limits to an explicit retry.
+        return exc.code in (408, 500, 502, 503, 504) and not (
+            exc.headers and exc.headers.get("Retry-After")
+        )
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    return isinstance(reason, (ConnectionError, TimeoutError, ssl.SSLEOFError, IncompleteRead))
+
+
 def download_verified(
     url: str,
     target: Path,
@@ -196,6 +212,8 @@ def download_verified(
                         on_chunk(downloaded, total)
                     if chunk_delay_s > 0:
                         time.sleep(chunk_delay_s)
+            if response.status == 200 and total is not None and downloaded < total:
+                raise InterruptedDownload(f"{describe}: incomplete download from {url}")
         actual = digest.hexdigest()
         if actual != expected:
             raise AssetsError(
@@ -205,9 +223,8 @@ def download_verified(
             )
         temp.replace(target)
     except (OSError, HTTPException) as exc:
-        raise AssetsError(
-            f"{describe}: download failed from {url}: {exc}"
-        ) from None
+        error = InterruptedDownload if _interrupted(exc) else AssetsError
+        raise error(f"{describe}: download failed from {url}: {exc}") from None
     finally:
         # The progress callback can also interrupt a cancelled download.
         temp.unlink(missing_ok=True)

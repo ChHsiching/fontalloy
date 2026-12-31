@@ -26,6 +26,12 @@ verified source independently so a failed family can retry just the missing
 or damaged downloads. Verify every extracted face before publishing the
 family's completion marker. Opening the app again trusts the marker ledger.
 
+After a connection drops, full sync finishes the other families before
+revisiting interrupted downloads, with at most two additional attempts.
+An on-demand pick retries once. Both paths use the same pinned source.
+Cancellation interrupts the wait. Certificate failures, checksum mismatches
+and server-directed waits require an explicit retry.
+
 Explicit release origins remain available to CLI users and test fixtures.
 The default desktop path never consults them, including old cached origin
 lists. The separate recipe build and output format decisions are unchanged.
