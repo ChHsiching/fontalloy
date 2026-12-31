@@ -160,6 +160,40 @@ test.describe("preview and output use the same picked faces", () => {
     }>;
   }
 
+  test("a file that changes during a pending pick is not mistaken for a dead service", async ({ page }) => {
+    const path = resolve(root, "changed.ttf");
+    await writeFile(path, await readFile(service.baseFont));
+    let resume!: () => void;
+    const hold = new Promise<void>((resolve) => { resume = resolve; });
+    const health = service.url + "/health";
+    await page.route(health, async (route) => {
+      await hold;
+      await route.continue();
+    });
+    const pending = page.waitForRequest(health);
+    const popup = page.locator('[data-picker-popup="en"]');
+    try {
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await pending;
+      await page.locator('[data-role="picker-en"] .kit-hd').click();
+      await page.locator("input[data-role='font-file']").setInputFiles(path);
+      // Chromium cannot stream the old File once the original changes.
+      await writeFile(path, await readFile(service.donorFont));
+    } finally {
+      resume();
+    }
+    const error = popup.locator("[data-picker-error]");
+    await expect(error).toContainText("changed.ttf");
+    // Consume just the expected browser transport failure in this case.
+    expect(errors).toEqual(["console.error: Failed to load resource: net::ERR_UPLOAD_FILE_CHANGED"]);
+    errors.shift();
+    await expect(error).toContainText("请确认文件仍可读取");
+    expect((await page.request.get(health)).ok()).toBe(true);
+    await page.locator("input[data-role='font-file']").setInputFiles(service.baseFont);
+    await expect(popup).toBeHidden();
+    await expect(page.locator(".topbar [data-pair='base']")).toHaveText("AlloyBase");
+  });
+
   test("a full output face keeps every character and reports its omitted alternates", async ({ page }) => {
     test.setTimeout(120_000);
     const pair = await generateFonts(root, { capacityBase: true, donorGlyphs: 700 });

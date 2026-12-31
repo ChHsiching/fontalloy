@@ -487,13 +487,13 @@ export class ServeClient {
       res = await fetch(`${this.baseUrl}${path}`, {
         method: "POST",
         body: file,
-        ...(timeoutSignal(BYTES_TIMEOUT_MS) !== undefined
-          ? { signal: timeoutSignal(BYTES_TIMEOUT_MS) }
-          : {}),
+        signal: timeoutSignal(BYTES_TIMEOUT_MS) ?? null,
       });
     } catch (err) {
       if (isTimeout(err)) throw new ServeError(timeoutMessage(BYTES_TIMEOUT_MS), 0);
-      throw new ServeError("无法连接本地合成服务。", 0);
+      // Fetch also rejects when the selected file changed before the
+      // browser streamed it. The renderer never reads the font to probe it.
+      throw new ServeError("请确认文件仍可读取，并检查本地合成服务是否正常运行。", 0);
     }
     if (!res.ok) throw new ServeError(await parseError(res), res.status);
     return withAbsoluteHrefs(this.baseUrl)(
