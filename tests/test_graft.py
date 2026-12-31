@@ -698,7 +698,12 @@ class TestFillGraft:
         donor_cmap = donor.getBestCmap()
         for cp in DONOR_CODEPOINTS:
             name = cmap[cp]
-            assert name in out["glyf"].keys()
+            source = donor["glyf"][donor_cmap[cp]]
+            saved = out["glyf"][name]
+            assert source.numberOfContours == saved.numberOfContours > 0
+            assert list(saved.coordinates) == [
+                (round(x * 1.2), round(y * 1.2)) for x, y in source.coordinates
+            ]
             assert out["hmtx"][name] == (1200, 48)
 
         # The base glyphs are untouched: same name, same metrics.
@@ -707,4 +712,5 @@ class TestFillGraft:
         for cp in BASE_CODEPOINTS:
             name = cmap[cp]
             assert name == base_cmap[cp]
+            assert out["glyf"][name].coordinates == base["glyf"][name].coordinates
             assert out["hmtx"][name] == base["hmtx"][base_cmap[cp]]

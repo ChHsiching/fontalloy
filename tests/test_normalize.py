@@ -986,8 +986,9 @@ class TestLineHeightInheritance:
         result = build(recipe, tmp_path / "out.ttf")
 
         out, base_font = TTFont(result.font_path), TTFont(base)
+        assert base_font["OS/2"].usWinAscent == 900
         assert out["OS/2"].usWinAscent == 1006
-        assert out["OS/2"].usWinDescent == 300  # ink never dips below 0
+        assert out["OS/2"].usWinDescent == base_font["OS/2"].usWinDescent == 300
 
     def test_uswin_descent_grows_for_below_baseline_ink(
         self, tmp_path: Path, synth_font_factory
