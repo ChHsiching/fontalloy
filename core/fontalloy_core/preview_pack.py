@@ -58,7 +58,7 @@ class PreviewPack:
 
 def build_preview_pack(catalog: Catalog, fonts_dir: Path, output: Path, tag: str) -> None:
     """Generate at release packaging time, never in the service or renderer."""
-    from fontalloy_core.family_docs import scan_file_faces, stub_document
+    from fontalloy_core.family_docs import scan_file_faces, stub_document, text_scan
 
     groups: dict[str, list[CatalogEntry]] = {}
     for entry in catalog.entries:
@@ -72,9 +72,11 @@ def build_preview_pack(catalog: Catalog, fonts_dir: Path, output: Path, tag: str
             doc = stub_document(family, entries, "", None, sorted(paths))
             cuts = {}
             for cut in doc["cuts"]:
+                if cut["representative"] is None:
+                    raise ReleaseError(f"{family} has no file for edition {cut['variant']!r}")
                 source = paths[cut["representative"]]
-                faces = scan_file_faces(source)
-                face = next(item for item in faces if item.info.face_index == 0)
+                face = text_scan(scan_file_faces(source))
+                cut["representative_index"] = face.info.face_index
                 cuts[cut["variant"]] = {
                     "name": face.info.family, "cjk": face.cjk, "latin": face.latin,
                 }
@@ -83,7 +85,10 @@ def build_preview_pack(catalog: Catalog, fonts_dir: Path, output: Path, tag: str
             if not names:
                 raise ReleaseError(f"{family} has no display names for the preview pack")
             try:
-                subset, _ = ensure_preview(representative, sha256_of(representative), names, Path(tmp))
+                subset, _ = ensure_preview(
+                    representative, sha256_of(representative), names, Path(tmp),
+                    face_index=doc["cuts"][0]["representative_index"],
+                )
             except Exception as exc:
                 raise ReleaseError(f"cannot generate a name preview for {family}: {exc}") from exc
             digest = sha256_of(subset)

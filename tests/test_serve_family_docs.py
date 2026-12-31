@@ -694,6 +694,90 @@ class TestFamiliesDocument:
             os.environ.pop(DOCS_DELAY_ENV, None)
 
 
+def test_renamed_mono_family_wins_over_sans_and_serif_in_a_shared_archive(tmp_path):
+    from fontalloy_core.family_docs import _served_document, build_family_document
+
+    family = "LiberationMono"
+    names = ["LiterationSans", "LiterationSerif", "LiterationMono"]
+    site = build_picker_site(tmp_path, [FamilySpec(family, [CutSpec("Nerd Font", [
+        FaceSpec(f"{name}NerdFont-{style}.ttf", f"{name} Nerd Font", weight=weight)
+        for name in names for style, weight in (("Regular", 400), ("Bold", 700))
+    ])])])
+    manifest = write_site_manifest(tmp_path / "metadata", site)
+    directory = tmp_path / family
+    directory.mkdir()
+    files = []
+    for name, data in site.faces[family].items():
+        (directory / name).write_bytes(data)
+        files.append((name, _sha256_bytes(data)))
+    key = {"faces": files, "zip": f"{family}.zip", "sha256": "b" * 64}
+    cached = build_family_document(
+        spec={**key, "key": key, "family": family, "files": files, "faces_dir": directory},
+        tag="test", manifest_path=str(manifest), preview_dir=None,
+    )
+    assert cached["document"]["display_name"] == "LiterationMono Nerd Font"
+    cut = _served_document(cached["document"], key, tmp_path, [])["cuts"][0]
+    assert cut["representative"] == "LiterationMonoNerdFont-Regular.ttf"
+    assert {face["file"] for face in cut["faces"] if face["selected"]} == {
+        "LiterationMonoNerdFont-Regular.ttf", "LiterationMonoNerdFont-Bold.ttf",
+    }
+
+
+@pytest.mark.parametrize("source", ["worker", "pack"])
+def test_collection_name_preview_uses_the_text_slot_instead_of_member_zero(tmp_path, source):
+    from conftest import synth_ttc
+    from fontalloy_core.catalog import load_manifest
+    from fontalloy_core.family_docs import build_family_document
+    from fontalloy_core.preview import ensure_preview
+    from fontalloy_core.preview_pack import PreviewPack, build_preview_pack
+
+    path = tmp_path / "Han.ttc"
+    synth_ttc(path, faces=[
+        {"family": "Han", "weight": 250, "codepoints": (ord("H"),)},
+        {"family": "Han", "weight": 400, "codepoints": tuple(map(ord, "Han"))},
+    ])
+    pin = _sha256_bytes(path.read_bytes())
+    if source == "pack":
+        licenses = tmp_path / "licenses"
+        licenses.mkdir()
+        (licenses / "OFL-1.1.txt").write_text(FAKE_OFL, encoding="utf-8")
+        manifest = write_manifest(tmp_path / "catalog.json", [
+            entry(family="Han", variant="Regular", file=path.name, url=path.as_uri(), sha256=pin),
+        ])
+        pack = tmp_path / "preview.zip"
+        build_preview_pack(load_manifest(manifest), tmp_path, pack, TAG)
+        blob, _ = PreviewPack(manifest, pack).subset("Han")
+    else:
+        files = [(path.name, pin)]
+        key = {"faces": files, "zip": "Han.zip", "sha256": "b" * 64}
+        previews = tmp_path / "previews"
+        old, etag = ensure_preview(path, pin, ["Han"], previews)
+        cached = build_family_document(
+            spec={**key, "key": key, "family": "Han", "files": files, "faces_dir": tmp_path},
+            tag="test", manifest_path=None, preview_dir=str(previews),
+        )
+        updated = Path(cached["preview"]["path"])
+        assert updated != old
+        blob = updated.read_bytes()
+
+        # A prior release's metadata can still point at member zero
+        # under the identical TTC checksum and display name.
+        from fontalloy_core.family_docs import DOCS_DIR_NAME, FamilyDocuments, docs_cache_path
+
+        record = docs_cache_path(tmp_path / DOCS_DIR_NAME, "Han")
+        record.parent.mkdir()
+        index = FamilyDocuments(None, None, tmp_path)
+        stale = {**cached, "preview": {"path": str(old), "etag": etag}}
+        record.write_text(json.dumps(stale), encoding="utf-8")
+        disk_key = json.loads(json.dumps(key))
+        assert not index._load_cached("Han", disk_key)
+        record.write_text(json.dumps(cached), encoding="utf-8")
+        assert index._load_cached("Han", disk_key)
+    with TTFont(io.BytesIO(blob)) as font:
+        assert font["OS/2"].usWeightClass == 400
+        assert set(font.getBestCmap()) == set(map(ord, "Han"))
+
+
 def test_cached_collection_identifies_the_representative_face_within_the_file(tmp_path):
     from conftest import synth_ttc
     from fontalloy_core.family_docs import _served_document, build_family_document
@@ -703,6 +787,9 @@ def test_cached_collection_identifies_the_representative_face_within_the_file(tm
     path = directory / "Han.ttc"
     synth_ttc(path, faces=[
         {"family": "Han", "weight": 250, "codepoints": (0x41,)},
+        # Family scans are alphabetical. Archive order owns the
+        # identity even when another family sorts before the first.
+        {"family": "Alternate", "weight": 400, "codepoints": (0x42,)},
         {"family": "Han", "weight": 400, "codepoints": (0x41, 0x4E2D)},
     ])
     files = [(path.name, _sha256_bytes(path.read_bytes()))]
@@ -715,7 +802,8 @@ def test_cached_collection_identifies_the_representative_face_within_the_file(tm
     path.unlink()
     cut = _served_document(cached["document"], key, tmp_path, [])["cuts"][0]
     assert cut["representative"] == "Han.ttc"
-    assert cut["representative_index"] == 1
+    assert cut["display_name"] == "Han"
+    assert cut["representative_index"] == 2
     face = next(f for f in cut["faces"] if f["face_index"] == cut["representative_index"])
     assert face["selected"] and face["weight"] == 400 and face["coverage"]["cjk"]
 

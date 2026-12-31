@@ -179,7 +179,16 @@ def variant_face_files(
     if variant is None:
         return list(files)
     matches = [f for f in files if face_matches_variant(f, variant, family)]
-    return list(files) if only_cut and not matches else matches
+    if only_cut and not matches:
+        return list(files)
+    if variant.casefold() == "nerd font" and family.casefold().endswith("mono"):
+        # A renamed Mono family can share its archive with Sans and Serif.
+        # In LiterationMonoNerdFont, Mono belongs to the family name.
+        # The compact icon edition instead has Mono AFTER NerdFont.
+        mono = [f for f in files if re.search(r"mononerdfont[-_.]", f, re.I)]
+        if mono and set(mono).isdisjoint(matches):
+            return mono
+    return matches
 
 
 def pick_variant_representative(
@@ -418,6 +427,25 @@ def scan_file_faces(path: Path) -> list[FaceScan]:
         del hold  # released with the scan (pyright: the seam's scope)
 
 
+def _text_and_slots(candidates: list[FaceInfo]) -> tuple[FaceInfo, list[FaceInfo]]:
+    winners, _ = resolve_slot_faces(candidates)
+    text = winners[preview_slot_index([(face.weight, face.italic) for face in winners])]
+    return text, winners
+
+
+def text_scan(scans: list[FaceScan]) -> FaceScan:
+    """Use the text slot of the representative file's first family."""
+    if len(scans) == 1:
+        return scans[0]
+    family = min(scans, key=lambda scan: scan.info.face_index).info.family
+    candidates = [
+        scan.info for scan in sorted(scans, key=lambda scan: scan.placeholder)
+        if scan.info.family == family
+    ]
+    text, _ = _text_and_slots(candidates)
+    return next(scan for scan in scans if scan.info == text)
+
+
 def _coverage_summary(path: Path, face_index: int) -> dict[str, Any]:
     """The honest coverage numbers of one face of ``path``."""
     from fontalloy_core.preview_raster import raster_settings
@@ -603,9 +631,12 @@ def build_family_document(
         representative = cut["representative"]
         if representative is not None:
             faces = scans.get(representative, [])
-            if faces and faces[0].info.family:
-                cut["display_name"] = faces[0].info.family
-                cut_names.append(faces[0].info.family)
+            if faces:
+                chosen = text_scan(faces).info
+                cut["representative_index"] = chosen.face_index
+                if chosen.family:
+                    cut["display_name"] = chosen.family
+                    cut_names.append(chosen.family)
     names = sorted(set(cut_names))
     document["display_names"] = names
     default_cut = next((c for c in document["cuts"] if c["def"]), None)
@@ -662,6 +693,11 @@ def _preview_href(family: str, etag: str) -> str:
     return f"/catalog/families/{urllib.parse.quote(family, safe='')}/preview?v={etag}"
 
 
+def _preview_cut(document: dict[str, Any]) -> dict[str, Any] | None:
+    choices = [cut for cut in document["cuts"] if cut["representative"]]
+    return next((cut for cut in choices if cut["def"]), choices[0] if choices else None)
+
+
 def _derive_preview(
     document: dict[str, Any],
     family: str,
@@ -674,34 +710,22 @@ def _derive_preview(
     names = document["display_names"]
     if not names:
         return None
-    representative = next(
-        (
-            cut["representative"]
-            for cut in document["cuts"]
-            if cut["def"] and cut["representative"]
-        ),
-        None,
-    )
-    if representative is None:
-        representative = next(
-            (
-                cut["representative"]
-                for cut in document["cuts"]
-                if cut["representative"]
-            ),
-            None,
-        )
-    if representative is None or representative not in shas:
+    cut = _preview_cut(document)
+    if cut is None or cut["representative"] not in shas:
         return None
+    representative = cut["representative"]
+    face_index = cut.get("representative_index", 0)
     source = faces_dir / representative
     if not source.is_file():
         return None
     try:
-        path, etag = ensure_preview(source, shas[representative], names, preview_dir)
+        path, etag = ensure_preview(
+            source, shas[representative], names, preview_dir, face_index=face_index
+        )
     except Exception:
         return None  # a failed derivation costs a missing preview, never an error
     document["preview"] = _preview_href(family, etag)
-    return {"path": str(path), "etag": etag}
+    return {"path": str(path), "etag": etag, "face_index": face_index}
 
 
 # --- FaceScan JSON (the local-font worker bridge) ------------------------------
@@ -816,8 +840,12 @@ def _served_document(
         faces = cut["faces"]
         if not faces:
             continue
-        representative = next(
-            (face for face in faces if face["file"] == cut["representative"]), faces[0]
+        # TTC members are grouped alphabetically during scanning. Use
+        # the first member's family, as the offline name subset does.
+        representative = min(
+            (face for face in faces if face["file"] == cut["representative"]),
+            key=lambda face: face["face_index"],
+            default=faces[0],
         )
         cut["display_name"] = representative["family"]
         # A single release cut can include Propo, Mono, and other
@@ -831,10 +859,7 @@ def _served_document(
             for face in sorted(faces, key=lambda f: f["placeholder"])
             if face["family"] == representative["family"]
         ]
-        winners, _ = resolve_slot_faces(candidates)
-        # The filename alone can identify every face in a collection.
-        # Use the actual text slot for the coverage counters as well.
-        text = winners[preview_slot_index([(f.weight, f.italic) for f in winners])]
+        text, winners = _text_and_slots(candidates)
         cut["representative"] = text.path.name
         cut["representative_index"] = text.face_index
         selected = {(face.path.name, face.face_index) for face in winners}
@@ -999,6 +1024,11 @@ class FamilyDocuments:
         preview_path = None
         if preview is not None:
             if not isinstance(preview, dict) or not isinstance(preview.get("path"), str):
+                return False
+            # Previous releases always subset member zero. Rebuild only
+            # the affected collections, leaving valid previews warm.
+            cut = _preview_cut(document)
+            if cut and cut.get("representative_index", 0) != preview.get("face_index", 0):
                 return False
             # Existing entries store absolute paths. A relocated catalog
             # must use its own subset, and a deleted one must be rebuilt.

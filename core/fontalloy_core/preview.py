@@ -34,7 +34,9 @@ def preview_cache_dir(catalog_dir: Path) -> Path:
     return catalog_dir / PREVIEW_DIR
 
 
-def preview_key(source_sha: str, names: list[str] | tuple[str, ...]) -> str:
+def preview_key(
+    source_sha: str, names: list[str] | tuple[str, ...], *, face_index: int = 0
+) -> str:
     """The cache key: the source face's checksum plus the names.
 
     Names are part of the key ON PURPOSE: a renamed family regenerates
@@ -42,12 +44,16 @@ def preview_key(source_sha: str, names: list[str] | tuple[str, ...]) -> str:
     name plus unchanged source is a permanent cache hit — the artifact
     is immutable, exactly like the face bytes it derives from.
     """
-    material = source_sha + "\n" + "\n".join(names)
+    # Preserve valid old single-face previews. Members of a collection
+    # share the same file checksum and often have identical family names.
+    identity = f"{source_sha}:{face_index}" if face_index else source_sha
+    material = identity + "\n" + "\n".join(names)
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
 def ensure_preview(
-    source: Path, source_sha: str, names: list[str] | tuple[str, ...], cache_dir: Path
+    source: Path, source_sha: str, names: list[str] | tuple[str, ...], cache_dir: Path,
+    *, face_index: int = 0,
 ) -> tuple[Path, str]:
     """The subset for one family, generated on miss, cached on hit.
 
@@ -56,7 +62,7 @@ def ensure_preview(
     covers the name codepoints the source itself covered (a name the
     source cannot draw is absent from the subset — never synthesized).
     """
-    key = preview_key(source_sha, names)
+    key = preview_key(source_sha, names, face_index=face_index)
     target = cache_dir / f"preview-{key}.ttf"
     if target.is_file():
         return target, key
@@ -67,7 +73,7 @@ def ensure_preview(
         {ord(character) for name in names for character in name if not character.isspace()}
     )
     options = subset.Options()
-    options.font_number = 0
+    options.font_number = face_index
     # A name ribbon needs no cross-script baseline table. Some otherwise
     # usable releases carry a malformed BASE that fails during subsetting.
     options.drop_tables.append("BASE")
